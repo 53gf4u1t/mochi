@@ -70,7 +70,7 @@ async fn spawn_scripted_http(
                 if let Some(tot) = expected_total && buf.len() >= tot { break; }
             }
             let req_str = String::from_utf8_lossy(&buf);
-            if req_str.starts_with("GET /v1/models") {
+            if req_str.starts_with("GET ") && req_str.contains("/models") {
                 let body = r#"{"data":[]}"#;
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -81,8 +81,9 @@ async fn spawn_scripted_http(
             hits_c.fetch_add(1, Ordering::SeqCst);
             let req_body = req_str.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
             bodies_c.lock().unwrap().push(req_body);
+            let ct = if extra_hdr.to_ascii_lowercase().contains("content-type:") { "" } else { "Content-Type: application/json\r\n" };
             let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\n{ct}{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = sock.write_all(resp.as_bytes()).await;
@@ -928,23 +929,35 @@ async fn resource_meter_self_calibrates_and_merged_interval_local_overhead_accou
     use std::time::Duration;
 
     // 1. Self-calibrating ResourceMeter:
-    //    (a) Turn-1 small raw prompt (<4k) must NOT wildly skew token_scale due to tool-schema overhead.
+    //    (a) Turn-1 small raw prompt (<4k) updates context_tokens immediately and must NOT wildly skew token_scale.
     let mut meter = ResourceMeter::new(20, 100_000);
     meter.record_api_usage(1_000, 3_500);
+    assert_eq!(meter.context_tokens, 3_500, "record_api_usage must update context_tokens immediately");
     assert_eq!(meter.scale_tokens(10_000), 10_000, "small Turn-1 prompt must not distort token_scale");
     meter.apply_transcript_estimate(1_200, 1, 200);
     assert_eq!(meter.context_tokens, 3_700, "anchor must track actual provider tokens + scaled delta");
 
-    //    (b) Dense numeric/JSON transcript (~35% chars/4 underestimate: raw=20k, actual=31k -> scale=1.55)
+    //    (b) Dense numeric/JSON transcript calibrates via marginal delta:
+    //        (31_000 - 3_500) / (20_000 - 1_000) = 27_500 / 19_000 ~= 1.4474 (canceling fixed tool-schema overhead).
     meter.record_api_usage(20_000, 31_000);
-    assert!((meter.scale_tokens(10_000) as isize - 15_500).abs() <= 50, "expected ~1.55x calibration");
+    assert_eq!(meter.context_tokens, 31_000, "record_api_usage must immediately reflect observed actual_input_tokens");
+    assert!((meter.scale_tokens(10_000) as isize - 14_474).abs() <= 50, "expected ~1.447x marginal calibration, got {}", meter.scale_tokens(10_000));
     meter.apply_transcript_estimate(24_000, 2, 4_000);
-    assert!((meter.context_tokens as isize - 37_200).abs() <= 100, "anchor + calibrated delta: got {}", meter.context_tokens);
-    assert!((meter.live_output_tokens as isize - 6_200).abs() <= 50, "live outputs scaled too: got {}", meter.live_output_tokens);
+    assert!((meter.context_tokens as isize - 36_789).abs() <= 100, "anchor + calibrated delta: got {}", meter.context_tokens);
+    assert!((meter.live_output_tokens as isize - 5_789).abs() <= 50, "live outputs scaled too: got {}", meter.live_output_tokens);
 
-    //    (c) After self_prune shrinks raw_total below anchor_raw, meter drops anchor cleanly and uses calibrated scale!
+    //    (c) After self_prune shrinks raw_total below anchor_raw, meter preserves api_anchor and subtracts scaled delta
+    //        (31_000 - 10_000 * 1.4474 ~= 16_526), retaining fixed instructions/tools overhead!
     meter.apply_transcript_estimate(10_000, 1, 1_000);
-    assert!((meter.context_tokens as isize - 15_500).abs() <= 50, "post-prune context must drop cleanly to calibrated raw: {}", meter.context_tokens);
+    assert!((meter.context_tokens as isize - 16_526).abs() <= 100, "post-prune context must preserve anchor & subtract scaled delta: {}", meter.context_tokens);
+
+    //    (d) Fresh meter first-sample fallback (>=4k raw) + lower clamp at 0.5x.
+    let mut fresh = ResourceMeter::new(10, 100_000);
+    fresh.record_api_usage(20_000, 31_000);
+    assert!((fresh.scale_tokens(10_000) as isize - 15_500).abs() <= 50, "first large sample uses full ratio");
+    let mut low = ResourceMeter::new(10, 100_000);
+    low.record_api_usage(10_000, 2_000);
+    assert_eq!(low.scale_tokens(10_000), 5_000, "token_scale must clamp at 0.5 floor");
 
     // 2. Merged-interval `local_overhead_ms` on concurrent parallel LLM calls:
     //    2 overlapping 110ms calls staggered by 30ms (~140ms merged API union) + 90ms local work (~230ms total wall)
@@ -990,5 +1003,389 @@ async fn resource_meter_self_calibrates_and_merged_interval_local_overhead_accou
         "local_overhead_ms must stay strictly below wall_ms: {:?}",
         summary.timings
     );
+    Ok(())
+}
+
+#[test]
+fn compact_json_state_never_drops_proposed_keys_when_user_messages_huge() {
+    use mochi::llm::compact_json_state_to_bytes;
+
+    // 1) Huge 20 KB user_messages + proposed_command + metadata must shrink user_messages <= 50% budget
+    //    and NEVER drop proposed_* keys or pulverize proposed_command!
+    let huge_prompt = format!("START_REQUIREMENT {} END_REQUIREMENT", "verbose_user_spec ".repeat(1_200));
+    let state = json!({
+        "user_messages": huge_prompt,
+        "proposed_command": {
+            "command": "cargo test --test integration -- --nocapture",
+            "reason": "verify integration suite passes cleanly"
+        },
+        "auxiliary_notes": "note ".repeat(400)
+    });
+    let out = compact_json_state_to_bytes(&state, 4_200);
+    let total_bytes = serde_json::to_vec(&out).unwrap().len();
+    assert!(total_bytes <= 4_200, "must fit budget, got {total_bytes}");
+    assert!(out.get("proposed_command").is_some(), "proposed_* key must NEVER be deleted");
+    assert_eq!(
+        out["proposed_command"]["command"].as_str(),
+        Some("cargo test --test integration -- --nocapture"),
+        "proposed_command must stay intact when user_messages is capped first"
+    );
+    let um_len = serde_json::to_vec(&out["user_messages"]).unwrap().len();
+    assert!(um_len <= 2_100, "oversized user_messages must cap <= max_bytes/2, got {um_len}");
+
+    // 2) Even under extreme budget with >300 leaves, proposed_* stays present and Phase 1 does not stall at 256.
+    let mut many = serde_json::Map::new();
+    for i in 0..320 {
+        many.insert(format!("k{i:03}"), json!(format!("entry {i} with padding text to exceed 120 bytes threshold easily {}", "p".repeat(120))));
+    }
+    let big_proposed = json!({
+        "user_messages": "u".repeat(12_000),
+        "proposed_plan": { "items": many },
+        "extra_blob": "e".repeat(3_000)
+    });
+    let out2 = compact_json_state_to_bytes(&big_proposed, 6_000);
+    assert!(serde_json::to_vec(&out2).unwrap().len() <= 6_000);
+    assert!(out2.get("proposed_plan").is_some(), "proposed_plan must never be dropped");
+}
+
+#[tokio::test]
+async fn sse_and_wire_null_safety_chat_assembly_emitted_delta_and_stream_options_fallback() -> Result<()> {
+    use mochi::llm::{compact_cache_key, is_retryable_embedded_error};
+
+    // 1) Header hygiene: non-ASCII or whitespace session_ids must hash to printable ASCII tokens.
+    let bad_sid = "mochi:プロジェクト 1:conv\r\n:exec:main";
+    let hashed = compact_cache_key(bad_sid);
+    assert!(hashed.starts_with("mochi-") && hashed.bytes().all(|b| (0x21..=0x7E).contains(&b)));
+
+    // 2) is_retryable_embedded_error fails closed unless explicitly retryable.
+    assert!(!is_retryable_embedded_error(&json!({"message": "Invalid API key"})));
+    assert!(!is_retryable_embedded_error(&json!({"code": 400, "message": "bad request"})));
+    assert!(!is_retryable_embedded_error(&json!({"code": 401, "message": "unauthorized"})));
+    assert!(is_retryable_embedded_error(&json!({"code": 429, "message": "rate limit"})));
+    assert!(is_retryable_embedded_error(&json!({"status": "503", "message": "unavailable"})));
+    assert!(is_retryable_embedded_error(&json!({"type": "rate_limit_exceeded"})));
+    assert!(is_retryable_embedded_error(&json!({"type": "overloaded"})));
+
+    // 3) Responses API: serde null fields, call_id: null -> id / call_{idx}, non-SSE JSON > 240B over text/event-stream,
+    //    and status: "failed" without error failing closed.
+    let padding = "z".repeat(320);
+    let responses_null_json = json!({
+        "model": "test/m",
+        "status": "completed",
+        "output": [
+            {"type": "function_call", "call_id": null, "id": "fc_real", "name": "bash", "arguments": {"cmd": "ls"}},
+            {"type": "function_call", "call_id": "", "id": null, "name": "plan", "arguments": null},
+            {"type": "message", "role": "assistant", "content": format!("ok-{padding}")}
+        ],
+        "usage": {
+            "input_tokens": null,
+            "output_tokens": null,
+            "input_tokens_details": {"cached_tokens": null},
+            "output_tokens_details": {"reasoning_tokens": null}
+        }
+    }).to_string();
+    assert!(responses_null_json.len() > 400);
+    let responses_output_null = json!({
+        "model": "test/m",
+        "status": "completed",
+        "output": null,
+        "usage": {"input_tokens": 5, "output_tokens": 0}
+    }).to_string();
+    let responses_failed_no_err = json!({
+        "model": "test/m",
+        "status": "failed",
+        "output": []
+    }).to_string();
+    let (base_r, _, hits_r) = spawn_scripted_http(vec![
+        ("200 OK", "Content-Type: text/event-stream\r\n", responses_null_json),
+        ("200 OK", "", responses_output_null),
+        ("200 OK", "", responses_failed_no_err),
+    ]).await;
+    let r_client = ProviderClient::with_endpoint("sk-test", format!("{base_r}/v1/responses"));
+    let input = [ResponseItem::user("hi")];
+    let r1 = r_client.respond(ResponseRequest::new("test/m", &input).with_session_id(bad_sid)).await?;
+    let fcs = r1.function_calls();
+    assert_eq!(fcs.len(), 2);
+    assert_eq!(fcs[0].0, "fc_real", "null call_id must fall back to non-empty id");
+    assert_eq!(fcs[1].0, "call_1", "empty/null call_id+id must fall back to call_{{idx}}");
+    assert!(r1.output_text().contains(&padding), "full >240B non-SSE JSON over text/event-stream must not truncate");
+
+    let r2 = r_client.respond(ResponseRequest::new("test/m", &input)).await?;
+    assert!(r2.output.is_empty(), "output: null must deserialize cleanly to empty Vec");
+
+    let r3_err = r_client.respond(ResponseRequest::new("test/m", &input)).await.unwrap_err();
+    assert!(r3_err.to_string().contains("failed"), "status=failed without error must fail closed: {r3_err}");
+    assert_eq!(hits_r.load(Ordering::SeqCst), 3, "status=failed without retryable code must not retry");
+
+    // 4) Chat Completions SSE:
+    //    - stream_options sent and downgraded on 400 WITHOUT disabling stream:true!
+    //    - on_delta == None retries after truncated SSE, finish_reason=="error", and empty choices [DONE]!
+    //    - missing index across 2 tool calls, repeated name on same id (no "bashbash"), object arguments,
+    //      choice.message in SSE, empty finish_reason ignored, and max_tokens -> max_output_tokens!
+    let sse_trunc = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"\"}]}\n\n".to_string();
+    let sse_err_fr = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let sse_empty_done = "data: {\"choices\":[]}\n\ndata: [DONE]\n\n".to_string();
+    let sse_complex = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\"}}]},\"finish_reason\":\"\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c2\",\"function\":{\"name\":\"plan\",\"arguments\":{\"ok\":true}}}]},\"finish_reason\":\"max_tokens\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":null,\"completion_tokens\":12}}\n\n",
+        "data: [DONE]\n\n",
+    ).to_string();
+    let chat_nonstream_nulls = json!({
+        "model": "auto",
+        "choices": [{
+            "message": {
+                "content": null,
+                "tool_calls": [{
+                    "id": null,
+                    "function": {"name": "bash", "arguments": {"command": "pwd"}}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": null, "completion_tokens": null}
+    }).to_string();
+    let (base_c, bodies_c, hits_c) = spawn_scripted_http(vec![
+        ("400 Bad Request", "", r#"{"error":{"message":"Unknown parameter: stream_options"}}"#.into()),
+        ("200 OK", "Content-Type: text/event-stream\r\n", sse_trunc),
+        ("200 OK", "Content-Type: text/event-stream\r\n", sse_err_fr),
+        ("200 OK", "Content-Type: text/event-stream\r\n", sse_empty_done),
+        ("200 OK", "Content-Type: text/event-stream\r\n", sse_complex),
+        ("200 OK", "", chat_nonstream_nulls),
+    ]).await;
+    let c_client = ProviderClient::with_endpoint("sk-free", format!("{base_c}/v1/chat/completions"))
+        .with_provider_label("FreeLLMApi");
+    let resp = c_client.respond(ResponseRequest::new("auto", &input)).await?;
+    assert_eq!(hits_c.load(Ordering::SeqCst), 5, "must downgrade stream_options and retry truncated/error/empty-DONE when on_delta is None");
+    {
+        let reqs = bodies_c.lock().unwrap();
+        let r0: Value = serde_json::from_str(&reqs[0])?;
+        let r1_body: Value = serde_json::from_str(&reqs[1])?;
+        assert_eq!(r0["stream"], true);
+        assert_eq!(r0["stream_options"]["include_usage"], true);
+        assert_eq!(r1_body["stream"], true, "stream_options 400 must NOT disable stream:true");
+        assert!(r1_body.get("stream_options").is_none());
+    }
+
+    let calls = resp.function_calls();
+    assert_eq!(calls.len(), 2, "missing index across two distinct ids must not overwrite slot 0: {calls:?}");
+    assert_eq!(calls[0], ("c1", "bash", "{\"cmd\":\"ls\"}"), "repeated name on same id must not duplicate");
+    assert_eq!(calls[1], ("c2", "plan", "{\"ok\":true}"), "object arguments and choice.message must parse cleanly");
+    assert_eq!(resp.incomplete_reason.as_deref(), Some("max_output_tokens"));
+    assert_eq!(resp.output_tokens, 12);
+
+    let ns_resp = c_client.respond(ResponseRequest::new("auto", &input)).await?;
+    let ns_calls = ns_resp.function_calls();
+    assert_eq!(ns_calls, vec![("call_0", "bash", "{\"command\":\"pwd\"}")], "non-streaming Chat null id + object arguments must deserialize cleanly");
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_routing_proxy_4xx_builder_fail_fast_decision_packing_and_cooldown() -> Result<()> {
+    use mochi::config::{UserSettings, parse_model_ref};
+    use mochi::http_retry::{DECISION_RETRY_BACKOFFS_SECS, extract_provider_message, is_non_retryable_proxy_error, send_with_retries};
+    use mochi::llm::DecisionChoice;
+    use mochi::provider_chain::ProviderChainClient;
+
+    // 1) parse_model_ref preserves explicit freellmapi/opencode for slash-containing refs.
+    assert_eq!(parse_model_ref("aisense/clef", "freellmapi"), ("freellmapi", "aisense/clef"));
+    assert_eq!(parse_model_ref("openai/gpt-5", "opencode"), ("opencode", "openai/gpt-5"));
+    assert_eq!(parse_model_ref("meta/llama", "openrouter"), ("openrouter", "meta/llama"));
+    assert_eq!(parse_model_ref("meta/llama", "unknown"), ("openrouter", "meta/llama"));
+    assert_eq!(parse_model_ref("openrouter:aisense/clef", "freellmapi"), ("openrouter", "aisense/clef"));
+
+    // 2) freellmapi_base_url strips all inference path suffixes cleanly.
+    for raw in [
+        "http://127.0.0.1:31415/v1/responses",
+        "http://127.0.0.1:31415/v1/responses/",
+        "http://127.0.0.1:31415/v1/chat/completions",
+        "http://127.0.0.1:31415/v1/",
+    ] {
+        let s = UserSettings { freellmapi_url: Some(raw.into()), ..UserSettings::default() };
+        assert_eq!(s.freellmapi_base_url(), "http://127.0.0.1:31415", "failed for {raw}");
+    }
+
+    // 3) Custom OpenCode endpoint derives custom decisions endpoint.
+    let oc_custom = ProviderClient::with_endpoint("oc-k", "https://proxy.opencode.ai/inference/openai/v1/responses");
+    assert_eq!(oc_custom.decisions_endpoint(), "https://proxy.opencode.ai/inference/systemone/v1/systemone");
+    let oc_local = ProviderClient::with_endpoint("oc-k", "http://127.0.0.1:9999/v1/responses").with_provider_label("OpenCode");
+    assert_eq!(oc_local.decisions_endpoint(), "http://127.0.0.1:9999/v1/decisions");
+
+    // 4) ProviderChainClient chooses deterministic default provider when active lacks creds (env-independent).
+    let mut s = UserSettings { provider: "unconfigured".into(), ..UserSettings::default() };
+    s.set_api_key_for("openrouter", "or-key".into());
+    s.set_api_key_for("opencode", "oc-key".into());
+    let chain = ProviderChainClient::from_settings(&s, None).expect("chain");
+    assert_eq!(chain.provider_name(), "opencode", "must follow deterministic ALL_PROVIDERS order");
+
+    // 5) extract_provider_message across /error/message, /error (str), /message, /detail & proxy-wrapped 4xx fail-fast.
+    assert_eq!(extract_provider_message(r#"{"error":{"message":"m1"}}"#), "m1");
+    assert_eq!(extract_provider_message(r#"{"error":"m2"}"#), "m2");
+    assert_eq!(extract_provider_message(r#"{"message":"m3"}"#), "m3");
+    assert_eq!(extract_provider_message(r#"{"detail":"m4"}"#), "m4");
+    assert!(is_non_retryable_proxy_error(r#"{"error":{"message":"upstream HTTP 401 Unauthorized"}}"#));
+    assert!(is_non_retryable_proxy_error(r#"{"detail":"provider 422: invalid schema"}"#));
+    assert!(is_non_retryable_proxy_error(r#"{"error":"backend status=403 forbidden"}"#));
+    assert!(!is_non_retryable_proxy_error(r#"{"error":{"message":"processed 404 items retry later"}}"#));
+    assert!(!is_non_retryable_proxy_error(r#"{"error":{"message":"transient upstream 502: gateway down"}}"#));
+
+    // 6) send_with_retries fails immediately on reqwest builder errors (1 attempt, 0 retries).
+    let http = reqwest::Client::new();
+    let attempts = AtomicUsize::new(0);
+    let err_b = send_with_retries(|| {
+        attempts.fetch_add(1, Ordering::SeqCst);
+        http.get("http://[invalid-url")
+    }, "builder-test", DECISION_RETRY_BACKOFFS_SECS).await.unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "builder error must NEVER retry: {err_b}");
+
+    // 7) Proxy-wrapped deterministic 401 inside HTTP 502 fails fast in 1 hit (0 retries).
+    let (base_p401, _, hits_p401) = spawn_scripted_http(vec![
+        ("502 Bad Gateway", "", r#"{"error":"upstream HTTP 401 Unauthorized"}"#.into()),
+        ("200 OK", "", r#"{"ok":true}"#.into()),
+    ]).await;
+    assert!(send_with_retries(|| http.get(format!("{base_p401}/x")), "proxy-401", DECISION_RETRY_BACKOFFS_SECS).await.is_err());
+    assert_eq!(hits_p401.load(Ordering::SeqCst), 1, "proxy-wrapped 401 inside 502 must fail fast");
+
+    // 8) Decision packing (3 questions + big state -> 1 HTTP call) & incomplete answer rejection.
+    let qs3 = [
+        DecisionChoice { id: "q1", instructions: "Check rule 1", pass_label: "pass", pass_criteria: "ok", fail_label: "fail", fail_criteria: "no" },
+        DecisionChoice { id: "q2", instructions: "Check rule 2", pass_label: "pass", pass_criteria: "ok", fail_label: "fail", fail_criteria: "no" },
+        DecisionChoice { id: "q3", instructions: "Check rule 3", pass_label: "pass", pass_criteria: "ok", fail_label: "fail", fail_criteria: "no" },
+    ];
+    let ok3 = json!({
+        "model": "clef",
+        "answers": {
+            "q1": {"probabilities": {"pass": 0.9}},
+            "q2": {"probabilities": {"pass": 0.8}},
+            "q3": {"probabilities": {"pass": 0.7}}
+        }
+    }).to_string();
+    let partial = json!({"model": "clef", "answers": {"q1": {"probabilities": {"pass": 0.9}}}}).to_string();
+    let (base_pack, _, hits_pack) = spawn_scripted_http(vec![
+        ("200 OK", "", ok3),
+        ("200 OK", "", partial),
+    ]).await;
+    let pack_client = ProviderClient::with_endpoint("fl-k", format!("{base_pack}/v1/responses"))
+        .with_provider_label("FreeLLMApi");
+    let big_state = json!({"proposed_plan": "a".repeat(10_000)});
+    let batch = pack_client.decide_batch("auto", big_state, &qs3, None).await?.expect("batch");
+    assert_eq!(batch.scores.len(), 3);
+    assert_eq!(hits_pack.load(Ordering::SeqCst), 1, "3 questions must pack into 1 single HTTP request");
+
+    let inc_err = pack_client.decide_batch("auto", json!({"x": 1}), &qs3[..2], None).await.unwrap_err();
+    assert!(inc_err.to_string().contains("q2"), "incomplete answer map must list missing id q2: {inc_err}");
+
+    // 9) Decision API outage cooldown: 2 consecutive 502 failures (3 hits each via &[1, 2]) arm 60s cooldown,
+    //    so the 3rd call fast-fails in <50ms with 0 HTTP hits!
+    let (base_cd, _, hits_cd) = spawn_scripted_http(vec![
+        ("502 Bad Gateway", "", r#"{"error":{"message":"gateway down 1"}}"#.into()),
+        ("502 Bad Gateway", "", r#"{"error":{"message":"gateway down 2"}}"#.into()),
+        ("502 Bad Gateway", "", r#"{"error":{"message":"gateway down 3"}}"#.into()),
+        ("502 Bad Gateway", "", r#"{"error":{"message":"gateway down 4"}}"#.into()),
+        ("502 Bad Gateway", "", r#"{"error":{"message":"gateway down 5"}}"#.into()),
+        ("502 Bad Gateway", "", r#"{"error":{"message":"gateway down 6"}}"#.into()),
+        ("200 OK", "", r#"{"answers":{"q1":{"probabilities":{"pass":0.9}}}}"#.into()),
+    ]).await;
+    let cd_client = ProviderClient::with_endpoint("fl-k", format!("{base_cd}/v1/responses"))
+        .with_provider_label("FreeLLMApi");
+    assert!(cd_client.decide_batch("auto", json!({"x": 1}), &qs3[..1], None).await.is_err());
+    assert_eq!(hits_cd.load(Ordering::SeqCst), 3, "DECISION_RETRY_BACKOFFS_SECS=[1,2] => 3 total attempts");
+    assert!(cd_client.decide_batch("auto", json!({"x": 2}), &qs3[..1], None).await.is_err());
+    assert_eq!(hits_cd.load(Ordering::SeqCst), 6);
+    let t0 = std::time::Instant::now();
+    let cd_err = cd_client.decide_batch("auto", json!({"x": 3}), &qs3[..1], None).await.unwrap_err();
+    assert!(t0.elapsed() < Duration::from_millis(200), "cooldown must fast-fail immediately");
+    assert!(cd_err.to_string().contains("cooldown"), "err={cd_err}");
+    assert_eq!(hits_cd.load(Ordering::SeqCst), 6, "cooldown call must send 0 HTTP requests");
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_log_prefix_isolation_monotonic_seq_decider_accounting_and_bounded_readers() -> Result<()> {
+    use mochi::llm::DecisionChoice;
+    use mochi::system_log::{read_system_log_filtered, summarize_system_log_file};
+
+    struct RoutedFailOnceLlm(AtomicUsize);
+    #[async_trait]
+    impl LlmClient for RoutedFailOnceLlm {
+        async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
+            let k = self.0.fetch_add(1, Ordering::SeqCst);
+            if k == 1 { anyhow::bail!("transient failure"); }
+            Ok(ModelResponse {
+                output: vec![ResponseItem::assistant("ok")],
+                input_tokens: 100, output_tokens: 10, model: req.model.into(),
+                routed_model: Some("aisense/routed-v1".into()), ..Default::default()
+            })
+        }
+        async fn decide_batch(&self, _m: &str, _s: Value, q: &[DecisionChoice<'_>], _sid: Option<&str>) -> Result<Option<mochi::llm::DecisionBatch>> {
+            Ok(Some(mochi::llm::DecisionBatch::from_scores(q.iter().map(|c| (c.id.into(), 0.9)).collect())))
+        }
+    }
+
+    let tmp = tempdir()?;
+    let log_path = tmp.path().join("system.jsonl");
+    let sys_log = Arc::new(SystemLog::new(Some(log_path.clone()), None));
+    let cli = SystemLogLlmClient::with_shared_and_log(
+        Arc::new(RoutedFailOnceLlm(AtomicUsize::new(0))),
+        Arc::new(std::sync::Mutex::new(TokenUsageTotals::default())),
+        sys_log,
+    );
+
+    // 1) Stateless (:tool_guard:, :ext_router:) and session_id: None never pollute prefix stability.
+    let i1 = [ResponseItem::user("a")];
+    let i2 = [ResponseItem::user("different")];
+    cli.respond(ResponseRequest::new("auto", &i1).with_session_id("mochi:p:c:tool_guard:bash")).await?;
+    // Call index 1 fails -> must NOT commit to prefix map!
+    assert!(cli.respond(ResponseRequest::new("auto", &i1).with_session_id("mochi:p:c:executor:main")).await.is_err());
+    // Next call on same executor session is still cold (prefix_stable == None) because failed call didn't commit.
+    cli.respond(ResponseRequest::new("auto", &i1).with_session_id("mochi:p:c:executor:main")).await?;
+    // Same session with changed model -> prefix_stable == Some(false).
+    cli.respond(ResponseRequest::new("other-model", &i1).with_session_id("mochi:p:c:executor:main")).await?;
+    // Stateless second call with different input -> still prefix_stable == None (never breaks!).
+    cli.respond(ResponseRequest::new("auto", &i2).with_session_id("mochi:p:c:tool_guard:bash")).await?;
+    // Anonymous (session_id: None) -> prefix_stable == None.
+    cli.respond(ResponseRequest::new("auto", &i2)).await?;
+    // Decider call must increment decider_calls ONLY, NOT llm_calls!
+    let dq = [DecisionChoice { id: "d1", instructions: "ok?", pass_label: "pass", pass_criteria: "y", fail_label: "fail", fail_criteria: "n" }];
+    cli.decide_batch("clef", json!({}), &dq, Some("mochi:p:c:tool_guard:bash")).await?;
+
+    let traces = cli.traces();
+    assert_eq!(traces.len(), 7);
+    let seqs: Vec<usize> = traces.iter().map(|t| t.call_seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7], "call_seq must be strictly monotonic across Err/Ok/decide_batch");
+    assert_eq!(traces[0].model, "aisense/routed-v1", "LlmCallTrace must log effective_model (routed_model)");
+    assert_eq!(traces[0].prefix_stable, None, "stateless tool_guard must not track prefix");
+    assert_eq!(traces[2].prefix_stable, None, "failed call must not commit to prefix map");
+    assert_eq!(traces[3].prefix_stable, Some(false), "model change must trip prefix_stable=Some(false)");
+    assert_eq!(traces[4].prefix_stable, None, "second stateless tool_guard call must stay None");
+    assert_eq!(traces[5].prefix_stable, None, "session_id=None must stay None");
+
+    let snap = cli.snapshot();
+    assert_eq!(snap.llm_calls, 5, "llm_calls must count ONLY successful respond calls (not decide_batch)");
+    assert_eq!(snap.decider_calls, 1);
+    assert_eq!(snap.failed_calls, 1);
+
+    // 2) Bounded log readers: keep valid final line without trailing '\n' and skip >2 MiB lines without OOM.
+    let edge_log = tmp.path().join("edge.jsonl");
+    let mut raw = fs::read(&log_path)?;
+    // Append an oversized 2.5 MiB corrupt line followed by a valid final line WITHOUT trailing '\n'.
+    raw.extend_from_slice(b"{\"seq\":999,\"junk\":\"");
+    raw.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024 + 262_144));
+    raw.extend_from_slice(b"\"}\n");
+    let final_ev = json!({
+        "seq": 1000, "ts_ms": 1, "ts": "2026-01-01T00:00:00Z", "uptime_ms": 1,
+        "event": "startup", "mode": "test", "version": "0.1", "workspace": "/tmp",
+        "init_ms": 42, "settings_ms": 1, "git_init_ms": 1
+    }).to_string();
+    raw.extend_from_slice(final_ev.as_bytes()); // intentionally NO trailing '\n'!
+    fs::write(&edge_log, raw)?;
+
+    let evs = read_system_log_filtered(&edge_log, Some("startup"), None, None)?;
+    assert_eq!(evs.len(), 1, "read_system_log_filtered must keep final line without '\\n' after over-cap line");
+    let agg = summarize_system_log_file(&edge_log, None, None)?;
+    assert_eq!(agg["startup_ms"].as_u64(), Some(42), "summarize_system_log_file must keep final line without '\\n'");
+    assert_eq!(agg["llm_calls"].as_u64(), Some(6), "5 ok + 1 failed LlmCall events in file");
+    assert_eq!(agg["decider_calls"].as_u64(), Some(1));
     Ok(())
 }

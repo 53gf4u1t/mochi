@@ -111,6 +111,10 @@ fn try_run_via_bridge(cmd: &Commands) -> Option<Result<()>> {
             let filter = mochi::cli::probe_filter_from_run_args(target.as_deref(), probe.as_deref(), spec.as_deref());
             BridgeOp::ProbeRun { probe_filter: filter, json: *json }
         }
+        Commands::Probe { action: None, spec: Some(sp) } => {
+            let filter = mochi::cli::probe_filter_from_run_args(None, None, Some(sp.as_path()));
+            BridgeOp::ProbeRun { probe_filter: filter, json: false }
+        }
         Commands::Rust { action: RustCommands::Build { src, out } } => {
             let cwd = std::env::current_dir().unwrap_or_default();
             let abs = |p: &PathBuf| if p.is_absolute() { p.clone() } else { cwd.join(p) };

@@ -98,16 +98,22 @@ pub fn hash_probe_tree(path: &Path) -> Result<String> {
         h.update(&bytes);
     }
     let meta_path = probe_dir.join(PROBE_META_FILE);
-    if meta_path.is_file() && let Ok(meta_bytes) = fs::read(&meta_path) {
+    if fs::symlink_metadata(&meta_path).is_ok_and(|m| m.file_type().is_file())
+        && let Ok(meta_bytes) = fs::read(&meta_path)
+    {
         h.update(PROBE_META_FILE.as_bytes()); h.update(b"\0");
         h.update(&(meta_bytes.len() as u64).to_le_bytes());
         h.update(&meta_bytes);
     }
     for sub in ["public", "private"] {
         let dir = probe_dir.join(sub);
-        if !dir.is_dir() { continue; }
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) { continue; }
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)?.flatten().map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json")).collect();
+            .filter(|p| {
+                fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+                    && p.extension().and_then(|e| e.to_str()) == Some("json")
+            })
+            .collect();
         files.sort();
         for f in files {
             let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -163,13 +169,43 @@ fn load_cases_from_subdir(
     probe_dir: &Path, sub: &str, visibility: CaseVisibility, probe_spec_code: &str, default_stake: u8,
 ) -> Result<Vec<ProbeRequest>> {
     let dir = probe_dir.join(sub);
-    if !dir.is_dir() { return Ok(Vec::new()); }
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let dir_meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("inspect case directory {}", dir.display())),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "Probe folder `{}` contains symlink `{sub}`; `{sub}/` must be a real directory inside the Probe folder.",
+            probe_dir.display()
+        ));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(anyhow!("Probe entry `{}` is not a directory.", dir.display()));
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("read case directory {}", dir.display()))? {
+        let path = entry.with_context(|| format!("read entry in {}", dir.display()))?.path();
+        let meta = fs::symlink_metadata(&path).with_context(|| format!("inspect case entry {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(anyhow!(
+                "Probe case entry `{}` is a symlink; symlinks are forbidden inside `{}/{sub}/`.",
+                path.display(), probe_dir.display()
+            ));
+        }
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname.starts_with('.') { continue; }
+        if !meta.file_type().is_file() {
+            return Err(anyhow!(
+                "unexpected non-file entry `{}` inside `{}/{sub}/` (only `<case_id>.json` files belong here)",
+                path.display(), probe_dir.display()
+            ));
+        }
+        files.push(path);
+    }
     files.sort();
     let mut out = Vec::new();
     for path in files {
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if fname.starts_with('.') { continue; }
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             return Err(anyhow!("non-JSON file '{}' inside `{}/{sub}/` (only `<case_id>.json` files belong here)", path.display(), probe_dir.display()));
         }
@@ -210,16 +246,22 @@ pub fn load_probe_cases(probe_dir: &Path, probe_spec_code: &str, default_stake: 
             probe_dir.display()
         ));
     }
+    if public_cases.is_empty() {
+        return Err(anyhow!(
+            "Probe folder `{}` has {} private case(s) and zero `public/` case files. Every Probe must provide at least one `<case_id>.json` under `public/` so Executor can see the contract and debug failures.",
+            probe_dir.display(), private_cases.len()
+        ));
+    }
     let mut seen_ids = HashSet::new();
     let mut pub_sigs = HashSet::new();
     for r in &public_cases {
         if !seen_ids.insert(r.id.clone()) { return Err(anyhow!("duplicate case id `{}` in `{}/public/`", r.id, probe_dir.display())); }
-        pub_sigs.insert((r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected)));
+        pub_sigs.insert((r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected), serde_json::to_string(&r.check).unwrap_or_default()));
     }
     let mut dup_private = Vec::new();
     for r in &private_cases {
         if !seen_ids.insert(r.id.clone()) { return Err(anyhow!("duplicate case id `{}` across `public/` and `private/` in `{}`", r.id, probe_dir.display())); }
-        let sig = (r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected));
+        let sig = (r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected), serde_json::to_string(&r.check).unwrap_or_default());
         if pub_sigs.contains(&sig) {
             dup_private.push(format!("`{}`", r.id));
         }
@@ -307,14 +349,32 @@ fn validate_probe_folder_clean(probe_dir: &Path) -> Result<()> {
     for ent in fs::read_dir(probe_dir).with_context(|| format!("read probe folder {}", probe_dir.display()))?.flatten() {
         let name = ent.file_name();
         let Some(s) = name.to_str() else { continue };
-        if s.starts_with('.') { continue; }
-        if matches!(s, "probe.rs" | "adapter" | "adapter.rs") {
-            if ent.file_type().is_ok_and(|ft| ft.is_symlink()) {
-                return Err(anyhow!("Probe folder `{}` contains symlink `{s}`; `{s}` must be a regular file inside the Probe folder.", probe_dir.display()));
+        let entry_path = ent.path();
+        let meta = fs::symlink_metadata(&entry_path).with_context(|| format!("inspect probe entry {}", entry_path.display()))?;
+        if s.starts_with('.') {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!("Probe folder `{}` contains symlink `{s}`; symlinks are forbidden inside Probe folders.", probe_dir.display()));
             }
             continue;
         }
-        if matches!(s, "public" | "private" | "meta.json") { continue; }
+        if matches!(s, "probe.rs" | "adapter" | "adapter.rs" | "meta.json") {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!("Probe folder `{}` contains symlink `{s}`; `{s}` must be a regular file inside the Probe folder.", probe_dir.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(anyhow!("Probe folder `{}` entry `{s}` must be a regular file.", probe_dir.display()));
+            }
+            continue;
+        }
+        if matches!(s, "public" | "private") {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!("Probe folder `{}` contains symlink `{s}`; `{s}/` must be a real directory inside the Probe folder.", probe_dir.display()));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(anyhow!("Probe folder `{}` entry `{s}` must be a directory.", probe_dir.display()));
+            }
+            continue;
+        }
         if s.starts_with("adapter.") {
             return Err(anyhow!(
                 "Probe folder `{}` contains unexpected entry `{s}`. Name the executable Adapter file strictly `adapter` (with `#!` shebang + `chmod +x`, or compile optional `adapter.rs` via `mochi rust build {}/adapter.rs -o {}/adapter`).",
@@ -343,10 +403,28 @@ pub fn load_rust_probe_from_src(path: &Path, src: &str, cache_bin_dir: &Path, sp
         return Err(anyhow!("{}", format_file_error(&rs_path, &format!("--describe {viol}"), spill_dir, "probe_describe")));
     }
     if out.exit_code != Some(0) {
+        let code_str = out.exit_code.map_or_else(|| "signal/unknown".into(), |c| c.to_string());
         let err_s = String::from_utf8_lossy(&out.stderr_bytes);
-        return Err(anyhow!("{}", format_file_error(&rs_path, &format!("--describe failed: {}", err_s.trim()), spill_dir, "probe_describe")));
+        let out_s = String::from_utf8_lossy(&out.stdout_bytes);
+        let mut detail = format!("--describe failed (exit {code_str})");
+        if !err_s.trim().is_empty() { detail.push_str(&format!(": stderr: {}", err_s.trim())); }
+        if !out_s.trim().is_empty() { detail.push_str(&format!(" | stdout: {}", out_s.trim())); }
+        return Err(anyhow!("{}", format_file_error(&rs_path, &detail, spill_dir, "probe_describe")));
     }
     let mut spec: ProbeSpec = serde_json::from_slice(&out.stdout_bytes).with_context(|| format!("parse `--describe` JSON from {}", rs_path.display()))?;
+    let spec_name = spec.name.trim().to_string();
+    if spec_name.is_empty() {
+        return Err(anyhow!("`--describe` in {} returned an empty `name`.", rs_path.display()));
+    }
+    if let Some(folder_slug) = probe_dir.file_name().and_then(|n| n.to_str())
+        && spec_name != folder_slug
+    {
+        return Err(anyhow!(
+            "`--describe` `name` (`{spec_name}`) in {} does not match its Probe folder slug (`{folder_slug}`). Set `\"name\": \"{folder_slug}\"` in `--describe`.",
+            rs_path.display()
+        ));
+    }
+    spec.name = spec_name;
     if !spec.requests.is_empty() {
         return Err(anyhow!("`--describe` in {} must not embed inline `requests`; place test cases as JSON files in `public/` and `private/` inside `{}`.", rs_path.display(), probe_dir.display()));
     }
@@ -443,7 +521,8 @@ pub fn adapter_launch_cmd(path: &Path) -> Result<Vec<String>> {
     Err(anyhow!("Adapter '{}' is not executable and has no `#!` shebang. Either `chmod +x` a compiled binary (`mochi rust build <src.rs> -o {}`) or start line 1 with `#!<interpreter>`.", path.display(), path.display()))
 }
 
-/// Reject double-wrapped Probe stdin envelopes passed where raw `observed` Adapter output JSON is expected.
+/// Reject double-wrapped Probe stdin envelopes or Adapter NDJSON wire envelopes
+/// passed where raw `observed` Adapter output JSON is expected.
 pub fn reject_wrapped_probe_envelope(val: &Value, param_name: &str) -> Result<()> {
     let Some(obj) = val.as_object() else { return Ok(()); };
     let has_observed = obj.contains_key("observed");
@@ -453,13 +532,43 @@ pub fn reject_wrapped_probe_envelope(val: &Value, param_name: &str) -> Result<()
             "`{param_name}` must be ONLY the raw Adapter output JSON for `observed` — do NOT wrap it in `{{\"case_id\",\"payload\",\"expected\",\"observed\"}}` (Mochi injects `case_id`, `payload`, and `expected` from the case file automatically)."
         ));
     }
+    // Reject Adapter NDJSON response envelopes: {"id": <str>, "ok": <bool>, "output": <any>, ...}
+    let is_adapter_resp = obj.get("id").is_some_and(Value::is_string)
+        && obj.get("ok").is_some_and(Value::is_boolean)
+        && obj.contains_key("output")
+        && obj.keys().all(|k| matches!(k.as_str(), "id" | "ok" | "output" | "error" | "metadata"));
+    if is_adapter_resp {
+        return Err(anyhow!(
+            "`{param_name}` received an Adapter NDJSON response envelope. Pass ONLY the unwrapped `output` value from the Adapter response — Mochi strips `{{\"id\",\"ok\",\"output\"}}` automatically before piping `observed` into `probe.rs --check`."
+        ));
+    }
+    // Reject Adapter NDJSON request envelopes: {"op": "request"|"cleanup"|"finalize", "id": <str>, "action": <str>, "payload": <any>, ...}
+    let is_adapter_req = obj.get("op").and_then(Value::as_str).is_some_and(|op| matches!(op, "request" | "cleanup" | "finalize"))
+        && obj.get("id").is_some_and(Value::is_string)
+        && obj.get("action").is_some_and(Value::is_string)
+        && obj.contains_key("payload");
+    if is_adapter_req {
+        return Err(anyhow!(
+            "`{param_name}` received an Adapter NDJSON request envelope (`{{\"op\",\"id\",\"action\",\"payload\"}}`). Pass ONLY the unwrapped `output` value from the Adapter response — Mochi strips `{{\"id\",\"ok\",\"output\"}}` automatically before piping `observed` into `probe.rs --check`."
+        ));
+    }
     Ok(())
 }
 
 pub enum RustCheckOutcome {
     Pass(String),
-    Fail(String),
+    Fail { summary: String, exit_code: Option<i32>, silent: bool },
     PureViolation(String),
+}
+
+/// Checks whether a formatted `RequestOutcome::summary` came solely from a silent non-zero `rust check` exit
+/// (i.e. `probe.rs --check` printed nothing to stdout or stderr before exiting).
+pub fn is_synthesized_silent_check_summary(req_id: &str, summary: &str) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() { return true; }
+    let needle = format!("rust check `{req_id}` exited ");
+    let Some((_, rest)) = trimmed.split_once(&needle) else { return false; };
+    rest.lines().next().unwrap_or("").trim().parse::<i32>().is_ok()
 }
 
 pub async fn run_rust_check_typed(binary: &Path, req: &ProbeRequest, observed: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<RustCheckOutcome> {
@@ -473,25 +582,35 @@ pub async fn run_rust_check_typed(binary: &Path, req: &ProbeRequest, observed: &
         return Ok(RustCheckOutcome::PureViolation(format!("{viol}{extra}")));
     }
     let ok = out.exit_code == Some(0);
+    let silent = out_s.is_empty() && err_s.is_empty();
     let msg = if ok { if out_s.is_empty() { err_s } else { out_s } }
         else if err_s.is_empty() { out_s } else if out_s.is_empty() { err_s } else { format!("{err_s}\n{out_s}") };
     let mut summary = if msg.is_empty() { format!("rust check `{}` exited {}", req.id, out.exit_code.unwrap_or(-1)) } else { msg };
     if !ok && is_cli_argv_mismatch(&summary) {
         summary.push_str("\nNote: Mochi invokes the Probe binary as `<bin> --check <case_id>` and pipes `{\"case_id\", \"payload\", \"expected\", \"observed\"}` JSON on stdin.");
     }
-    Ok(if ok { RustCheckOutcome::Pass(summary) } else { RustCheckOutcome::Fail(summary) })
+    Ok(if ok {
+        RustCheckOutcome::Pass(summary)
+    } else {
+        RustCheckOutcome::Fail { summary, exit_code: out.exit_code, silent }
+    })
 }
 
 pub async fn run_rust_check_caged(binary: &Path, req: &ProbeRequest, observed: &Value, timeout_ms: u64, sandbox_enabled: bool) -> Result<(bool, String)> {
     match run_rust_check_typed(binary, req, observed, timeout_ms, sandbox_enabled).await? {
         RustCheckOutcome::Pass(s) => Ok((true, s)),
-        RustCheckOutcome::Fail(s) | RustCheckOutcome::PureViolation(s) => Ok((false, s)),
+        RustCheckOutcome::Fail { summary, .. } | RustCheckOutcome::PureViolation(summary) => Ok((false, summary)),
     }
 }
 
 fn is_cli_argv_mismatch(msg: &str) -> bool {
     let lo = msg.to_ascii_lowercase();
     lo.contains("usage:") || lo.contains("unknown command") || lo.contains("--req") || lo.contains("--input")
+}
+
+fn is_unhandled_case_dispatch(msg: &str) -> bool {
+    let lo = msg.to_ascii_lowercase();
+    lo.contains("unknown case") || lo.contains("unhandled case") || lo.contains("missing case")
 }
 
 fn strip_rust_comments_and_strings(src: &str) -> String {
@@ -551,7 +670,7 @@ fn strip_rust_comments_and_strings(src: &str) -> String {
     out
 }
 
-fn contains_ident_token(hay: &str, needle: &str) -> bool {
+fn contains_ident(hay: &str, needle: &str, require_right_boundary: bool) -> bool {
     let (hb, nb) = (hay.as_bytes(), needle.as_bytes());
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut start = 0;
@@ -559,29 +678,160 @@ fn contains_ident_token(hay: &str, needle: &str) -> bool {
         let abs = start + pos;
         let left_ok = abs == 0 || !is_id(hb[abs - 1]) || !is_id(nb[0]);
         let end = abs + nb.len();
-        let right_ok = end == hb.len() || !is_id(hb[end]) || !is_id(nb[nb.len() - 1]);
+        let right_ok = !require_right_boundary || end == hb.len() || !is_id(hb[end]) || !is_id(nb[nb.len() - 1]);
         if left_ok && right_ok { return true; }
         start = abs + 1;
     }
     false
 }
 
+fn contains_method_call(hay: &str, method: &str) -> bool {
+    let (hb, mb) = (hay.as_bytes(), method.as_bytes());
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < hb.len() {
+        if hb[i] == b'.' && (i == 0 || hb[i - 1] != b'.') {
+            let mut j = i + 1;
+            while j < hb.len() && hb[j].is_ascii_whitespace() { j += 1; }
+            if hb[j..].starts_with(mb) {
+                let after = j + mb.len();
+                if after == hb.len() || !is_id(hb[after]) {
+                    let mut k = after;
+                    while k < hb.len() && hb[k].is_ascii_whitespace() { k += 1; }
+                    if k < hb.len() && hb[k] == b'(' { return true; }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn audit_grouped_std_imports(norm: &str, push_hit: &mut impl FnMut(&'static str)) {
+    let hb = norm.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(pos) = norm[start..].find("std::") {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_id(hb[abs - 1]);
+        let mut j = abs + "std::".len();
+        while j < hb.len() && hb[j].is_ascii_whitespace() { j += 1; }
+        if left_ok && j < hb.len() && hb[j] == b'{' {
+            let mut depth = 1usize;
+            let body_start = j + 1;
+            let mut k = body_start;
+            while k < hb.len() && depth > 0 {
+                match hb[k] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                k += 1;
+            }
+            if depth == 0 {
+                let body = &norm[body_start..k - 1];
+                let mut item_start = 0usize;
+                let mut inner_depth = 0usize;
+                let bb = body.as_bytes();
+                let mut check_item = |raw_item: &str| {
+                    let item = raw_item.trim();
+                    let lead: String = item.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    match lead.as_str() {
+                        "fs" => push_hit("filesystem (`std::{...fs...}`)"),
+                        "net" => push_hit("network (`std::{...net...}`)"),
+                        "process" => {
+                            let rest = item["process".len()..].trim();
+                            let only_exit = rest.strip_prefix("::exit").is_some_and(|tail| {
+                                tail.is_empty()
+                                    || (tail.as_bytes()[0].is_ascii_whitespace()
+                                        && tail.trim_start().strip_prefix("as").is_some_and(|after| {
+                                            after.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
+                                        }))
+                            });
+                            if !only_exit {
+                                push_hit("subprocess (`std::{...process...}`)");
+                            }
+                        }
+                        _ => {}
+                    }
+                };
+                for idx in 0..bb.len() {
+                    match bb[idx] {
+                        b'{' => inner_depth += 1,
+                        b'}' => inner_depth = inner_depth.saturating_sub(1),
+                        b',' if inner_depth == 0 => {
+                            check_item(&body[item_start..idx]);
+                            item_start = idx + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                check_item(&body[item_start..]);
+            }
+        }
+        start = abs + "std::".len();
+    }
+}
+
 /// Deterministic Stage-1 static audit rejecting forbidden OS filesystem/subprocess/network APIs in pure stdin Probes
 /// (ensures `--no-sandbox` enforces the same pure-oracle contract as kernel-caged runs).
 pub fn audit_probe_source_purity(src: &str) -> Vec<String> {
     let stripped = strip_rust_comments_and_strings(src);
-    let norm = stripped.replace(" :: ", "::").replace(":: ", "::").replace(" ::", "::");
-    const FORBIDDEN: &[(&str, &str)] = &[
+    let mut norm = stripped;
+    loop {
+        let next = norm.replace(" :: ", "::").replace(":: ", "::").replace(" ::", "::");
+        if next.len() == norm.len() { break; }
+        norm = next;
+    }
+    const FORBIDDEN_EXACT: &[(&str, &str)] = &[
         ("std::fs", "filesystem (`std::fs`)"), ("::fs::", "filesystem (`::fs::`)"),
-        ("fs::read", "filesystem (`fs::read*`)"), ("fs::write", "filesystem (`fs::write`)"),
-        ("fs::File", "filesystem (`fs::File`)"), ("fs::metadata", "filesystem (`fs::metadata`)"),
-        ("fs::read_dir", "filesystem (`fs::read_dir`)"), ("File::open", "filesystem (`File::open`)"),
+        ("fs::write", "filesystem (`fs::write`)"), ("fs::copy", "filesystem (`fs::copy`)"),
+        ("fs::rename", "filesystem (`fs::rename`)"), ("fs::File", "filesystem (`fs::File`)"),
+        ("fs::metadata", "filesystem (`fs::metadata`)"), ("fs::symlink_metadata", "filesystem (`fs::symlink_metadata`)"),
+        ("fs::canonicalize", "filesystem (`fs::canonicalize`)"), ("File::open", "filesystem (`File::open`)"),
         ("File::create", "filesystem (`File::create`)"), ("OpenOptions", "filesystem (`OpenOptions`)"),
-        ("std::process::Command", "subprocess (`std::process::Command`)"), ("Command::new", "subprocess (`Command::new`)"),
+        ("std::process::Command", "subprocess (`std::process::Command`)"),
+        ("process::Command", "subprocess (`process::Command`)"), ("Command::new", "subprocess (`Command::new`)"),
         ("std::net", "network (`std::net`)"), ("TcpStream", "network (`TcpStream`)"),
         ("TcpListener", "network (`TcpListener`)"), ("UdpSocket", "network (`UdpSocket`)"),
+        ("Path::exists", "filesystem (`Path::exists`)"), ("Path::try_exists", "filesystem (`Path::try_exists`)"),
+        ("Path::is_file", "filesystem (`Path::is_file`)"), ("Path::is_dir", "filesystem (`Path::is_dir`)"),
+        ("Path::metadata", "filesystem (`Path::metadata`)"), ("Path::symlink_metadata", "filesystem (`Path::symlink_metadata`)"),
+        ("Path::canonicalize", "filesystem (`Path::canonicalize`)"), ("Path::read_dir", "filesystem (`Path::read_dir`)"),
+        ("PathBuf::exists", "filesystem (`PathBuf::exists`)"), ("PathBuf::try_exists", "filesystem (`PathBuf::try_exists`)"),
+        ("PathBuf::is_file", "filesystem (`PathBuf::is_file`)"), ("PathBuf::is_dir", "filesystem (`PathBuf::is_dir`)"),
+        ("PathBuf::metadata", "filesystem (`PathBuf::metadata`)"), ("PathBuf::symlink_metadata", "filesystem (`PathBuf::symlink_metadata`)"),
+        ("PathBuf::canonicalize", "filesystem (`PathBuf::canonicalize`)"), ("PathBuf::read_dir", "filesystem (`PathBuf::read_dir`)"),
     ];
-    let hits: Vec<&str> = FORBIDDEN.iter().filter(|(tok, _)| contains_ident_token(&norm, tok)).map(|(_, lbl)| *lbl).collect();
+    const FORBIDDEN_PREFIX: &[(&str, &str)] = &[
+        ("fs::read", "filesystem (`fs::read*`)"),
+        ("fs::remove_", "filesystem (`fs::remove_*`)"),
+        ("fs::create_dir", "filesystem (`fs::create_dir*`)"),
+    ];
+    const FORBIDDEN_PATH_METHODS: &[(&str, &str)] = &[
+        ("exists", "filesystem (`.exists()`)"),
+        ("try_exists", "filesystem (`.try_exists()`)"),
+        ("is_file", "filesystem (`.is_file()`)"),
+        ("is_dir", "filesystem (`.is_dir()`)"),
+        ("metadata", "filesystem (`.metadata()`)"),
+        ("symlink_metadata", "filesystem (`.symlink_metadata()`)"),
+        ("canonicalize", "filesystem (`.canonicalize()`)"),
+        ("read_dir", "filesystem (`.read_dir()`)"),
+    ];
+    let mut hits: Vec<&'static str> = Vec::new();
+    let mut push_hit = |lbl: &'static str| {
+        if !hits.contains(&lbl) { hits.push(lbl); }
+    };
+    for (tok, lbl) in FORBIDDEN_EXACT {
+        if contains_ident(&norm, tok, true) { push_hit(lbl); }
+    }
+    for (pfx, lbl) in FORBIDDEN_PREFIX {
+        if contains_ident(&norm, pfx, false) { push_hit(lbl); }
+    }
+    audit_grouped_std_imports(&norm, &mut push_hit);
+    for (method, lbl) in FORBIDDEN_PATH_METHODS {
+        if contains_method_call(&norm, method) { push_hit(lbl); }
+    }
     if hits.is_empty() { return Vec::new(); }
     vec![format!(
         "PURE ORACLE VIOLATION: Probe source uses forbidden OS I/O ({}). Probes run in a zero-workspace, zero-network cage and must validate Adapter stdin JSON only—have the Adapter read produced files or run commands and emit observed contents/rows in JSON instead of passing file paths or calling OS APIs inside `--check`.",
@@ -602,15 +852,32 @@ pub async fn validate_rust_probe_purity_with_src(binary: &Path, spec: &ProbeSpec
     }
     if spec.name.trim().is_empty() { errs.push("`--describe` returned an empty `name`.".into()); }
     if spec.requests.is_empty() { errs.push("Probe folder has zero case JSON files under `public/` or `private/`.".into()); return Ok(errs); }
-    let sentinels = [("empty `{}`", serde_json::json!({})), ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true}))];
+    let sentinels = [
+        ("empty `{}`", serde_json::json!({})),
+        ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true})),
+        ("`null`", serde_json::Value::Null),
+    ];
     for req in spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)) {
         for (label, input) in &sentinels {
             match run_rust_check_typed(binary, req, input, 5_000, sandbox_enabled).await {
                 Ok(RustCheckOutcome::Pass(_)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate `observed` against `payload`/`expected` rather than ignoring stdin or passing vacuously.", req.id)); break; }
                 Ok(RustCheckOutcome::PureViolation(msg)) => { errs.push(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)); break; }
-                Ok(RustCheckOutcome::Fail(msg)) if is_cli_argv_mismatch(&msg) => { errs.push(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, msg.chars().take(240).collect::<String>())); break; }
-                Ok(RustCheckOutcome::Fail(msg)) if msg.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed `observed` JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, msg.chars().take(180).collect::<String>())); break; }
-                Ok(RustCheckOutcome::Fail(_)) => {}
+                Ok(RustCheckOutcome::Fail { summary, .. }) if is_cli_argv_mismatch(&summary) => { errs.push(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, summary.chars().take(240).collect::<String>())); break; }
+                Ok(RustCheckOutcome::Fail { summary, .. }) if summary.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed `observed` JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, summary.chars().take(180).collect::<String>())); break; }
+                Ok(RustCheckOutcome::Fail { summary, exit_code, .. }) if exit_code != Some(1) => {
+                    let code_str = exit_code.map_or_else(|| "signal/unknown".into(), |c| c.to_string());
+                    errs.push(format!("RustCheck `{}` exited with unexpected status {code_str} (expected exit code 1) on {label} ({}) — handle malformed/missing `observed` safely and exit 1 with a clear stderr message.", req.id, summary.chars().take(180).collect::<String>()));
+                    break;
+                }
+                Ok(RustCheckOutcome::Fail { silent: true, .. }) => {
+                    errs.push(format!("RustCheck `{}` exited 1 silently (empty stdout and stderr) on {label} — `--check` must print the exact failing check/field to stderr before calling `std::process::exit(1)`.", req.id));
+                    break;
+                }
+                Ok(RustCheckOutcome::Fail { summary, .. }) if is_unhandled_case_dispatch(&summary) => {
+                    errs.push(format!("RustCheck `{}` failed case dispatch on {label} ({}) — `--check` must handle every case JSON in `public/` and `private/`.", req.id, summary.chars().take(180).collect::<String>()));
+                    break;
+                }
+                Ok(RustCheckOutcome::Fail { .. }) => {}
                 Err(e) => { errs.push(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id)); break; }
             }
         }

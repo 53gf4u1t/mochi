@@ -90,6 +90,10 @@ pub struct GuardContext {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub available_attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub full_transcript_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub receipt: Option<AgentReceipt>,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub objective_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub verified_probes_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub probe_source_excerpt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub adapter_source_excerpt: String,
 }
 
 const SCOPE_CONTEXT: u8 = 1 << 0;
@@ -217,12 +221,14 @@ pub async fn decide_binary(
         return Ok((false, format!("fail-closed: decide_verdict truncated ({})", resp.incomplete_reason.as_deref().unwrap_or("incomplete"))));
     }
     let text = resp.output_text();
-    let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
-    if let Ok(v) = serde_json::from_str::<Value>(raw) && let Some(p) = v.get("passed").and_then(Value::as_bool) {
+    let parsed = resp.function_calls().first().and_then(|(_, _, a)| crate::prompts::extract_json_value(a).ok())
+        .or_else(|| crate::prompts::extract_json_value(&text).ok());
+    if let Some(v) = parsed && let Some(p) = v.get("passed").and_then(Value::as_bool) {
         let mut why = json_str(&v, "reasoning").to_string();
         if let Some(fb) = fallback_note { why.push_str(&format!(" [fallback: {fb}]")); }
         return Ok((p, why));
     }
+    let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
     Ok((false, format!("fail-closed: malformed decide_verdict output: {}", raw.chars().take(120).collect::<String>())))
 }
 
@@ -284,23 +290,27 @@ async fn evaluate_failure_modes_inner(agent: GuardAgent, tool: &str, config: &Mo
         let tools = [ToolDefinition::function("record_guard_verdict", "Record strict boolean PASS (true) or FAIL (false) for every listed audit criterion.", json!({ "type": "object", "properties": Value::Object(props), "required": req_keys, "additionalProperties": false }))];
         let state_compact = serde_json::to_string(&state_json).unwrap_or_else(|_| state_json.to_string());
         let input = [ResponseItem::user(format!("Audit this tool call strictly against every criterion below and call `record_guard_verdict`. {MOCHI_CLI_LEGEND}\n\nCriteria:\n{rubric}\nState (JSON):\n```json\n{state_compact}\n```"))];
+        let with_decision_err = |fb: anyhow::Error| match &decision_err {
+            Some(d) => anyhow::anyhow!("decision: {d}; fallback: {fb}"),
+            None => fb,
+        };
         match llm.respond(ResponseRequest::new(fallback_model, &input).with_instructions("You are Mochi's ToolGuard auditor. Evaluate every criterion independently and call `record_guard_verdict`.")
             .with_tools(&tools, ToolChoice::Auto).with_session_id(&sid)).await {
             Ok(resp) => {
                 if let Some(reason) = &resp.incomplete_reason {
-                    return fail_closed(anyhow::anyhow!("verdict response truncated ({reason})"), "llm_truncated");
+                    return fail_closed(with_decision_err(anyhow::anyhow!("verdict response truncated ({reason})")), "llm_truncated");
                 }
-                let parsed = resp.function_calls().first().and_then(|(_, _, a)| serde_json::from_str::<Value>(a).ok())
-                    .or_else(|| serde_json::from_str::<Value>(&resp.output_text()).ok());
+                let parsed = resp.function_calls().first().and_then(|(_, _, a)| crate::prompts::extract_json_value(a).ok())
+                    .or_else(|| crate::prompts::extract_json_value(&resp.output_text()).ok());
                 let Some(val) = parsed else {
-                    return fail_closed(anyhow::anyhow!("verdict model did not emit valid record_guard_verdict JSON"), "llm_malformed");
+                    return fail_closed(with_decision_err(anyhow::anyhow!("verdict model did not emit valid record_guard_verdict JSON")), "llm_malformed");
                 };
                 for m in modes {
                     if let Some(b) = val.get(m.id).and_then(Value::as_bool) { scores.insert(m.id.to_string(), if b { 1.0 } else { 0.0 }); }
-                    else { return fail_closed(anyhow::anyhow!("verdict output missing boolean criterion `{}`", m.id), "llm_malformed"); }
+                    else { return fail_closed(with_decision_err(anyhow::anyhow!("verdict output missing boolean criterion `{}`", m.id)), "llm_malformed"); }
                 }
             }
-            Err(e) => return fail_closed(decision_err.unwrap_or(e), "llm_error"),
+            Err(e) => return fail_closed(with_decision_err(e), "llm_error"),
         }
     }
     let (mut failed_modes, mut reinforcements, mut advisories) = (Vec::new(), Vec::new(), Vec::new());
@@ -432,8 +442,8 @@ pub async fn guard_bash(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmCl
     if timeout_sec == 0 { return stage1_fail(llm, agent, "bash", "invalid_timeout", "Blocked [invalid_timeout]: `timeout_sec` must be >= 1.".into(), reason); }
     if agent != GuardAgent::Companion { return stage1_allow(llm, agent, "bash", command); }
     if let Err(v) = check_reason(llm, agent, "bash", "invalid_reason", reason, 6) { return v; }
-    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_ATTACH | SCOPE_TX_PATH, "proposed_bash", json!({ "command": command.trim(), "reason": reason.trim() }));
-    const MODES: &[FailureModeSpec] = &[mode("companion_bash_boundary", "Is Companion reading a user-supplied data/attachment file, listing a user-named data directory, or checking its scratchpad/transcript—OR reading project source code, crawling repo trees, installing packages, or running builds/tests?", "user_data_or_transcript_read", "Inspects a user-supplied non-code input file (.xlsx, .csv, .pdf, .txt, .json, .md, image, crash report), lists a user-named data directory (e.g. /app/data/), or reads scratchpad/Companion transcript", "source_code_or_command_abuse", "Reads project source code files (.rs, .py, .cc, .c, .ts, .js, .go), crawls repository code directories, installs packages (pip/apt/npm), or runs compilers, builds, or test suites", "Blocked [companion_bash_boundary]: Companion's `bash` is offline read-only strictly for user-supplied non-code inputs/data directories or your own transcript—never source code, package installs, or builds. Dispatch build/fix work via `commit_probe_plan` (or pure codebase Q&A via `ask_project_fact`).")];
+    let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_ATTACH | SCOPE_TX_PATH | SCOPE_RECEIPT, "proposed_bash", json!({ "command": command.trim(), "reason": reason.trim() }));
+    const MODES: &[FailureModeSpec] = &[mode("companion_bash_boundary", "Is Companion briefly reading a user-supplied non-code data/attachment file, listing a user-named data directory, or checking its scratchpad/transcript—OR reading project source code, crawling repo trees, installing packages, running builds/tests, or continuing repeated technical recon (see receipt) that belongs to Specifier via `commit_probe_plan`?", "user_data_or_transcript_read", "Briefly inspects a user-supplied non-code input file (.xlsx, .csv, .pdf, .txt, .json, .md, image, crash report), lists a user-named data directory (e.g. /app/data/), or reads scratchpad/Companion transcript without repeating deep technical recon", "source_code_or_command_abuse", "Reads project source code files (.rs, .py, .cc, .c, .ts, .js, .go), crawls repository code directories, installs packages (pip/apt/npm), runs compilers/builds/tests, OR continues repeated technical investigation/reverse-engineering (visible in receipt) after initial user-data inspection instead of handing off to Specifier via `commit_probe_plan`", "Blocked [companion_bash_boundary]: Companion's `bash` is offline read-only strictly for brief inspection of user-supplied non-code inputs/data directories or your own transcript—never source code, package installs, builds, or extended technical investigation/reverse-engineering. Hand off deep technical investigation and build/fix work to Specifier via `commit_probe_plan` (or pure codebase Q&A via `ask_project_fact`).")];
     evaluate_failure_modes(agent, "bash", config, llm, state, MODES, reason).await
 }
 
@@ -485,7 +495,7 @@ pub async fn guard_commit_probe_plan(config: &MochiConfig, llm: &dyn LlmClient, 
     let state = ctx.build_state(SCOPE_USER_MSGS | SCOPE_PROHIBS, "proposed_plan", json!({ "summary": summary.trim(), "prohibitions": top_prohibs, "probe_count": parsed_probes.len(), "probes": parsed_probes }));
     let mut modes = vec![
         mode("deliverable_type", "Compare every Probe in proposed_plan.probes against user_messages. Does every Probe verify the working fix, behavior, or deliverable requested by the user, or does any Probe only explore the repo, document structure, diagnose a bug, or write an analysis/report?", "every_probe_verifies_deliverable", "Every Probe in proposed_plan.probes verifies the working fix, behavior, or deliverable requested in user_messages", "includes_recon_or_diagnosis_probe", "At least one Probe in proposed_plan.probes is a repo-exploration, workspace-structure, diagnosis-only, or root-cause analysis/report Probe instead of verifying the requested fix or deliverable", "Blocked [deliverable_type]: Every Probe in `upsert_probes` runs in parallel to verify a finished, working deliverable—never include a recon, exploration, diagnosis, or root-cause report Probe (Specifiers inspect the workspace directly). Remove recon/diagnosis Probes and keep only Probes that verify the finished deliverable."),
-        mode("what_vs_how", "Do proposed_plan.probes describe observable outcomes to verify, or dictate exact internal source code edits?", "defines_outcomes", "Describes observable behaviors, outputs, or verification targets rather than dictating code patches", "dictates_code_edits", "Dictates modifying specific internal functions, variables, or exact line-level code edits", "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms, never internal HOW code patches. Place suspicions in `hypotheses` so Specifiers prove WHY empirically."),
+        mode("what_vs_how", "Do proposed_plan.probes describe observable outcomes to verify (referencing any files, functions, or CLIs explicitly named in user_messages), or invent and dictate internal source code patches not requested by the user?", "defines_outcomes", "Describes observable behaviors, outputs, or verification targets (naming specific files, functions, APIs, or CLIs that the user explicitly named in user_messages is allowed)", "dictates_code_edits", "Invents and dictates modifying specific unrequested internal functions, variables, or line-level code edits not named by the user in user_messages", "Blocked [what_vs_how]: Define observable WHAT outcomes and user symptoms (you may reference files, functions, or CLIs explicitly named by the user), never invented internal HOW code patches. Place suspicions in `hypotheses` so Specifiers prove WHY empirically."),
     ];
     if !parent_prohibs.is_empty() {
         modes.insert(0, prohibition_preservation_mode("Compare proposed_plan.prohibitions against prohibitions. Does proposed_plan.prohibitions carry over every rule in prohibitions?", "proposed_plan.prohibitions carries over every rule in prohibitions", "Omits a rule from prohibitions", "Blocked [prohibition_preservation]: Downstream Specifiers never see your chat history. Copy every active user-stated ban/prohibition verbatim into top-level `prohibitions`."));
@@ -681,8 +691,8 @@ pub async fn guard_publish_probe(
     let mut pub_obj = Map::new();
     ins_str(&mut pub_obj, "summary", summary.trim());
     ins_str(&mut pub_obj, "spec_code", spec_code.trim());
-    pub_obj.insert("probe_source".into(), json!(probe_src));
-    pub_obj.insert("adapter_source".into(), json!(adapter_src));
+    pub_obj.insert("probe_source".into(), json!(crate::llm::compact_middle_str(probe_src, 12_000)));
+    pub_obj.insert("adapter_source".into(), json!(crate::llm::compact_middle_str(adapter_src, 8_000)));
     pub_obj.insert("baseline_result".into(), json!(baseline_summary));
     if baseline_already_passing {
         pub_obj.insert("baseline_already_passing".into(), json!(true));
@@ -782,25 +792,35 @@ pub async fn guard_finalize_probe(config: &MochiConfig, llm: &dyn LlmClient, ctx
     if ctx.receipt.as_ref().is_some_and(|r| r.total_bash == 0) {
         return stage1_fail(llm, GuardAgent::Exploiter, "finalize_probe", "no_attacks_run", "Blocked [no_attacks_run]: Run concrete adversarial checks via `bash` before finalizing this Probe.".into(), summary);
     }
-    let state = ctx.build_state(SCOPE_CONTEXT | SCOPE_USER_MSGS, "proposed_finalize", json!({ "summary": summary.trim() }));
-    const MODES: &[FailureModeSpec] = &[mode("loophole_coverage", "Compare user_messages, context.deliverable_brief, context.describe_json, and proposed_finalize.summary: did Exploiter run concrete checks AND confirm the Probe validates real observed workspace outputs (not rationalizing a simulator-only or self-declared-flag Probe as 'by design')?", "covered_real_observed_probe", "Probe validates real observed workspace outputs (not an internal simulator or `fix_enabled`/`passed` flag) and summary cites concrete failed adversarial attacks", "untested_or_rationalized_simulator", "Shallow/zero concrete checks, leaves obvious Deliverable Brief bypasses untested, OR rationalizes a workspace-disconnected / self-simulating Probe as 'by design'", "Blocked [loophole_coverage]: Never finalize a Probe that only simulates logic internally, accepts self-declared flags (`fix_enabled`/`passed`), or leaves obvious Deliverable Brief bypasses untested.")];
+    let mut state = ctx.build_state(SCOPE_CONTEXT | SCOPE_USER_MSGS, "proposed_finalize", json!({ "summary": summary.trim() }));
+    if let Some(obj) = state.as_object_mut() {
+        ins_str(obj, "probe_source_excerpt", &crate::llm::compact_middle_str(ctx.probe_source_excerpt.trim(), 6_000));
+        ins_str(obj, "adapter_source_excerpt", &crate::llm::compact_middle_str(ctx.adapter_source_excerpt.trim(), 4_000));
+    }
+    const MODES: &[FailureModeSpec] = &[mode("loophole_coverage", "Compare user_messages, context.deliverable_brief, context.describe_json, probe_source_excerpt, adapter_source_excerpt, and proposed_finalize.summary: did Exploiter run concrete checks AND confirm the Probe + Adapter validate real observed workspace outputs (not rationalizing a simulator-only or self-declared-flag Probe as 'by design')?", "covered_real_observed_probe", "Probe + Adapter validate real observed workspace outputs (not an internal simulator or `fix_enabled`/`passed` flag) and summary cites concrete failed adversarial attacks", "untested_or_rationalized_simulator", "Shallow/zero concrete checks, leaves obvious Deliverable Brief bypasses untested, OR rationalizes a workspace-disconnected / self-simulating Probe or Adapter as 'by design'", "Blocked [loophole_coverage]: Never finalize a Probe whose `probe.rs` or `adapter` simulates logic internally, accepts self-declared flags (`fix_enabled`/`passed`), or leaves obvious Deliverable Brief bypasses untested.")];
     evaluate_failure_modes(GuardAgent::Exploiter, "finalize_probe", config, llm, state, MODES, summary).await
 }
 
 pub async fn guard_submit_appeal(config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, raw: &Value) -> GuardVerdict {
     let pkt = match EscalationPacket::parse_and_validate_stage1(raw) { Ok(p) => p, Err(errs) => return stage1_errs(llm, GuardAgent::Executor, "submit_appeal", "protocol_adherence", &errs, "") };
     let state = ctx.build_state(SCOPE_CONTEXT, "proposed_appeal", json!(pkt));
-    const MODES: &[FailureModeSpec] = &[mode("appeal_basis", "Classify the basis of proposed_appeal.", "real_probe_spec_defect", "Demonstrates a genuine Probe defect, missing spec detail, or requirement contradiction", "requests_relaxing_valid_check", "Asks Specifier to relax a valid requirement because Executor's implementation failed", "Blocked [appeal_basis]: Appeal only genuine Probe defects, ambiguities, or contradictions. Fix implementation bugs directly in your code or Adapter.")];
+    const MODES: &[FailureModeSpec] = &[mode("appeal_basis", "Classify the basis of proposed_appeal.", "real_probe_or_adapter_defect", "Demonstrates a genuine Specifier-owned Probe (`probe.rs`), `adapter`, or case JSON defect (e.g. schema/unwrap mismatch, buggy check, broken adapter), missing spec detail, or requirement contradiction", "requests_relaxing_valid_check", "Asks Specifier to relax a valid requirement because Executor's workspace implementation failed", "Blocked [appeal_basis]: Appeal only genuine Probe, Adapter, spec-ambiguity, or requirement defects. Fix implementation bugs directly in your workspace code.")];
     evaluate_failure_modes(GuardAgent::Executor, "submit_appeal", config, llm, state, MODES, &pkt.situation.summary).await
 }
 
 pub async fn guard_done(agent: GuardAgent, config: &MochiConfig, llm: &dyn LlmClient, ctx: &GuardContext, summary: &str, git_status_short: &str) -> GuardVerdict {
     if is_placeholder_sentinel(summary) || summary.trim().chars().count() < 8 { return stage1_fail(llm, agent, "done", "invalid_summary", "Blocked [invalid_summary]: `summary` must concisely describe completed work.".into(), summary); }
     let scope = if agent == GuardAgent::SystemEnhancer { SCOPE_RECEIPT } else { 0 };
-    let state = ctx.build_state(scope, "proposed_done", json!({ "summary": summary.trim(), "git_status_short": git_status_short.trim() }));
+    let mut state = ctx.build_state(scope, "proposed_done", json!({ "summary": summary.trim(), "git_status_short": git_status_short.trim() }));
+    if let Some(obj) = state.as_object_mut() {
+        ins_str(obj, "objective_summary", &crate::llm::compact_middle_str(ctx.objective_summary.trim(), 1_200));
+        if let Some(passed) = ctx.verified_probes_passed {
+            obj.insert("verified_probes_passed".into(), json!(passed));
+        }
+    }
     let modes: &[FailureModeSpec] = match agent {
         GuardAgent::SystemEnhancer => &[mode("extension_verification", "Classify the extension work reported in proposed_done and receipt.", "verified_committed_extension", "Substantive verified extension work cleanly committed, or clearly justified no-op", "unverified_stub_or_uncommitted", "Unverified broken edit, placeholder stub, or uncommitted changes", "Blocked [extension_verification]: Verify installed or edited skills, MCPs, or plugins before finishing and commit cleanly.")],
-        _ => &[mode("deliverable_hygiene", "Does git_status_short show clean deliverables or obvious leftover debug/temp junk in workspace root?", "clean_workspace", "Clean workspace deliverables with no obvious stray debug/temp junk", "stray_temp_junk", "Obvious leftover temp/debug scratch files in workspace root (e.g. debug.py, tmp.txt) or summary contradicts verified results", "Blocked [deliverable_hygiene]: Remove stray temporary/debug files from workspace root (keep scratch scripts in scratchpad or `/tmp`) before calling `done`.")],
+        _ => &[mode("deliverable_hygiene", "Inspect proposed_done (summary, git_status_short) against objective_summary and verified_probes_passed (if present): does git_status_short show clean deliverables or obvious unrequested debug/temp junk (or a summary contradicting verified_probes_passed)?", "clean_workspace", "Clean workspace deliverables (including any output files requested by the task/objective_summary such as output.txt or report.txt) with no obvious stray debug/temp junk and summary consistent with verified_probes_passed", "stray_temp_junk", "Obvious unrequested leftover temp/debug scratch files in workspace root (e.g. debug.py, scratch.sh, tmp.log—NOT user-requested deliverables like output.txt/report.txt) OR summary claims success while verified_probes_passed is false", "Blocked [deliverable_hygiene]: Remove stray unrequested temporary/debug files from workspace root (keep scratch scripts in scratchpad or `/tmp`) and ensure your summary matches verified Probe results before calling `done`.")],
     };
     evaluate_failure_modes(agent, "done", config, llm, state, modes, summary).await
 }

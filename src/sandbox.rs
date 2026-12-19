@@ -66,7 +66,7 @@ pub struct SandboxPolicy {
     pub protected_probe_dirs: Vec<PathBuf>,
     pub protected_repo_root: Option<PathBuf>,
     pub extensions_dir: Option<PathBuf>, pub ephemeral_extensions_dir: Option<PathBuf>,
-    pub extensions_writable: bool, pub workspace_readonly: bool, pub scratchpad_only_writes: bool,
+    pub extensions_writable: bool, pub workspace_readonly: bool,
     pub bridge: Option<(String, u16, String)>,
     pub(crate) extra_allowed: Arc<RwLock<Vec<PathBuf>>>, pub(crate) allow_network: Arc<AtomicBool>,
 }
@@ -83,7 +83,7 @@ impl SandboxPolicy {
             readonly_paths: Vec::new(), hidden_paths: Vec::new(), probes_public_only_dir: None,
             protected_probe_dirs: Vec::new(), protected_repo_root: None,
             extensions_dir: None, ephemeral_extensions_dir: None,
-            extensions_writable: false, workspace_readonly: false, scratchpad_only_writes: false, bridge: None,
+            extensions_writable: false, workspace_readonly: false, bridge: None,
             extra_allowed: Arc::new(RwLock::new(cfg.extra_allowed_paths.iter().map(|p| canonicalize_best_effort(p)).collect())),
             allow_network: Arc::new(AtomicBool::new(false)),
         }
@@ -125,7 +125,6 @@ impl SandboxPolicy {
         self
     }
     pub fn with_workspace_readonly(mut self, ro: bool) -> Self { self.workspace_readonly = ro; self }
-    pub fn with_scratchpad_only_writes(mut self, scratchpad_only: bool) -> Self { self.scratchpad_only_writes = scratchpad_only; self }
     pub fn with_bridge(mut self, addr: String, port: u16, token: String) -> Self { self.bridge = Some((addr, port, token)); self }
     pub fn add_allowed_path(&self, path: PathBuf) { let c = canonicalize_best_effort(&path); if let Ok(mut g) = self.extra_allowed.write() && !g.contains(&c) { g.push(c); } }
     pub fn set_allow_network(&self, allowed: bool) { self.allow_network.store(allowed, Ordering::Release); }

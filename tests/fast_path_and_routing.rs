@@ -83,7 +83,8 @@ fn living_ledger_records_probe_reports_and_preserves_across_reconcile() -> Resul
         outcomes: vec![RequestOutcome {
             request_id: "r1".into(), passed: true, from_cache: false, escalated: false, is_private: false,
             adapter_error: false, skipped: false,
-            confidence: None, summary: "ok".into(), raw_stdout: "{}".into(), cache_key: None, media_paths: vec![],
+            confidence: None, summary: "ok".into(), raw_stdout: "{}".into(), observed_preview: None, cache_key: None, media_paths: vec![],
+            escalation_prompt: None, escalation_request_id: None,
         }],
         cleanup_ok: true, cleanup_error: None, cache_hits: 0, elapsed_ms: 1_250,
     };

@@ -41,7 +41,7 @@ impl LlmClient for FailingClient {
 #[test]
 fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
     use mochi::config::{ModelRole, format_model_ref, parse_model_ref};
-    let mut s = UserSettings { provider: "opencode".into(), ..UserSettings::default() };
+    let mut s = UserSettings::default();
     s.set_api_key_for("opencode", "oc-key-1234567890".into());
     s.set_api_key_for("openrouter", "sk-or-v1-1234567890".into());
     // Both providers are authenticated simultaneously!

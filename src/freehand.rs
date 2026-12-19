@@ -4,10 +4,17 @@ use crate::{
     shell::{BashToolResult, run_bash_parallel_sandboxed, run_bash_sandboxed}, system_log::{self, SystemEventKind},
     tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_bash, guard_mark_prunable}, transcript::{SelfPruneStats, Transcript},
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use futures::future::join_all;
 use serde_json::Value;
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::Arc};
+
+#[derive(Debug)]
+pub struct ProbeTamperError(pub String);
+impl std::fmt::Display for ProbeTamperError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for ProbeTamperError {}
 
 pub struct FreehandDriver<'a> {
     pub workspace_dir: &'a Path, pub max_timeout_sec: u64, pub context_limit: usize, pub compaction_ratio: f32,
@@ -33,11 +40,14 @@ impl<'a> FreehandDriver<'a> {
         self.maybe_gc_or_compact_for(transcript, meter, llm, "freehand", "")
     }
     pub fn maybe_gc_or_compact_for(&self, transcript: &mut Transcript, meter: &ResourceMeter, llm: &dyn LlmClient, agent: &str, session_id: &str) -> Result<(Option<SelfPruneStats>, Option<usize>)> {
-        let pressure_force = transcript.pending_marked_count() > 0 && meter.scale_tokens(transcript.estimated_tokens()) >= meter.context_gate_threshold();
-        let force = transcript.should_compact(self.context_limit, self.compaction_ratio) || pressure_force;
+        let cal_tok = if meter.context_tokens > 0 { meter.context_tokens } else { meter.scale_tokens(transcript.estimated_tokens()) };
+        let pressure_force = transcript.pending_marked_count() > 0 && cal_tok >= meter.context_gate_threshold();
+        let force = transcript.calibrated_should_compact(cal_tok, self.context_limit, self.compaction_ratio) || pressure_force;
         let pruned = transcript.collect_marked_if_optimal(self.cache_read_ratio, meter.remaining_turns(), force)?;
         if let Some(st) = &pruned { llm.record_self_prune(agent, session_id, st.dropped_count, st.tokens_saved); }
-        let compacted = (transcript.should_compact(self.context_limit, self.compaction_ratio) && transcript.emergency_compact(self.context_limit, self.compaction_ratio)?).then_some(transcript.compactions);
+        let post_cal_tok = if let Some(st) = &pruned { cal_tok.saturating_sub(meter.scale_tokens(st.tokens_saved)) } else { cal_tok };
+        let compacted = (transcript.calibrated_should_compact(post_cal_tok, self.context_limit, self.compaction_ratio)
+            && transcript.emergency_compact_calibrated(post_cal_tok, self.context_limit, self.compaction_ratio)?).then_some(transcript.compactions);
         Ok((pruned, compacted))
     }
     #[allow(clippy::too_many_arguments)]
@@ -65,21 +75,33 @@ impl<'a> FreehandDriver<'a> {
         if let Some(hashes) = &self.baseline_hashes { self.verify_hashes_with_guard(hashes).await?; }
         Ok(results.into_iter().map(|r| { let s = r.format_compact(); (r, s) }).collect())
     }
+    pub async fn verify_probe_integrity(&self) -> Result<()> {
+        if let Some(hashes) = &self.baseline_hashes { self.verify_hashes_with_guard(hashes).await?; }
+        Ok(())
+    }
     async fn verify_hashes_with_guard(&self, expected: &HashMap<PathBuf, String>) -> Result<()> {
         for (path, orig_hash) in expected {
-            let mut actual = hash_probe_file_async(path).await?;
-            if actual == *orig_hash { continue; }
-            if let Some(g) = &self.probe_write_guard {
-                let ok = |h: &str| h == orig_hash || g.is_permitted(path, h);
-                if ok(&actual) { continue; }
-                while g.active_writes() > 0 {
+            for attempt in 0..8 {
+                if let Some(g) = &self.probe_write_guard {
                     g.wait_until_idle().await;
-                    actual = hash_probe_file_async(path).await?;
-                    if ok(&actual) { break; }
                 }
-                if ok(&actual) { continue; }
+                let epoch_before = self.probe_write_guard.as_ref().map(|g| g.epoch()).unwrap_or(0);
+                let hash_res = hash_probe_file_async(path).await;
+                let changed_during_hash = self.probe_write_guard.as_ref().is_some_and(|g| g.active_writes() > 0 || g.epoch() != epoch_before);
+                match hash_res {
+                    Ok(actual) => {
+                        if actual == *orig_hash || self.probe_write_guard.as_ref().is_some_and(|g| g.is_permitted(path, &actual)) {
+                            break;
+                        }
+                        if changed_during_hash && attempt < 7 { continue; }
+                        return Err(anyhow::Error::new(ProbeTamperError(format!("Executor tampered with read-only probe file {}", path.display()))));
+                    }
+                    Err(e) => {
+                        if changed_during_hash && attempt < 7 { continue; }
+                        return Err(anyhow::Error::new(ProbeTamperError(e.to_string())));
+                    }
+                }
             }
-            return Err(anyhow!("Executor tampered with read-only probe file {}", path.display()));
         }
         Ok(())
     }

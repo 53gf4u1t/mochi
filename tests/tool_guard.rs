@@ -487,6 +487,7 @@ fn main() {
         context: "Local calc".into(),
         stake: 8,
         constraints: vec!["Offline only".into(), "do not search online solutions".into()],
+        baseline_already_passing: false,
     })?;
     fs::write(probe_dir.join("adapter"), "#!/usr/bin/env python3\nimport json,sys\nfor l in sys.stdin:\n r=json.loads(l); print(json.dumps({'id':r['id'],'ok':True,'output':{'ok':True}}),flush=True)\n if r.get('op')=='finalize': break\n")?;
 
@@ -2652,5 +2653,122 @@ async fn pillar3_context_gate_invalid_json_mark_prunable_stays_armed_and_increme
             assert!(matches!(out, CommonToolOutcome::Aborted(_)), "repeat #6 must abort via RejectedCallBreaker");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_guard_fenced_fallback_receipt_excerpts_and_done_context() -> Result<()> {
+    use mochi::tool_guard::{decide_binary, guard_done, guard_finalize_probe, guard_submit_appeal};
+
+    let tmp = tempdir()?;
+    let cfg = MochiConfig::for_workspace(tmp.path());
+    let plan_raw: serde_json::Value = serde_json::from_str(&mochi::protocol::sample_plan_json(false, &[]))?;
+
+    // 1. Markdown-fenced JSON from fallback chat LLM parses cleanly in both `llm_fallback_verdict` and `decide_binary`.
+    let fenced_llm = MockLlmClient::new([
+        ResponseItem::assistant("<think>check</think>\n```json\n{\"plan_substance\": true, \"note\": \"fenced ok\"}\n```"),
+        ResponseItem::assistant("```json\n{\"passed\": true, \"reasoning\": \"binary fenced ok\"}\n```"),
+    ]).with_guard_maps([Err("502 upstream gateway".into())]);
+    let (_, v_fenced) = guard_plan(GuardAgent::Executor, &cfg, &fenced_llm, &GuardContext::default(), &plan_raw, false)
+        .await
+        .expect("fenced JSON in llm_fallback_verdict must parse cleanly");
+    assert!(v_fenced.passed && v_fenced.backend == "llm_fallback_verdict");
+
+    let (bin_ok, bin_why) = decide_binary(
+        &fenced_llm, &cfg.decider_model, DeciderKind::Llm, &cfg.specifier_model,
+        "state".into(), "Check criteria.", "pass", "fail", "sid-bin",
+    ).await?;
+    assert!(bin_ok && bin_why.contains("binary fenced ok"), "got: ok={bin_ok}, why={bin_why}");
+
+    // 2. When BOTH Decision API and fallback fail, combined error preserves both reasons.
+    let both_err_llm = MockLlmClient::new(Vec::<ResponseItem>::new())
+        .with_guard_maps([Err("502 gateway down".into())]);
+    let v_both = guard_plan(GuardAgent::Executor, &cfg, &both_err_llm, &GuardContext::default(), &plan_raw, false)
+        .await
+        .expect_err("double failure must fail closed");
+    assert!(
+        v_both.feedback.contains("decision: 502 gateway down") && v_both.feedback.contains("fallback:"),
+        "combined error must preserve both decision and fallback errors: {}",
+        v_both.feedback
+    );
+
+    // 3. Companion `guard_bash` forwards `receipt` to Decision model state (B3 recon visibility).
+    let mut rec = AgentReceipt::default();
+    for i in 0..7 { rec.record_bash(&format!("head -n 20 /app/data/part_{i}.csv"), Some(0)); }
+    let comp_ctx = GuardContext {
+        latest_user_message: "Analyze /app/data and fix the parser.".into(),
+        receipt: Some(rec),
+        ..Default::default()
+    };
+    let cap_bash = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let vb = guard_bash(GuardAgent::Companion, &cfg, &cap_bash, &comp_ctx, "head -n 20 /app/data/part_8.csv", 10, "inspect another csv").await;
+    assert!(vb.passed);
+    let bash_st = &cap_bash.recorded_decision_states()[0].1;
+    assert_eq!(bash_st["receipt"]["total_bash"], json!(7), "Companion guard_bash must receive receipt: {bash_st}");
+
+    // 4. `guard_finalize_probe` forwards bounded `probe_source_excerpt` + `adapter_source_excerpt`.
+    let mut exp_rec = AgentReceipt::default();
+    exp_rec.record_bash("mochi probe run --probe demo", Some(1));
+    let huge_probe = format!("// head_probe\n{}// tail_probe\n", "let x = 1;\n".repeat(900));
+    let huge_adapter = format!("# head_adapter\n{}# tail_adapter\n", "x = 1\n".repeat(900));
+    let exp_ctx = GuardContext {
+        receipt: Some(exp_rec),
+        probe_source_excerpt: huge_probe,
+        adapter_source_excerpt: huge_adapter,
+        ..Default::default()
+    };
+    let cap_fin = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let vf = guard_finalize_probe(&cfg, &cap_fin, &exp_ctx, "Tested null, wrong values, and baseline shortcut; all rejected cleanly.").await;
+    assert!(vf.passed);
+    let fin_st = &cap_fin.recorded_decision_states()[0].1;
+    let ps = fin_st["probe_source_excerpt"].as_str().expect("probe_source_excerpt forwarded");
+    let asrc = fin_st["adapter_source_excerpt"].as_str().expect("adapter_source_excerpt forwarded");
+    assert!(ps.contains("head_probe") && ps.contains("tail_probe") && ps.contains("omitted"), "got: len={}", ps.len());
+    assert!(asrc.contains("head_adapter") && asrc.contains("tail_adapter") && asrc.contains("omitted"), "got: len={}", asrc.len());
+
+    // 5. `guard_done` forwards `verified_probes_passed` and `objective_summary` without adding `context`.
+    let done_ctx = GuardContext {
+        contract_toml: "unused = true\n".into(),
+        objective_summary: "Produce verified output.txt with sorted metrics".into(),
+        verified_probes_passed: Some(true),
+        ..Default::default()
+    };
+    let cap_done = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let vd = guard_done(GuardAgent::Executor, &cfg, &cap_done, &done_ctx, "Generated verified output.txt and passed all Probes", "?? output.txt").await;
+    assert!(vd.passed);
+    let done_st = &cap_done.recorded_decision_states()[0].1;
+    assert_eq!(done_st["verified_probes_passed"], json!(true));
+    assert_eq!(done_st["objective_summary"], json!("Produce verified output.txt with sorted metrics"));
+    assert!(done_st.get("context").is_none(), "guard_done must still omit raw contract context");
+
+    // 6. `guard_publish_probe` caps oversized probe/adapter sources cleanly via middle-compaction.
+    let cap_pub = MockLlmClient::new(Vec::<ResponseItem>::new());
+    let huge_pub_probe = format!("// phead\n{}// ptail\n", "let y = 2;\n".repeat(1_500));
+    let huge_pub_adapter = format!("# ahead\n{}# atail\n", "y = 2\n".repeat(1_500));
+    let vp = guard_publish_probe(&cfg, &cap_pub, &GuardContext::default(), "Publish large probe", "Verify output", &huge_pub_probe, &huge_pub_adapter, "FAIL on baseline", false).await;
+    assert!(vp.passed);
+    let pub_st = &cap_pub.recorded_decision_states()[0].1["proposed_publish"];
+    let pp_src = pub_st["probe_source"].as_str().unwrap();
+    let pa_src = pub_st["adapter_source"].as_str().unwrap();
+    assert!(pp_src.len() <= 12_100 && pp_src.contains("phead") && pp_src.contains("ptail") && pp_src.contains("omitted"));
+    assert!(pa_src.len() <= 8_100 && pa_src.contains("ahead") && pa_src.contains("atail") && pa_src.contains("omitted"));
+
+    // 7. `guard_submit_appeal` block feedback never instructs Executor to edit read-only Adapter.
+    let mut blk_appeal = HashMap::new();
+    blk_appeal.insert("appeal_basis".into(), 0.10f32);
+    let app_llm = MockLlmClient::new(Vec::<ResponseItem>::new()).with_guard_maps([Ok(Some(blk_appeal))]);
+    let va = guard_submit_appeal(&cfg, &app_llm, &GuardContext::default(), &json!({
+        "probe_name": "demo", "request_id": "r1", "is_executor_fault": false,
+        "summary": "Probe check rejected valid output due to unwrap mismatch",
+        "tried_and_failed": ["Ran mochi probe run and verified observed JSON"],
+        "commands_run": ["mochi probe run --probe demo"],
+        "observed_evidence": "observed={\"ok\":true} but probe.rs expected wrapper",
+        "flaw_analysis": "probe.rs reads observed.output instead of observed directly",
+        "requested_resolution": "Fix probe.rs to inspect observed directly"
+    })).await;
+    assert!(
+        !va.passed && va.stage == 2 && va.failed_modes == vec!["appeal_basis"] && !va.feedback.contains("or Adapter"),
+        "Executor cannot edit RO adapter: stage={} fm={:?} fb={}", va.stage, va.failed_modes, va.feedback
+    );
     Ok(())
 }

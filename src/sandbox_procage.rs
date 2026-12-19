@@ -99,6 +99,47 @@ fn is_secret_or_bridge_env(key: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_protect_excluding(
+    rules: &mut Vec<procage::policy::FsRule>,
+    target: &Path,
+    writable_carveouts: &[PathBuf],
+) -> Result<()> {
+    use procage::policy::{Access, FsRule, FsTarget};
+    use std::fs;
+    let canon = canonicalize_best_effort(target);
+    let Ok(meta) = fs::symlink_metadata(&canon) else { return Ok(()); };
+    if !meta.is_dir() {
+        rules.push(FsRule::new(Access::Protect, FsTarget::Literal(abs_path(&canon)?)));
+        return Ok(());
+    }
+    let nested: Vec<&PathBuf> = writable_carveouts
+        .iter()
+        .filter(|w| *w != &canon && w.starts_with(&canon))
+        .collect();
+    if nested.is_empty() {
+        rules.push(FsRule::new(Access::Protect, FsTarget::Subpath(abs_path(&canon)?)));
+        return Ok(());
+    }
+    let Ok(rd) = fs::read_dir(&canon) else { return Ok(()); };
+    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for child in children {
+        let Ok(cm) = fs::symlink_metadata(&child) else { continue; };
+        if nested.iter().any(|w| **w == child) {
+            continue;
+        }
+        if cm.is_dir() && nested.iter().any(|w| w.starts_with(&child)) {
+            push_protect_excluding(rules, &child, writable_carveouts)?;
+        } else if cm.is_dir() {
+            rules.push(FsRule::new(Access::Protect, FsTarget::Subpath(abs_path(&child)?)));
+        } else {
+            rules.push(FsRule::new(Access::Protect, FsTarget::Literal(abs_path(&child)?)));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathBuf], allow_network_once: bool) -> Result<procage::policy::Policy> {
     use procage::policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Port, Ports, presets};
     use std::{collections::BTreeSet, fs};
@@ -108,10 +149,12 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
     let mut p = if policy.workspace_readonly { presets::agent_readonly::v3(&root_ap) } else { presets::build::v3(&root_ap) };
     if policy.is_network_allowed() || allow_network_once { p.net = Network::Ip; }
     else if let Some((_, port, _)) = &policy.bridge && let Ok(bp) = Port::new(*port) { p.net = Network::Loopback(Ports::List(BTreeSet::from([bp]))); }
-    let mut rw_roots = vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), policy.conv_assets.clone(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
-    if policy.extensions_writable { for d in [&policy.extensions_dir, &policy.ephemeral_extensions_dir].into_iter().flatten() { let _ = fs::create_dir_all(d); rw_roots.push(d.clone()); } }
-    if let Ok(g) = policy.extra_allowed.read() { rw_roots.extend(g.iter().cloned()); }
-    rw_roots.extend(extra_once.iter().cloned());
+    let mut explicit_rw = vec![policy.project_scratchpad.clone(), policy.conv_scratchpad.clone(), policy.conv_assets.clone()];
+    if policy.extensions_writable { for d in [&policy.extensions_dir, &policy.ephemeral_extensions_dir].into_iter().flatten() { let _ = fs::create_dir_all(d); explicit_rw.push(d.clone()); } }
+    if let Ok(g) = policy.extra_allowed.read() { explicit_rw.extend(g.iter().cloned()); }
+    explicit_rw.extend(extra_once.iter().cloned());
+    let mut rw_roots = explicit_rw.clone();
+    rw_roots.extend([PathBuf::from("/tmp"), PathBuf::from("/private/tmp")]);
     // Security invariant: NEVER widen a nonexistent path to its parent directory.
     for root in rw_roots {
         let c = canonicalize_best_effort(&root);
@@ -127,6 +170,24 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
             let ap = abs_path(&canonicalize_best_effort(ro))?;
             push_fs(&mut p.fs, if ro.is_file() { FsTarget::Literal(ap) } else { FsTarget::Subpath(ap) }, [Access::Read, Access::Protect]);
         }
+    }
+    let mut writable_carveouts: Vec<PathBuf> = explicit_rw.iter().map(|r| canonicalize_best_effort(r)).collect();
+    if !policy.workspace_readonly {
+        writable_carveouts.push(canonicalize_best_effort(&policy.project_root));
+    }
+    writable_carveouts.sort();
+    writable_carveouts.dedup();
+    if policy.workspace_readonly {
+        push_protect_excluding(&mut p.fs, &policy.project_root, &writable_carveouts)?;
+    }
+    if let Some(orig) = &policy.protected_repo_root {
+        let (canon_orig, canon_ws) = (canonicalize_best_effort(orig), canonicalize_best_effort(&policy.project_root));
+        if canon_orig != canon_ws {
+            push_protect_excluding(&mut p.fs, &canon_orig, &writable_carveouts)?;
+        }
+    }
+    for pdir in &policy.protected_probe_dirs {
+        push_protect_excluding(&mut p.fs, pdir, &writable_carveouts)?;
     }
     let mut effective_hidden = policy.hidden_paths.clone();
     if let Some(pdir) = &policy.probes_public_only_dir {
@@ -192,6 +253,33 @@ fn collect_violations<'a>(
     (denied_paths, denied_net, notes)
 }
 
+#[cfg(unix)]
+struct PgidGuard(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl PgidGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid.and_then(|p| libc::pid_t::try_from(p).ok()).filter(|&p| p > 1))
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: `pgid > 1` is the process group led by the child spawned via `ProcessGroup::leader()`.
+            // Passing `-pgid` signals only that process group (never PID 0 / -1 / init).
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PgidGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 async fn spawn_uncaged(
     prog: impl AsRef<std::ffi::OsStr>,
     configure: impl FnOnce(&mut Command),
@@ -207,13 +295,19 @@ async fn spawn_uncaged(
     wrap.wrap(ProcessGroup::leader());
     wrap.wrap(KillOnDrop);
     let mut child = wrap.spawn().map_err(|e| anyhow!("spawn {label}: {e}"))?;
+    #[cfg(unix)]
+    let mut pgid_guard = PgidGuard::new(child.id());
     let stdin_job = stdin_bytes.and_then(|b| child.stdin().take().map(|si| (si, b)));
     let (out_rx, err_rx) = (child.stdout().take().expect("piped"), child.stderr().take().expect("piped"));
     let Some(res) = await_pipes(stdin_job, out_rx, err_rx, child.wait(), timeout_ms).await else {
+        #[cfg(unix)]
+        pgid_guard.kill_now();
         let _ = Box::into_pin(child.kill()).await;
         return Ok(timeout_output(timeout_ms));
     };
     let (out, err, st) = res?;
+    #[cfg(unix)]
+    pgid_guard.kill_now();
     Ok(make_output(st.code(), false, out, err, (Vec::new(), false, Vec::new())))
 }
 
@@ -234,7 +328,12 @@ pub async fn run_caged_command_with_net(workspace: &Path, command: &str, timeout
         let procage_pol = build_procage_policy_with_net(policy, extra_once, allow_network_once)?;
         let mut opts = CageOptions::default(); opts.violations = true; opts.lower = opts.lower.accept_spawn_snapshot();
         let has_hidden = !policy.hidden_paths.is_empty() || procage_pol.fs.iter().any(|r| r.access == procage::policy::Access::Hide);
-        let has_protect = !policy.readonly_paths.is_empty() || policy.probes_public_only_dir.is_some();
+        let has_protect = !policy.readonly_paths.is_empty()
+            || policy.probes_public_only_dir.is_some()
+            || policy.workspace_readonly
+            || policy.protected_repo_root.is_some()
+            || !policy.protected_probe_dirs.is_empty()
+            || procage_pol.fs.iter().any(|r| r.access == procage::policy::Access::Protect);
         let relax = Relax::new().signals_same_user();
         let relax = if !has_hidden { relax.leave_out_hide() } else { relax };
         let relax = if !has_protect { relax.leave_out_protect() } else { relax };
@@ -310,11 +409,18 @@ pub fn run_pure_probe_binary_sync(binary: &Path, args: &[&str], stdin_bytes: Opt
     } else { run_once() }
 }
 
+/// Uncaged streaming Adapter child with an explicit Unix process-group kill guard.
+pub struct UncagedAdapterChild {
+    #[cfg(unix)]
+    pgid_guard: PgidGuard,
+    child: Box<dyn process_wrap::tokio::ChildWrapper>,
+}
+
 /// Interactive streaming child handle for a Specifier-owned `probes/<slug>/adapter` process.
 pub enum AdapterChild {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Caged(Box<procage::native::AsyncChild>),
-    Uncaged(Box<dyn process_wrap::tokio::ChildWrapper>),
+    Uncaged(UncagedAdapterChild),
 }
 
 impl AdapterChild {
@@ -322,35 +428,39 @@ impl AdapterChild {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Caged(c) => c.stdin.take(),
-            Self::Uncaged(c) => c.stdin().take(),
+            Self::Uncaged(u) => u.child.stdin().take(),
         }
     }
     pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Caged(c) => c.stdout.take(),
-            Self::Uncaged(c) => c.stdout().take(),
+            Self::Uncaged(u) => u.child.stdout().take(),
         }
     }
     pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Caged(c) => c.stderr.take(),
-            Self::Uncaged(c) => c.stderr().take(),
+            Self::Uncaged(u) => u.child.stderr().take(),
         }
     }
     pub async fn wait_brief(&mut self, timeout: Duration) {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Caged(c) => { let _ = tokio::time::timeout(timeout, c.wait()).await; }
-            Self::Uncaged(c) => { let _ = tokio::time::timeout(timeout, c.wait()).await; }
+            Self::Uncaged(u) => { let _ = tokio::time::timeout(timeout, u.child.wait()).await; }
         }
     }
     pub async fn kill_all(&mut self) {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Caged(c) => { let _ = c.kill_all().await; }
-            Self::Uncaged(c) => { let _ = Box::into_pin(c.kill()).await; }
+            Self::Uncaged(u) => {
+                #[cfg(unix)]
+                u.pgid_guard.kill_now();
+                let _ = Box::into_pin(u.child.kill()).await;
+            }
         }
     }
 }
@@ -380,14 +490,24 @@ pub async fn spawn_adapter_process(
         #[cfg(unix)]
         use process_wrap::tokio::ProcessGroup;
         let mut wrap = CommandWrap::with_new(program, |cmd| {
-            cmd.args(args).current_dir(&canon_ws).env("MOCHI_WORKSPACE", &canon_ws).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.args(args)
+                .current_dir(&canon_ws)
+                .env("MOCHI_WORKSPACE", &canon_ws)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             strip_secrets(cmd);
         });
         #[cfg(unix)]
         wrap.wrap(ProcessGroup::leader());
         wrap.wrap(KillOnDrop);
         let child = wrap.spawn().map_err(|e| anyhow!("spawn adapter `{program}`: {e}"))?;
-        return Ok(AdapterChild::Uncaged(child));
+        #[cfg(unix)]
+        let pgid_guard = PgidGuard::new(child.id());
+        return Ok(AdapterChild::Uncaged(UncagedAdapterChild {
+            #[cfg(unix)]
+            pgid_guard,
+            child,
+        }));
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -460,7 +580,7 @@ pub async fn spawn_adapter_process(
             .map(|(k, _)| k)
             .filter(|k| !is_secret_or_bridge_env(k))
             .collect();
-        allow_env.extend(["MOCHI_WORKSPACE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"].into_iter().map(String::from));
+        allow_env.extend(["MOCHI_WORKSPACE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PYTHONDONTWRITEBYTECODE"].into_iter().map(String::from));
         allow_env.sort();
         allow_env.dedup();
         p.env = EnvPolicy::Allowlist(allow_env);
@@ -471,6 +591,7 @@ pub async fn spawn_adapter_process(
             .env("MOCHI_WORKSPACE", &canon_ws)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         strip_secrets(&mut cmd);
         let mut opts = CageOptions::default();

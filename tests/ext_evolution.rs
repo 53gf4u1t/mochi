@@ -263,7 +263,6 @@ async fn procage_sandbox_allows_mochi_extensions_rw_and_blocks_shared_external_w
     //    CANNOT write to `$MOCHI_EXTENSIONS_DIR`!
     let ro_pol = SandboxPolicy::from_config(&cfg)
         .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true)
         .with_extensions_from_config(&cfg, false);
     let read_ok = run_caged_command(&ws, "cat \"$MOCHI_EXTENSIONS_DIR/skills/agent-created/SKILL.md\"", 5_000, &ro_pol, &[]).await?;
     assert_eq!(read_ok.exit_code, Some(0));

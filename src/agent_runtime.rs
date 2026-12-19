@@ -40,7 +40,10 @@ impl ContextGate {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_armed(&self) -> bool { self.armed }
 
+    pub fn reset_after_compaction(&mut self) { self.armed = false; self.next_trigger_tokens = None; }
+
     pub fn before_llm_turn(&mut self, transcript: &mut Transcript, meter: &mut ResourceMeter) -> Result<()> {
+        if meter.live_outputs == 0 { self.armed = false; self.next_trigger_tokens = None; return Ok(()); }
         let base_gate = meter.context_gate_threshold();
         if meter.context_tokens < (base_gate * 7) / 8 { self.armed = false; self.next_trigger_tokens = None; return Ok(()); }
         let trigger = self.next_trigger_tokens.unwrap_or(base_gate);
@@ -72,7 +75,9 @@ impl ContextGate {
     }
 
     pub fn record_pruned(&mut self, meter: &ResourceMeter) {
+        let was_armed = self.armed;
         self.armed = false;
+        if !was_armed { return; }
         let (base_gate, cut) = (meter.context_gate_threshold(), meter.compaction_threshold().max(1));
         self.next_trigger_tokens = (meter.context_tokens >= base_gate).then(|| {
             let step = (((cut as f64) * 0.12) as usize).max(CONTEXT_GATE_MIN_BUMP_TOKENS).min(cut);
@@ -153,23 +158,65 @@ impl PlanGate {
 pub enum BreakerAction { None, InjectRedirect(String), Abort(String) }
 
 #[derive(Debug, Default, Clone)]
-pub struct RejectedCallBreaker { last_sig: Option<(String, String)>, consecutive_repeats: usize }
+pub struct RejectedCallBreaker {
+    recent_sigs: std::collections::VecDeque<(String, String)>,
+    last_sig: Option<(String, String)>,
+    consecutive_repeats: usize,
+    consecutive_rejections: usize,
+    last_bash_fail_sig: Option<String>,
+    bash_fail_repeats: usize,
+}
 
 impl RejectedCallBreaker {
-    pub fn record_progress(&mut self) { self.last_sig = None; self.consecutive_repeats = 0; }
+    pub fn record_progress(&mut self) {
+        self.recent_sigs.clear();
+        self.last_sig = None;
+        self.consecutive_repeats = 0;
+        self.consecutive_rejections = 0;
+        self.last_bash_fail_sig = None;
+        self.bash_fail_repeats = 0;
+    }
+    pub fn track_repeated_bash_failure(&mut self, sig: &str, pending_redirect: &mut Option<String>) -> Option<String> {
+        if self.last_bash_fail_sig.as_deref() == Some(sig) {
+            self.bash_fail_repeats += 1;
+        } else {
+            self.last_bash_fail_sig = Some(sig.to_string());
+            self.bash_fail_repeats = 1;
+        }
+        if self.bash_fail_repeats >= 6 {
+            Some(format!("aborted after {} identical failing `bash` calls without changing approach", self.bash_fail_repeats))
+        } else if self.bash_fail_repeats >= 3 {
+            *pending_redirect = Some(format!(
+                "You ran the exact same failing `bash` command {} times with identical errors. Stop repeating it—inspect the error, change your command, or adjust your approach.",
+                self.bash_fail_repeats
+            ));
+            None
+        } else {
+            None
+        }
+    }
     pub fn record_rejected(&mut self, tool: &str, raw_args: &str) -> BreakerAction {
         let norm = serde_json::from_str::<Value>(raw_args).ok().and_then(|v| serde_json::to_string(&v).ok()).unwrap_or_else(|| raw_args.trim().to_string());
         let sig = (tool.to_string(), norm);
-        if self.last_sig.as_ref() == Some(&sig) { self.consecutive_repeats += 1; } else { self.last_sig = Some(sig); self.consecutive_repeats = 1; }
-        if self.consecutive_repeats >= 6 {
-            BreakerAction::Abort(format!("aborted after {} consecutive rejected `{tool}` calls without corrective action", self.consecutive_repeats))
-        } else if self.consecutive_repeats >= 2 {
+        self.consecutive_rejections += 1;
+        if self.last_sig.as_ref() == Some(&sig) {
+            self.consecutive_repeats += 1;
+        } else {
+            let seen_recently = self.recent_sigs.iter().filter(|s| *s == &sig).count();
+            self.last_sig = Some(sig.clone());
+            self.consecutive_repeats = seen_recently + 1;
+        }
+        if self.recent_sigs.len() >= 8 { self.recent_sigs.pop_front(); }
+        self.recent_sigs.push_back(sig);
+        if self.consecutive_repeats >= 6 || self.consecutive_rejections >= 12 {
+            BreakerAction::Abort(format!("aborted after {} repeated / {} consecutive rejected `{tool}` calls without corrective action", self.consecutive_repeats, self.consecutive_rejections))
+        } else if self.consecutive_repeats >= 2 || self.consecutive_rejections >= 4 {
             let msg = if tool == "done" {
-                format!("STOP calling `done`. Your last {} `done` calls were rejected with zero corrective actions in between. Read the rejection above and run `bash` NOW to fix the exact missing Adapter or failing check before calling `done` again.", self.consecutive_repeats)
+                format!("STOP calling `done`. Your last {} `done` calls were rejected with zero corrective actions in between. Read the rejection above and run `bash` NOW to fix the workspace deliverable or call `submit_appeal` for a genuine Probe defect.", self.consecutive_repeats)
             } else {
                 format!(
-                    "You repeated the exact same rejected `{tool}` call {} times verbatim with identical arguments. Stop replaying the same call—change your arguments, address the block message, or switch to a different approach/tool.",
-                    self.consecutive_repeats
+                    "You repeated rejected `{tool}` calls ({} repeat(s), {} consecutive rejections). Stop replaying failed calls—change your arguments, address the block message, or switch approach/tool.",
+                    self.consecutive_repeats, self.consecutive_rejections
                 )
             };
             BreakerAction::InjectRedirect(msg)
@@ -210,7 +257,10 @@ pub async fn run_llm_turn(
     meter.turn = step;
     let (pruned, compacted) = drv.maybe_gc_or_compact_for(transcript, meter, llm, role, session_id)?;
     transcript.sync_meter(meter);
-    if let Some(cg) = context_gate { cg.before_llm_turn(transcript, meter)?; }
+    if let Some(cg) = context_gate {
+        if compacted.is_some() { cg.reset_after_compaction(); }
+        cg.before_llm_turn(transcript, meter)?;
+    }
     let pre_raw_est = transcript.estimated_tokens();
     let mut req = ResponseRequest::new(model, transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Auto).with_session_id(session_id);
     if let Some(cb) = on_delta { req = req.with_on_text_delta(cb); }
@@ -219,10 +269,16 @@ pub async fn run_llm_turn(
     meter.add_cost(resp.cost_usd); meter.add_cached_tokens(resp.cached_tokens);
     let eff_model = resp.effective_model(model);
     let (out_items, calls) = normalize_tool_calls(&resp);
-    if !calls.is_empty() || resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
+    let truncated_calls = resp.incomplete_reason.is_some()
+        && (calls.is_empty() || calls.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
+    let final_calls = if truncated_calls {
+        Vec::new()
+    } else {
         transcript.extend_assistant_output(out_items, role, &eff_model)?;
-    }
-    Ok(LlmTurnResult { resp, calls, pruned, compacted })
+        calls
+    };
+    transcript.sync_meter(meter);
+    Ok(LlmTurnResult { resp, calls: final_calls, pruned, compacted })
 }
 
 pub struct CollectedBashBatch { pub batch: Vec<(String, String, u64, String)>, pub raw_args: Vec<String>, pub aborted: Option<String> }
@@ -234,14 +290,21 @@ pub fn collect_bash_batch(
     breaker: &mut RejectedCallBreaker, pending_redirect: &mut Option<String>,
     transcript: &mut Transcript, meter: &mut ResourceMeter, budget: &str,
 ) -> Result<CollectedBashBatch> {
-    let (mut batch, mut raw_args) = (Vec::new(), Vec::new());
+    let mut batch: Vec<(String, String, u64, String)> = Vec::new();
+    let mut raw_args: Vec<String> = Vec::new();
     while *idx < calls.len() && calls[*idx].1 == "bash" {
         let (cid, _, args) = &calls[*idx]; *idx += 1;
         let block = context_gate.and_then(|cg| cg.check_tool_allowed(llm, "bash"))
             .or_else(|| plan_gate.as_mut().and_then(|pg| pg.check_tool_allowed(llm, "bash")));
         if let Some(block_msg) = block {
             let aborted = emit_gate_block(cid, "bash", args, &block_msg, breaker, pending_redirect, transcript, meter)?;
-            if aborted.is_some() { return Ok(CollectedBashBatch { batch, raw_args, aborted }); }
+            if let Some(ref msg) = aborted {
+                for (prev_cid, ..) in batch.drain(..) {
+                    transcript.push(ResponseItem::function_call_output(prev_cid, format!("Skipped `bash`: {msg}")))?;
+                }
+                raw_args.clear();
+                return Ok(CollectedBashBatch { batch, raw_args, aborted });
+            }
             continue;
         }
         match extract_json_value(args) {
@@ -257,7 +320,13 @@ pub fn collect_bash_batch(
                 let aborted = breaker.track_rejection("bash", args, pending_redirect);
                 transcript.sync_meter(meter);
                 transcript.push(ResponseItem::function_call_output(cid, format!("Invalid JSON arguments.\n{budget}")))?;
-                if aborted.is_some() { return Ok(CollectedBashBatch { batch, raw_args, aborted }); }
+                if let Some(ref msg) = aborted {
+                    for (prev_cid, ..) in batch.drain(..) {
+                        transcript.push(ResponseItem::function_call_output(prev_cid, format!("Skipped `bash`: {msg}")))?;
+                    }
+                    raw_args.clear();
+                    return Ok(CollectedBashBatch { batch, raw_args, aborted });
+                }
             }
         }
     }
@@ -272,17 +341,42 @@ pub fn record_bash_batch_results<F: FnMut(&str, Option<&BashToolResult>, String)
     transcript: &mut Transcript, meter: &mut ResourceMeter, budget: &str, mut on_each: F,
 ) -> Result<Option<String>> {
     match bash_res {
-        Ok(results) => for (((cid, cmd, ..), raw_arg), (res_opt, out)) in batch.into_iter().zip(raw_args).zip(results) {
-            let aborted = if res_opt.is_some() {
-                if let Some(pg) = plan_gate.as_mut() { pg.record_recon_exec(); }
-                breaker.record_progress(); None
-            } else { breaker.track_rejection("bash", &raw_arg, pending_redirect) };
-            let final_out = on_each(&cmd, res_opt.as_ref(), out);
-            transcript.sync_meter(meter);
-            transcript.push_tagged_tool_output(&cid, &final_out, Some(meter))?;
-            if aborted.is_some() { return Ok(aborted); }
-        },
-        Err(e) => for (cid, ..) in batch { transcript.push(ResponseItem::function_call_output(cid, format!("bash error: {e}\n{budget}")))?; },
+        Ok(results) => {
+            let mut first_abort: Option<String> = None;
+            for (((cid, cmd, ..), raw_arg), (res_opt, out)) in batch.into_iter().zip(raw_args).zip(results) {
+                if let Some(ref msg) = first_abort {
+                    transcript.push(ResponseItem::function_call_output(cid, format!("Skipped `bash`: {msg}")))?;
+                    continue;
+                }
+                let aborted = match res_opt.as_ref() {
+                    Some(res) => {
+                        if let Some(pg) = plan_gate.as_mut() { pg.record_recon_exec(); }
+                        if res.exit_code == Some(0) && !res.timed_out && !res.sandbox_denied {
+                            breaker.record_progress();
+                            None
+                        } else if res.sandbox_denied {
+                            breaker.track_rejection("bash", &raw_arg, pending_redirect)
+                        } else {
+                            let err_sig = format!("{}|ec={:?}|to={}|err={}", cmd.trim(), res.exit_code, res.timed_out, res.stderr.chars().take(120).collect::<String>());
+                            breaker.track_repeated_bash_failure(&err_sig, pending_redirect)
+                        }
+                    }
+                    None => breaker.track_rejection("bash", &raw_arg, pending_redirect),
+                };
+                let final_out = on_each(&cmd, res_opt.as_ref(), out);
+                transcript.sync_meter(meter);
+                transcript.push_tagged_tool_output(&cid, &final_out, Some(meter))?;
+                if aborted.is_some() { first_abort = aborted; }
+            }
+            if first_abort.is_some() { return Ok(first_abort); }
+        }
+        Err(e) => {
+            let is_tamper = e.downcast_ref::<crate::freehand::ProbeTamperError>().is_some();
+            for (cid, ..) in batch {
+                transcript.push(ResponseItem::function_call_output(cid, format!("bash error: {e}\n{budget}")))?;
+            }
+            if is_tamper { return Err(e); }
+        }
     }
     Ok(None)
 }
@@ -304,7 +398,6 @@ pub async fn dispatch_common_tool(
         let aborted = if !outcome.accepted {
             breaker.track_rejection(name, args, pending_redirect)
         } else {
-            breaker.record_progress();
             if let Some(cg) = context_gate { cg.record_pruned(meter); }
             None
         };
@@ -346,7 +439,7 @@ pub async fn dispatch_common_tool(
         let (out, dispatched, aborted) = match extract_json_value(args) {
             Ok(v) => {
                 let gv = guard_schedule(agent, llm, &v);
-                if gv.passed { breaker.record_progress(); let (d, o) = sc.handle_tool_call_typed(args); (o, d, None) }
+                if gv.passed { let (d, o) = sc.handle_tool_call_typed(args); (o, d, None) }
                 else { (gv.feedback, false, breaker.track_rejection(name, args, pending_redirect)) }
             }
             Err(_) => ("Invalid JSON arguments.".into(), false, breaker.track_rejection(name, args, pending_redirect)),

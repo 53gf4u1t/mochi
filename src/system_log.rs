@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -340,13 +340,14 @@ impl Drop for ApiWaitGuard<'_> {
     }
 }
 #[derive(Default)]
-struct PrefixSnapshot { inst_hash: [u8; 32], tools_hash: [u8; 32], item_hashes: Vec<[u8; 32]> }
+struct PrefixSnapshot { model: String, inst_hash: [u8; 32], tools_hash: [u8; 32], item_hashes: Vec<[u8; 32]> }
 struct RunContext { started: Instant, model: String, transcript_dir: PathBuf, project_id: Option<String>, conversation_id: Option<String> }
 
 pub struct SystemLogLlmClient {
     inner: Arc<dyn LlmClient>,
     log: Arc<SystemLog>,
     totals: Arc<StdMutex<TokenUsageTotals>>,
+    call_seq: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     traces: Mutex<Vec<LlmCallTrace>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -361,7 +362,7 @@ impl SystemLogLlmClient {
     pub fn with_shared(inner: Arc<dyn LlmClient>, totals: Arc<StdMutex<TokenUsageTotals>>) -> Self { Self::with_shared_and_log(inner, totals, global_log()) }
     pub fn with_shared_and_log(inner: Arc<dyn LlmClient>, totals: Arc<StdMutex<TokenUsageTotals>>, log: Arc<SystemLog>) -> Self {
         Self {
-            inner, log, totals,
+            inner, log, totals, call_seq: AtomicUsize::new(1),
             #[cfg(any(test, feature = "test-support"))]
             traces: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-support"))]
@@ -424,17 +425,28 @@ impl SystemLogLlmClient {
         *h.finalize().as_bytes()
     }
 
-    fn check_and_record_prefix(&self, sid: &str, req: &ResponseRequest<'_>) -> Option<bool> {
-        let inst_hash = *blake3::hash(req.instructions.unwrap_or("").as_bytes()).as_bytes();
-        let tools_hash = Self::hash_json(req.tools);
-        let item_hashes: Vec<[u8; 32]> = req.input.iter().map(Self::hash_json).collect();
-        let mut map = self.prefixes.lock();
-        let stable = map.get(sid).map(|p| {
-            p.inst_hash == inst_hash && p.tools_hash == tools_hash && p.item_hashes.len() <= item_hashes.len()
-                && p.item_hashes.iter().zip(item_hashes.iter()).all(|(a, b)| a == b)
+    fn is_stateless_session(sid: &str) -> bool {
+        sid.contains(":tool_guard:") || sid.contains(":ext_router:")
+            || matches!(parse_session_role(sid), "tool_guard" | "ext_router")
+    }
+
+    fn prepare_prefix_check(&self, req: &ResponseRequest<'_>) -> Option<(String, PrefixSnapshot, Option<bool>)> {
+        let sid = req.session_id.map(str::trim).filter(|s| !s.is_empty())?;
+        if Self::is_stateless_session(sid) { return None; }
+        let snap = PrefixSnapshot {
+            model: req.model.to_string(),
+            inst_hash: *blake3::hash(req.instructions.unwrap_or("").as_bytes()).as_bytes(),
+            tools_hash: Self::hash_json(req.tools),
+            item_hashes: req.input.iter().map(Self::hash_json).collect(),
+        };
+        let stable = self.prefixes.lock().get(sid).map(|p| {
+            p.model == snap.model
+                && p.inst_hash == snap.inst_hash
+                && p.tools_hash == snap.tools_hash
+                && p.item_hashes.len() <= snap.item_hashes.len()
+                && p.item_hashes.iter().zip(snap.item_hashes.iter()).all(|(a, b)| a == b)
         });
-        map.insert(sid.to_string(), PrefixSnapshot { inst_hash, tools_hash, item_hashes });
-        stable
+        Some((sid.to_string(), snap, stable))
     }
 }
 
@@ -467,18 +479,26 @@ fn build_run_summary_from_acc(
 impl LlmClient for SystemLogLlmClient {
     async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
         let sid = req.session_id.unwrap_or("anon");
-        let (role_tag, req_model, prefix_stable, input_items) = (parse_session_role(sid).to_string(), req.model.to_string(), self.check_and_record_prefix(sid, &req), req.input.len());
+        let pending_prefix = self.prepare_prefix_check(&req);
+        let prefix_stable = pending_prefix.as_ref().and_then(|(_, _, st)| *st);
+        let (role_tag, req_model, input_items) = (parse_session_role(sid).to_string(), req.model.to_string(), req.input.len());
         let t0 = Instant::now();
         let res = { let _busy = ApiWaitGuard::enter(&self.acc); self.inner.respond(req).await };
         let latency_ms = t0.elapsed().as_millis() as u64;
         let (pid, cid) = self.ids();
         let resp = match res {
-            Ok(r) => r,
+            Ok(r) => {
+                if let Some((psid, snap, _)) = pending_prefix {
+                    self.prefixes.lock().insert(psid, snap);
+                }
+                r
+            }
             Err(e) => {
-                let call_seq = {
+                let call_seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
+                {
                     let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
-                    t.failed_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls + t.failed_calls
-                };
+                    t.failed_calls += 1; t.llm_wait_ms += latency_ms;
+                }
                 let trace = LlmCallTrace {
                     call_seq, session: role_tag, session_id: sid.to_string(), model: req_model, latency_ms, input_items,
                     input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0, output_tokens: 0, reasoning_tokens: 0,
@@ -494,13 +514,14 @@ impl LlmClient for SystemLogLlmClient {
         };
         let (in_t, cached_t, out_t, reas_t) = (resp.input_tokens as usize, resp.cached_tokens as usize, resp.output_tokens as usize, resp.reasoning_tokens as usize);
         let pct = if in_t == 0 { 0.0 } else { (cached_t as f64 / in_t as f64) * 100.0 };
-        let call_seq = {
+        let call_seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
+        {
             let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
             t.llm_calls += 1; t.input_tokens += in_t; t.cached_tokens += cached_t; t.output_tokens += out_t;
-            t.reasoning_tokens += reas_t; t.cost_usd += resp.cost_usd; t.llm_wait_ms += latency_ms; t.llm_calls
-        };
+            t.reasoning_tokens += reas_t; t.cost_usd += resp.cost_usd; t.llm_wait_ms += latency_ms;
+        }
         let trace = LlmCallTrace {
-            call_seq, session: role_tag, session_id: sid.to_string(), model: resp.model.clone(), latency_ms, input_items,
+            call_seq, session: role_tag, session_id: sid.to_string(), model: resp.effective_model(&req_model), latency_ms, input_items,
             input_tokens: in_t, cached_tokens: cached_t, cache_hit_pct: (pct * 10.0).round() / 10.0,
             output_tokens: out_t, reasoning_tokens: reas_t, cost_usd: resp.cost_usd, prefix_stable, error: None,
         };
@@ -539,24 +560,25 @@ impl LlmClient for SystemLogLlmClient {
         let out = { let _busy = ApiWaitGuard::enter(&self.acc); self.inner.decide_batch(model, state, questions, session_id).await };
         if matches!(out, Ok(None)) { return Ok(None); }
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let call_seq = {
+        let call_seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
+        {
             let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
-            if out.is_err() { t.failed_calls += 1; } else { t.llm_calls += 1; }
-            t.decider_calls += 1; t.llm_wait_ms += latency_ms; t.llm_calls + t.failed_calls
-        };
+            if out.is_err() { t.failed_calls += 1; }
+            t.decider_calls += 1; t.llm_wait_ms += latency_ms;
+        }
         let ok_batch = out.as_ref().ok().and_then(Option::as_ref);
         let eff_model = ok_batch.map(|b| b.effective_model(model)).unwrap_or(model).to_string();
         let scores: BTreeMap<String, f32> = ok_batch.map(|b| b.scores.iter().map(|(k, &v)| (k.clone(), v)).collect()).unwrap_or_default();
         let err_str = out.as_ref().err().map(|e| e.to_string());
         let session = parse_session_role(sid).to_string();
-        let trace = LlmCallTrace {
+        #[cfg(any(test, feature = "test-support"))]
+        self.traces.lock().push(LlmCallTrace {
             call_seq, session: session.clone(), session_id: sid.to_string(), model: eff_model.clone(), latency_ms,
             input_items: questions.len(), input_tokens: 0, cached_tokens: 0, cache_hit_pct: 0.0,
             output_tokens: 0, reasoning_tokens: 0, cost_usd: 0.0, prefix_stable: None, error: err_str.clone(),
-        };
-        self.record_trace_acc(&trace);
-        #[cfg(any(test, feature = "test-support"))]
-        self.traces.lock().push(trace);
+        });
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = call_seq;
         let (pid, cid) = self.ids();
         self.log.record(pid, cid, SystemEventKind::DeciderCall {
             session, session_id: sid.to_string(), model: eff_model, mode_count: questions.len(),
@@ -567,14 +589,47 @@ impl LlmClient for SystemLogLlmClient {
     }
 }
 
+const MAX_LOG_LINE_BYTES: usize = 2 * 1024 * 1024;
+const DISCARD_CHUNK_BYTES: usize = 8192;
+
+enum BoundedLine { Eof, Ok, TooLong }
+
+/// Reads one newline-delimited record up to `max_bytes` into `buf` without dropping valid final
+/// lines missing `\n`, discarding over-cap line remainders in fixed 8 KiB chunks (bounded RAM).
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let n = reader.by_ref().take((max_bytes as u64).saturating_add(1)).read_until(b'\n', buf)?;
+    if n == 0 { return Ok(BoundedLine::Eof); }
+    if buf.len() <= max_bytes { return Ok(BoundedLine::Ok); }
+    let ended_with_nl = buf.ends_with(b"\n");
+    buf.clear();
+    if !ended_with_nl {
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() { break; }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let take = available.len().min(DISCARD_CHUNK_BYTES);
+            reader.consume(take);
+        }
+    }
+    Ok(BoundedLine::TooLong)
+}
+
 pub fn read_system_log_filtered(path: &Path, kind_filter: Option<&str>, agent_filter: Option<&str>, max_tail: Option<usize>) -> Result<Vec<SystemEvent>> {
     if !path.exists() { return Ok(Vec::new()); }
     let mut reader = BufReader::new(File::open(path)?);
-    let (mut line, cap, mut ring) = (String::new(), max_tail.unwrap_or(usize::MAX), VecDeque::new());
+    let (mut buf, cap, mut ring) = (Vec::new(), max_tail.unwrap_or(usize::MAX), VecDeque::new());
     let af_low = agent_filter.map(str::to_ascii_lowercase);
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 { break; }
+        match read_bounded_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => continue,
+            BoundedLine::Ok => {}
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else { continue };
         let Ok(ev) = serde_json::from_str::<SystemEvent>(line.trim()) else { continue };
         if kind_filter.is_some_and(|kf| !ev.kind.kind_name().eq_ignore_ascii_case(kf)) { continue; }
         if let Some(af) = &af_low && !ev.kind.agent_name().is_some_and(|a| a.to_ascii_lowercase().contains(af)) { continue; }
@@ -636,20 +691,15 @@ pub fn summarize_system_log(events: &[SystemEvent]) -> Value {
 }
 
 pub fn summarize_system_log_file(path: &Path, kind_filter: Option<&str>, agent_filter: Option<&str>) -> Result<Value> {
-    use std::io::Read as _;
     let mut acc = LogSummaryAcc::default();
     if !path.exists() { return Ok(acc.into_json()); }
     let mut reader = BufReader::new(File::open(path)?);
     let (mut buf, af_low) = (Vec::new(), agent_filter.map(str::to_ascii_lowercase));
-    const MAX_LOG_LINE: u64 = 2 * 1024 * 1024;
     loop {
-        buf.clear();
-        let n = reader.by_ref().take(MAX_LOG_LINE).read_until(b'\n', &mut buf)?;
-        if n == 0 { break; }
-        if !buf.ends_with(b"\n") {
-            let mut discard = Vec::new();
-            let _ = reader.read_until(b'\n', &mut discard);
-            continue;
+        match read_bounded_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => continue,
+            BoundedLine::Ok => {}
         }
         let Ok(line) = std::str::from_utf8(&buf) else { continue };
         let Ok(ev) = serde_json::from_str::<SystemEvent>(line.trim()) else { continue };

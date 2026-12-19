@@ -88,6 +88,30 @@ def _load_active_profile_config() -> dict[str, Any]:
     return {}
 
 
+_BENCH_SUBDIRS = (
+    "/var/lib/mochi-bench/cfg",
+    "/var/lib/mochi-bench/data",
+    "/var/lib/mochi-bench/tmp",
+    "/var/lib/mochi-bench/cargo",
+    "/var/lib/mochi-bench/rustup",
+    "/var/lib/mochi-bench/home",
+    "/logs/agent",
+)
+_BENCH_DIRS_STR = " ".join(_BENCH_SUBDIRS)
+_BENCH_PREP_DIRS_CMD = (
+    f"mkdir -p {_BENCH_DIRS_STR}; "
+    f"chmod 1777 /var/lib/mochi-bench {_BENCH_DIRS_STR}; "
+)
+_AGENT_ENV_INIT_CMD = (
+    "if [ -z \"${HOME:-}\" ] || [ ! -d \"${HOME:-}\" ] || [ ! -w \"${HOME:-}\" ]; then "
+    "  export HOME=/var/lib/mochi-bench/home; "
+    "fi; "
+    "export CARGO_HOME=/var/lib/mochi-bench/cargo; "
+    "export RUSTUP_HOME=/var/lib/mochi-bench/rustup; "
+    "export PATH=\"${CARGO_HOME}/bin:/usr/local/bin:${HOME:-/var/lib/mochi-bench/home}/.cargo/bin:${PATH:-/usr/bin:/bin}\"; "
+)
+
+
 class MochiHarborAdapter(BaseInstalledAgent):
     """Harbor 0.28+ `BaseInstalledAgent` wrapper around the compiled `mochi` binary."""
 
@@ -110,9 +134,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
                 environment,
                 command=(
                     "set -euo pipefail; "
-                    "chmod +x /usr/local/bin/mochi; "
-                    "mkdir -p /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent; "
-                    "chmod 1777 /var/lib/mochi-bench /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent; "
+                    "chmod 0755 /usr/local/bin/mochi; "
+                    f"{_BENCH_PREP_DIRS_CMD}"
                     "if ! command -v cc >/dev/null 2>&1; then "
                     "  if command -v gcc >/dev/null 2>&1; then ln -sf \"$(command -v gcc)\" /usr/local/bin/cc; "
                     "  elif command -v clang >/dev/null 2>&1; then ln -sf \"$(command -v clang)\" /usr/local/bin/cc; fi; "
@@ -141,16 +164,36 @@ class MochiHarborAdapter(BaseInstalledAgent):
             )
             if has_bundle:
                 assert rust_bundle is not None
+                # Probe `rustc`/`cargo` as the agent user (not root!) before deciding to skip bundle extraction,
+                # so root-only toolchains (e.g. `/root/.cargo/bin`) never trick install into skipping `/usr/local`.
+                await self.exec_as_agent(
+                    environment,
+                    command=(
+                        "set -euo pipefail; "
+                        f"{_AGENT_ENV_INIT_CMD}"
+                        "rm -f /var/lib/mochi-bench/tmp/.agent_has_rust; "
+                        "if command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1 "
+                        "   && rustc --version >/dev/null 2>&1 && cargo --version >/dev/null 2>&1; then "
+                        "  touch /var/lib/mochi-bench/tmp/.agent_has_rust; "
+                        "fi"
+                    ),
+                )
                 await environment.upload_file(Path(rust_bundle), "/tmp/mochi-rust-bundle.tar.gz")
                 await self.exec_as_root(
                     environment,
                     command=(
                         "set -euo pipefail; "
-                        "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
-                        "if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then "
+                        "if [ ! -f /var/lib/mochi-bench/tmp/.agent_has_rust ]; then "
                         "  tar -xzf /tmp/mochi-rust-bundle.tar.gz -C /usr/local; "
                         "fi; "
-                        "rm -f /tmp/mochi-rust-bundle.tar.gz; "
+                        "rm -f /tmp/mochi-rust-bundle.tar.gz /var/lib/mochi-bench/tmp/.agent_has_rust"
+                    ),
+                )
+                await self.exec_as_agent(
+                    environment,
+                    command=(
+                        "set -euo pipefail; "
+                        f"{_AGENT_ENV_INIT_CMD}"
                         "mochi --version && rustc --version && cargo --version && cc --version && git --version"
                     ),
                 )
@@ -159,11 +202,12 @@ class MochiHarborAdapter(BaseInstalledAgent):
                     environment,
                     command=(
                         "set -euo pipefail; "
-                        "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
-                        "if ! command -v rustc >/dev/null 2>&1; then "
-                        "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; "
+                        f"{_AGENT_ENV_INIT_CMD}"
+                        "if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1 "
+                        "   || ! rustc --version >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then "
+                        "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable; "
                         "fi; "
-                        "mochi --version && rustc --version && cc --version && git --version"
+                        "mochi --version && rustc --version && cargo --version && cc --version && git --version"
                     ),
                 )
             return
@@ -172,22 +216,18 @@ class MochiHarborAdapter(BaseInstalledAgent):
         await self.ensure_system_dependencies(environment, ("curl", "git"))
         await self.exec_as_root(
             environment,
-            command=(
-                "set -euo pipefail; "
-                "mkdir -p /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent; "
-                "chmod 1777 /var/lib/mochi-bench /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp /logs/agent"
-            ),
+            command=f"set -euo pipefail; {_BENCH_PREP_DIRS_CMD.rstrip('; ')}",
         )
         repo = os.environ.get("MOCHI_REPO_URL", "https://github.com/53gf4u1t/mochi.git")
         await self.exec_as_agent(
             environment,
             command=(
                 "set -euo pipefail; "
+                f"{_AGENT_ENV_INIT_CMD}"
                 "if ! command -v mochi >/dev/null 2>&1; then "
-                "  if ! command -v cargo >/dev/null 2>&1; then "
-                "    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; "
+                "  if ! command -v cargo >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then "
+                "    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal; "
                 "  fi; "
-                "  export PATH=\"$HOME/.cargo/bin:$PATH\"; "
                 "  TMP_MOCHI=\"$(mktemp -d)\"; trap 'rm -rf \"$TMP_MOCHI\"' EXIT; "
                 f"  git clone --depth 1 {shlex.quote(repo)} \"$TMP_MOCHI/mochi\"; "
                 "  bash \"$TMP_MOCHI/mochi/scripts/setup-opentui.sh\" --prebuilt; "
@@ -219,6 +259,8 @@ class MochiHarborAdapter(BaseInstalledAgent):
             "MOCHI_CONFIG_DIR": "/var/lib/mochi-bench/cfg",
             "MOCHI_DATA_DIR": "/var/lib/mochi-bench/data",
             "TMPDIR": "/var/lib/mochi-bench/tmp",
+            "CARGO_HOME": "/var/lib/mochi-bench/cargo",
+            "RUSTUP_HOME": "/var/lib/mochi-bench/rustup",
         }
         for key in (
             "OPENROUTER_API_KEY",
@@ -265,9 +307,11 @@ class MochiHarborAdapter(BaseInstalledAgent):
 
         cmd = (
             "set -euo pipefail; "
-            "export PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\"; "
-            "find /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true; "
-            "mkdir -p /logs/agent /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp; "
+            f"{_AGENT_ENV_INIT_CMD}"
+            "for d in /var/lib/mochi-bench/cfg /var/lib/mochi-bench/data /var/lib/mochi-bench/tmp; do "
+            "  [ -d \"$d\" ] && find \"$d\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true; "
+            "done; "
+            f"mkdir -p {_BENCH_DIRS_STR}; "
             f"{profile_setup}"
             f"{skills_setup}"
             f"mochi --workspace . --new run --auto-spec --no-sandbox {no_web_flag}"

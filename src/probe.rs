@@ -67,20 +67,7 @@ impl ProbeSpec {
             "observed": observed,
         })
     }
-    /// Public-safe contract view sent to Executor: includes read-only `probe.rs` + `public/` cases only,
-    /// exposing only the count of held-out `private/` cases (never private IDs, payloads, or expectations).
-    pub fn public_contract_value(&self) -> Value {
-        let public_cases: Vec<Value> = self.requests.iter().filter(|r| !r.is_private()).map(|r| {
-            serde_json::json!({
-                "id": r.id,
-                "action": r.action,
-                "payload": r.payload,
-                "expected": r.expected,
-                "stake": r.effective_stake(),
-                "check": r.check,
-            })
-        }).collect();
-        let private_count = self.requests.iter().filter(|r| r.is_private()).count();
+    fn base_contract_map(&self) -> serde_json::Map<String, Value> {
         let mut obj = serde_json::Map::new();
         obj.insert("name".into(), serde_json::json!(self.name));
         if let Some(s) = &self.summary { obj.insert("summary".into(), serde_json::json!(s)); }
@@ -99,8 +86,49 @@ impl ProbeSpec {
         } else if let Some(src) = &self.probe_source_path {
             obj.insert("probe_source".into(), serde_json::json!(src.display().to_string()));
         }
+        obj
+    }
+    /// Public-safe contract view sent to Executor: includes read-only `probe.rs` + `public/` cases only,
+    /// exposing only the count of held-out `private/` cases (never private IDs, payloads, or expectations).
+    pub fn public_contract_value(&self) -> Value {
+        let public_cases: Vec<Value> = self.requests.iter().filter(|r| !r.is_private()).map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "action": r.action,
+                "payload": r.payload,
+                "expected": r.expected,
+                "stake": r.effective_stake(),
+                "check": r.check,
+            })
+        }).collect();
+        let private_count = self.requests.iter().filter(|r| r.is_private()).count();
+        let mut obj = self.base_contract_map();
         obj.insert("public_cases".into(), Value::Array(public_cases));
         obj.insert("private_case_count".into(), serde_json::json!(private_count));
+        Value::Object(obj)
+    }
+    /// Full audit contract view for Exploiter and ToolGuard: includes every request's `expected` and `visibility`.
+    pub fn audit_contract_value(&self) -> Value {
+        let requests: Vec<Value> = self.requests.iter().map(|r| {
+            let mut m = serde_json::json!({
+                "id": r.id,
+                "action": r.action,
+                "payload": r.payload,
+                "expected": r.expected,
+                "visibility": r.visibility,
+                "stake": r.effective_stake(),
+                "check": r.check,
+                "timeout_ms": r.effective_timeout_ms(),
+            });
+            if let Some(c) = &r.intermediate_cleanup { m["intermediate_cleanup"] = serde_json::json!(c); }
+            if !r.spec_code.is_empty() && r.spec_code != self.spec_code { m["spec_code"] = serde_json::json!(r.spec_code); }
+            m
+        }).collect();
+        let mut obj = self.base_contract_map();
+        if let Some(dir) = &self.probe_dir {
+            obj.insert("private_cases_dir".into(), serde_json::json!(dir.join("private").display().to_string()));
+        }
+        obj.insert("requests".into(), Value::Array(requests));
         Value::Object(obj)
     }
     pub fn public_contracts_json(probes: &[ProbeSpec]) -> Result<String> {
@@ -122,7 +150,11 @@ pub struct RequestOutcome {
     #[serde(default)] pub is_private: bool,
     #[serde(default)] pub adapter_error: bool,
     #[serde(default)] pub skipped: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub cache_key: Option<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub media_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub observed_preview: Option<String>,
+    #[serde(default, skip_serializing)] pub escalation_prompt: Option<String>,
+    #[serde(default, skip_serializing)] pub escalation_request_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeReport {
@@ -142,7 +174,14 @@ impl ProbeReport {
         let mut out = format!("Probe '{}' | all_passed={} | cleanup_ok={} | cache_hits={}/{} | elapsed={elapsed}\n", self.probe_name, self.all_passed(), self.cleanup_ok, self.cache_hits, self.outcomes.len());
         for o in &self.outcomes {
             let tag = if o.skipped { "SKIP" } else if o.escalated { "ESCALATED" } else if o.passed { "PASS" } else { "FAIL" };
-            let _ = writeln!(out, "  - [{tag}]{} {}: {}", if o.from_cache { " [CACHED]" } else { "" }, o.request_id, o.summary);
+            let obs_suffix = if !o.is_private && !o.passed
+                && let Some(obs) = o.observed_preview.as_deref().filter(|s| !s.is_empty())
+            {
+                format!(" | observed={obs}")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "  - [{tag}]{} {}: {}{obs_suffix}", if o.from_cache { " [CACHED]" } else { "" }, o.request_id, o.summary);
         }
         if let Some(err) = &self.cleanup_error { let _ = writeln!(out, "  - [CLEANUP ERROR] {err}"); }
         out

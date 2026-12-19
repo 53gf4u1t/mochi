@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -65,6 +65,7 @@ pub enum PlanEvent {
 #[derive(Default)]
 pub struct ProbeWriteGuard {
     active: AtomicUsize,
+    epoch: AtomicU64,
     notify: Notify,
     permitted_hashes: Mutex<HashMap<PathBuf, HashSet<String>>>,
 }
@@ -72,6 +73,7 @@ pub struct ProbeWriteGuard {
 pub struct ProbeWritePermit<'a> { guard: &'a ProbeWriteGuard }
 impl Drop for ProbeWritePermit<'_> {
     fn drop(&mut self) {
+        self.guard.epoch.fetch_add(1, Ordering::AcqRel);
         if self.guard.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.guard.notify.notify_waiters();
         }
@@ -79,8 +81,13 @@ impl Drop for ProbeWritePermit<'_> {
 }
 
 impl ProbeWriteGuard {
-    pub fn begin_write(&self) -> ProbeWritePermit<'_> { self.active.fetch_add(1, Ordering::AcqRel); ProbeWritePermit { guard: self } }
+    pub fn begin_write(&self) -> ProbeWritePermit<'_> {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.active.fetch_add(1, Ordering::AcqRel);
+        ProbeWritePermit { guard: self }
+    }
     pub fn active_writes(&self) -> usize { self.active.load(Ordering::Acquire) }
+    pub fn epoch(&self) -> u64 { self.epoch.load(Ordering::Acquire) }
 
     pub async fn wait_until_idle(&self) {
         loop {
@@ -123,6 +130,7 @@ struct ProbeWorkerEntry {
     tx: watch::Sender<ProbeVersion>,
     update_tx: mpsc::UnboundedSender<ProbeUpdateRequest>,
     appeal_tx: mpsc::UnboundedSender<ProbeAppealRequest>,
+    accepting_updates: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -179,7 +187,10 @@ impl ProbeHub {
                 while !seen.insert(slug.clone()) { slug = format!("{base}_{suffix}"); suffix += 1; }
                 item.probe_name = slug.clone();
 
-                if let Some(entry) = workers.get(&slug) && entry.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+                if let Some(entry) = workers.get(&slug)
+                    && entry.accepting_updates.load(Ordering::Acquire)
+                    && entry.handle.as_ref().is_some_and(|h| !h.is_finished())
+                {
                     let (ready_tx, ready_rx) = oneshot::channel();
                     let mut cur = entry.rx.borrow().clone();
                     cur.finalized = false;
@@ -193,7 +204,10 @@ impl ProbeHub {
                 let probe_dir = config.probes_dir().join(&slug);
                 let probe_rs = probe_dir.join("probe.rs");
                 let prev_version = workers.get(&slug).map(|e| e.rx.borrow().version).unwrap_or(0);
-                if let Some(old) = workers.remove(&slug) && let Some(h) = old.handle { h.abort(); }
+                if let Some(old) = workers.remove(&slug) {
+                    old.accepting_updates.store(false, Ordering::Release);
+                    if let Some(h) = old.handle { h.abort(); }
+                }
                 let placeholder = ProbeSpec {
                     name: slug.clone(), spec_code: String::new(),
                     summary: None, context: None, constraints: vec![], probe_dir: Some(probe_dir.clone()),
@@ -202,17 +216,21 @@ impl ProbeHub {
                 let (tx, rx) = watch::channel(ProbeVersion { version: prev_version, spec: placeholder, changelog: "authoring".into(), finalized: false });
                 let (ready_tx, ready_rx) = oneshot::channel();
                 let ((update_tx, update_rx), (appeal_tx, appeal_rx)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-                let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c, ureq_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&self.sem), Arc::clone(&self.notify), tx.clone(), Arc::clone(&self.write_guard), user_request.clone());
+                let accepting = Arc::new(AtomicBool::new(true));
+                let (cfg_c, llm_c, sem_c, notify_c, tx_c, wg_c, ureq_c, acc_c) = (config.clone(), Arc::clone(&llm), Arc::clone(&self.sem), Arc::clone(&self.notify), tx.clone(), Arc::clone(&self.write_guard), user_request.clone(), Arc::clone(&accepting));
                 let handle = tokio::spawn(async move {
-                    run_planned_probe_lifecycle(cfg_c, llm_c, item, ureq_c, probe_dir, prev_version, sem_c, ready_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c).await;
+                    run_planned_probe_lifecycle(cfg_c, llm_c, item, ureq_c, probe_dir, prev_version, sem_c, ready_tx, tx_c, update_rx, appeal_rx, notify_c, wg_c, acc_c).await;
                 });
                 let abort = handle.abort_handle();
-                workers.insert(slug, ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, handle: Some(handle) });
+                workers.insert(slug, ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, accepting_updates: accepting, handle: Some(handle) });
                 waiters.push(ProbeReadyWaiter::new(ready_rx, Some(abort)));
             }
             waiters
         };
-        for p in paths_to_delete { let _ = std::fs::remove_dir_all(p); }
+        for p in paths_to_delete {
+            let _w = crate::shell::begin_authorized_write(&p);
+            let _ = std::fs::remove_dir_all(p);
+        }
         waiters
     }
 
@@ -221,16 +239,18 @@ impl ProbeHub {
         let enabled = config.max_hardening_rounds > 0;
         let mut workers = hub.workers.lock();
         for (path, spec) in probes {
+            let slug = path.file_name().and_then(|s| s.to_str()).map(sanitize_slug).filter(|s| !s.is_empty()).unwrap_or_else(|| sanitize_slug(&spec.name));
             let (tx, rx) = watch::channel(ProbeVersion { version: 1, spec: spec.clone(), changelog: "initial".into(), finalized: !enabled });
             let ((update_tx, update_rx), (appeal_tx, appeal_rx)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+            let accepting = Arc::new(AtomicBool::new(enabled));
             let handle = enabled.then(|| {
-                let (cfg_c, llm_c, p_c, s_c, sem_c, notify_c, tx_c, wg_c) = (
+                let (cfg_c, llm_c, p_c, s_c, sem_c, notify_c, tx_c, wg_c, acc_c) = (
                     config.clone(), Arc::clone(&llm), path.clone(), spec.clone(),
-                    Arc::clone(&hub.sem), Arc::clone(&hub.notify), tx.clone(), Arc::clone(&hub.write_guard),
+                    Arc::clone(&hub.sem), Arc::clone(&hub.notify), tx.clone(), Arc::clone(&hub.write_guard), Arc::clone(&accepting),
                 );
-                tokio::spawn(async move { run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, sem_c, tx_c, update_rx, appeal_rx, notify_c, wg_c).await; })
+                tokio::spawn(async move { run_probe_hardening_loop(cfg_c, llm_c, p_c, s_c, sem_c, tx_c, update_rx, appeal_rx, notify_c, wg_c, acc_c).await; })
             });
-            workers.insert(spec.name.clone(), ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, handle });
+            workers.insert(slug, ProbeWorkerEntry { rx, tx, update_tx, appeal_tx, accepting_updates: accepting, handle });
         }
         drop(workers);
         hub
@@ -267,11 +287,16 @@ impl ProbeHub {
         Self::wait_ready(waiters).await
     }
 
+    pub fn current_version(&self, name: &str) -> u64 {
+        let workers = self.workers.lock();
+        workers.get(name).or_else(|| workers.get(&sanitize_slug(name))).map(|e| e.rx.borrow().version).unwrap_or(1)
+    }
+
     pub fn poll_updates(&self, probe_names: &[String], seen_versions: &mut HashMap<String, u64>) -> Vec<ProbeVersion> {
         let workers = self.workers.lock();
         let mut out = Vec::new();
         for name in probe_names {
-            let Some(entry) = workers.get(name) else { continue };
+            let Some(entry) = workers.get(name).or_else(|| workers.get(&sanitize_slug(name))) else { continue };
             let cur = entry.rx.borrow().clone();
             if cur.version > seen_versions.get(name).copied().unwrap_or(1) {
                 seen_versions.insert(name.clone(), cur.version);
@@ -283,10 +308,17 @@ impl ProbeHub {
 
     pub fn all_finalized(&self, probe_names: &[String]) -> bool {
         let workers = self.workers.lock();
-        probe_names.iter().all(|n| workers.get(n).is_none_or(|e| e.rx.borrow().finalized))
+        probe_names.iter().all(|n| {
+            workers.get(n).or_else(|| workers.get(&sanitize_slug(n))).is_none_or(|e| {
+                e.rx.borrow().finalized || e.handle.as_ref().is_some_and(|h| h.is_finished())
+            })
+        })
     }
 
-    pub fn latest_spec(&self, name: &str) -> Option<ProbeSpec> { self.workers.lock().get(name).map(|e| e.rx.borrow().spec.clone()) }
+    pub fn latest_spec(&self, name: &str) -> Option<ProbeSpec> {
+        let workers = self.workers.lock();
+        workers.get(name).or_else(|| workers.get(&sanitize_slug(name))).map(|e| e.rx.borrow().spec.clone())
+    }
 
     pub fn apply_updates(probes: &mut [ProbeSpec], updates: &[ProbeVersion]) -> String {
         let mut sections = Vec::with_capacity(updates.len());
@@ -296,7 +328,7 @@ impl ProbeHub {
             let pub_n = u.spec.requests.iter().filter(|r| !r.is_private()).count();
             let priv_n = u.spec.requests.iter().filter(|r| r.is_private()).count();
             sections.push(format!(
-                "- Probe `{}` updated to v{}: {} ({pub_n} public + {priv_n} private cases)\nUpdated public Probe contract JSON (read-only `probe.rs` & `public/` updated; update your Adapter if `spec_code`/`payload` changed):\n```json\n{public_json}\n```",
+                "- Probe `{}` updated to v{}: {} ({pub_n} public + {priv_n} private cases)\nUpdated public Probe contract JSON (read-only `probe.rs`, `adapter`, & `public/` updated; inspect RO files if needed and update your workspace deliverable):\n```json\n{public_json}\n```",
                 u.spec.name, u.version, u.changelog
             ));
         }
@@ -321,7 +353,19 @@ impl ProbeHub {
                 return res;
             }
         }
-        adjudicate_probe_appeal_standalone(config, llm.as_ref(), appeal, &self.write_guard).await
+        let res = adjudicate_probe_appeal_standalone(config, llm.as_ref(), appeal, &self.write_guard).await?;
+        if let AppealResolution::ProbeFixed { ref explanation, updated_probe: Some(ref new_spec) } = res {
+            let workers = self.workers.lock();
+            if let Some(entry) = workers.get(&slug).or_else(|| workers.get(&appeal.probe_name)) {
+                let mut cur = entry.rx.borrow().clone();
+                cur.version = cur.version.saturating_add(1);
+                cur.spec = (**new_spec).clone();
+                cur.changelog = format!("appeal fixed: {explanation}");
+                let _ = entry.tx.send(cur);
+                self.notify.notify_waiters();
+            }
+        }
+        Ok(res)
     }
 
     pub fn abort_all(&self) {

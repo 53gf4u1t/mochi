@@ -68,34 +68,38 @@ pub(crate) fn escalation_from_outcome(outcome: &ExecutorOutcome) -> Option<(Pend
     }, *turns))
 }
 
+/// Resolves or constructs the single shared `Arc<ProbeHub>` for an execution run once,
+/// and derives `HubAdjudicator` from that same hub so `HubAdjudicator`, `ExecutorLoop`,
+/// `run_parallel_worktrees`, `reconcile_merged_worktrees`, and `FreehandDriver`'s
+/// `ProbeWriteGuard` never split across separate hubs.
 pub(crate) fn prepare_probe_exec(
-    cfg: &MochiConfig, settings: &UserSettings, llm: &Arc<dyn LlmClient>, active_hub: Option<&Arc<ProbeHub>>,
-) -> (Arc<HubAdjudicator>, Option<Arc<dyn SubjectiveEvaluator>>) {
-    let hub = active_hub.cloned().unwrap_or_else(ProbeHub::new);
-    (Arc::new(hub.adjudicator(cfg.clone(), Arc::clone(llm))), build_subjective_judge(cfg, settings, Arc::clone(llm)))
-}
-
-pub(crate) fn resolve_probe_hub(
-    cfg: &MochiConfig, llm: &Arc<dyn LlmClient>, active: Option<Arc<ProbeHub>>,
-    loaded: &[(Option<PathBuf>, ProbeSpec)], allow_spawn: bool,
-) -> Option<Arc<ProbeHub>> {
-    active.or_else(|| {
+    cfg: &MochiConfig, settings: &UserSettings, llm: &Arc<dyn LlmClient>,
+    active_hub: Option<Arc<ProbeHub>>, loaded: &[(Option<PathBuf>, ProbeSpec)], allow_spawn: bool,
+) -> (Arc<ProbeHub>, Arc<HubAdjudicator>, Option<Arc<dyn SubjectiveEvaluator>>) {
+    let hub = active_hub.unwrap_or_else(|| {
         let pairs: Vec<_> = loaded.iter().filter_map(|(p, s)| p.as_ref().map(|pp| (pp.clone(), s.clone()))).collect();
-        (allow_spawn && !pairs.is_empty() && cfg.max_hardening_rounds > 0).then(|| ProbeHub::spawn_all(cfg.clone(), Arc::clone(llm), &pairs))
-    })
+        if allow_spawn && !pairs.is_empty() && cfg.max_hardening_rounds > 0 {
+            ProbeHub::spawn_all(cfg.clone(), Arc::clone(llm), &pairs)
+        } else {
+            ProbeHub::new()
+        }
+    });
+    let adjudicator = Arc::new(hub.adjudicator(cfg.clone(), Arc::clone(llm)));
+    (hub, adjudicator, build_subjective_judge(cfg, settings, Arc::clone(llm)))
 }
 
 pub(crate) fn build_executor<'a>(
     cfg: &'a MochiConfig, llm: &'a Arc<dyn LlmClient>, spec: &'a HubAdjudicator,
     judge: Option<Arc<dyn SubjectiveEvaluator>>, approver: Arc<dyn PermissionApprover>,
-    loaded: &[(Option<PathBuf>, ProbeSpec)], hub: Option<Arc<ProbeHub>>,
+    loaded: &[(Option<PathBuf>, ProbeSpec)], hub: Arc<ProbeHub>,
 ) -> ExecutorLoop<'a> {
     let ro = loaded.iter().filter_map(|(p, _)| p.clone()).collect();
     let probes = loaded.iter().map(|(_, s)| s.clone()).collect();
-    let mut exec = ExecutorLoop::new(cfg, llm.as_ref(), probes, judge, spec)
-        .with_approver(approver).with_web_research(Arc::clone(llm)).with_readonly_probe_paths(ro);
-    if let Some(h) = hub { exec = exec.with_probe_hub(h); }
-    exec
+    ExecutorLoop::new(cfg, llm.as_ref(), probes, judge, spec)
+        .with_approver(approver)
+        .with_web_research(Arc::clone(llm))
+        .with_readonly_probe_paths(ro)
+        .with_probe_hub(hub)
 }
 
 pub(crate) fn terminal_or_deny_approver(cfg: &MochiConfig, interactive: bool) -> Arc<dyn PermissionApprover> {
@@ -293,8 +297,8 @@ pub fn spawn_background_pipeline_worker(
                 for p in &probes { emit(UiUpdate::ProbeStageUpdated { probe_name: p.name.clone(), stage: "EXECUTING".into() }); }
                 emit(UiUpdate::PipelinePhase(PipelinePhase::ExecutingWorktrees { total: probes.len(), completed: 0, active_detail: String::new() }));
 
-                let (spec, judge) = prepare_probe_exec(&config, &settings, &llm, active_hub.as_ref());
                 let wrapped: Vec<_> = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
+                let (hub, spec, judge) = prepare_probe_exec(&config, &settings, &llm, active_hub, &wrapped, resume_probe.is_none());
                 if should_use_worktrees(&config.workspace_dir, wrapped.len(), resume_probe.is_some()) {
                     let (ui_ev, conv_ev, lpath_ev, appeals) = (ui_tx.clone(), scoped_conv.clone(), config.ledger_path(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
                     let appeals_ev = Arc::clone(&appeals);
@@ -314,7 +318,7 @@ pub fn spawn_background_pipeline_worker(
                         }
                         emit_scoped(&ui_ev, conv_ev.as_deref(), UiUpdate::ExecEvent(ev));
                     });
-                    match run_parallel_worktrees(&config, Arc::clone(&llm), wrapped, judge, spec, &kickoff_note, 4, Some(Arc::clone(&approver)), active_hub, Some(wt_ev)).await {
+                    match run_parallel_worktrees(&config, Arc::clone(&llm), wrapped, judge, spec, &kickoff_note, 4, Some(Arc::clone(&approver)), Some(hub), Some(wt_ev)).await {
                         Ok(rs) => {
                             for r in &rs {
                                 if let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
@@ -333,7 +337,6 @@ pub fn spawn_background_pipeline_worker(
                         Err(e) => emit(UiUpdate::ProviderError(role_error(&settings, ModelRole::Executor, format!("Worktree exec error: {e}"), None))),
                     }
                 } else {
-                    let hub = resolve_probe_hub(&config, &llm, active_hub, &wrapped, resume_probe.is_none());
                     let mut exec = build_executor(&config, &llm, &spec, judge, Arc::clone(&approver), &wrapped, hub);
                     let (ledger_path, mut appeal_count) = (config.ledger_path(), 0usize);
                     let mut forward = |ev: ExecutorEvent| {

@@ -41,7 +41,12 @@ impl ProviderChainClient {
         }).collect();
         if clients.is_empty() { return None; }
         let default_provider = if clients.contains_key(active) { active.to_string() }
-            else { clients.keys().next().cloned().unwrap_or_else(|| active.to_string()) };
+            else {
+                UserSettings::ALL_PROVIDERS.iter().copied()
+                    .find(|&p| clients.contains_key(p))
+                    .unwrap_or(active)
+                    .to_string()
+            };
         Some(Self { default_provider, clients })
     }
 

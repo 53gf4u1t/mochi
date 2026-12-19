@@ -2,7 +2,7 @@ use crate::{
     banner::CliFmt,
     bg_worker::{
         RagRecord, build_executor, escalation_from_outcome, index_rag_realtime, prepare_probe_exec,
-        resolve_probe_hub, resolve_user_escalation, terminal_or_deny_approver,
+        resolve_user_escalation, terminal_or_deny_approver,
     },
     clone::{CloneBackend, OptiqCloneClient},
     clone_data::dataset_breakdown,
@@ -103,7 +103,7 @@ pub async fn stateful_ask_streaming(
     } else if wait && let Some(plan) = outcome.plan_committed {
         if plan.probes.is_empty() { Some(plan.summary) } else {
             let hub = orch.take_probe_hub();
-            let (sum, esc) = run_loaded_probes(cfg, settings, Arc::clone(&llm), plan.probes, message, hub).await?;
+            let (sum, esc) = run_loaded_probes(cfg, settings, Arc::clone(&llm), plan.probes, message, hub, true).await?;
             state.pending_escalation = esc;
             Some(sum)
         }
@@ -149,7 +149,7 @@ pub async fn stateful_resolve(cfg: &MochiConfig, settings: &UserSettings, llm: A
             if ppath.join("probe.rs").is_file() {
                 let loaded = load_rust_probe_async_caged(ppath.clone(), cfg.cache_dir.join("probe_bins"), Some(cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?;
                 let msg = format!("User Judge reply: {resolution} ({why}). The verdict is already cached — run `mochi probe run` in `bash` first before editing files; if all probes pass, call `done` immediately.");
-                run_loaded_probes(cfg, settings, llm, vec![(ppath, loaded)], &msg, None).await?
+                run_loaded_probes(cfg, settings, llm, vec![(ppath, loaded)], &msg, None, false).await?
             } else { ("Probe file not found to resume.".into(), None) }
         } else {
             let msg = format!("Contradiction Resolution ({}/{}):\nQuestion: {}\nResolution: {resolution}\n<think>\n{why}\n</think>", esc.probe_name, esc.request_id, esc.question);
@@ -277,16 +277,16 @@ async fn run_headless_plan_and_executors(cfg: &MochiConfig, settings: &UserSetti
     if let Some(msg) = comp.take_fast_path_summary() { return Ok((msg, None)); }
     let hub = comp.take_probe_hub();
     if specs.is_empty() { return Ok(("Companion processed turn (no compiled probes yet).".into(), None)); }
-    run_loaded_probes(cfg, settings, llm, specs, turn_msg, hub).await
+    run_loaded_probes(cfg, settings, llm, specs, turn_msg, hub, true).await
 }
 
 async fn run_loaded_probes(
     cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>,
-    specs: Vec<(PathBuf, ProbeSpec)>, task: &str, active_hub: Option<Arc<ProbeHub>>,
+    specs: Vec<(PathBuf, ProbeSpec)>, task: &str, active_hub: Option<Arc<ProbeHub>>, allow_spawn: bool,
 ) -> Result<(String, Option<SavedEscalation>)> {
     let approver = terminal_or_deny_approver(cfg, true);
-    let (specifier, judge) = prepare_probe_exec(cfg, settings, &llm, active_hub.as_ref());
     let wrapped: Vec<_> = specs.into_iter().map(|(p, s)| (Some(p), s)).collect();
+    let (hub, specifier, judge) = prepare_probe_exec(cfg, settings, &llm, active_hub, &wrapped, allow_spawn);
     if should_use_worktrees(&cfg.workspace_dir, wrapped.len(), false) {
         let (mut lines, mut escalations) = (Vec::new(), Vec::new());
         let ledger_path = cfg.ledger_path();
@@ -296,7 +296,7 @@ async fn run_loaded_probes(
                 let _ = LivingLedger::update_locked(&ledger_path, |mut prev| { prev.set_probe_status(&probe_name, st); Ok(prev) });
             }
         });
-        let results = run_parallel_worktrees(cfg, llm, wrapped, judge, specifier, task, 4, Some(approver), active_hub, Some(wt_ev)).await?;
+        let results = run_parallel_worktrees(cfg, llm, wrapped, judge, specifier, task, 4, Some(approver), Some(hub), Some(wt_ev)).await?;
         let _ = LivingLedger::update_locked(&cfg.ledger_path(), |mut prev| {
             for r in &results {
                 let st = match &r.outcome {
@@ -318,7 +318,6 @@ async fn run_loaded_probes(
         }
         return Ok((lines.join("\n"), escalations.into_iter().next()));
     }
-    let hub = resolve_probe_hub(cfg, &llm, active_hub, &wrapped, true);
     let mut exec = build_executor(cfg, &llm, &specifier, judge, approver, &wrapped, hub);
     let mut ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
     let res = exec.run(task, &mut |ev| {

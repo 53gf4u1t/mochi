@@ -3,7 +3,10 @@ use crate::config::{
     DEFAULT_OPENCODE_DECISIONS_URL, DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENROUTER_DECISIONS_URL,
     DEFAULT_OPENROUTER_MODELS_URL, DEFAULT_OPENROUTER_URL, UserSettings, is_opencode_url, validate_model_id,
 };
-use crate::http_retry::{MAX_API_JSON_BYTES, RETRY_BACKOFFS_SECS, read_bounded_error_text, read_bounded_json, send_with_retries};
+use crate::http_retry::{
+    DECISION_RETRY_BACKOFFS_SECS, MAX_API_JSON_BYTES, NonRetryableHttpError, RATE_LIMIT_BACKOFFS_SECS,
+    RETRY_BACKOFFS_SECS, compute_retry_sleep, read_bounded_error_text, read_bounded_json, send_with_retries,
+};
 pub use crate::envelope::{
     Entity, EnvelopeEvent, EnvelopeMeta, ParsedEnvelope, ReplyChannel, parse_envelope,
     render_envelope,
@@ -15,18 +18,41 @@ pub use crate::openai_types::{
 };
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use futures::future::join_all;
+use futures::future::try_join_all;
 use parking_lot::Mutex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, sync::OnceLock, time::Duration};
+use std::{collections::{BTreeMap, HashMap, HashSet}, sync::OnceLock, time::{Duration, Instant}};
 use tokio::sync::OnceCell;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const STREAM_IDLE_DATA_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_DECISION_QUESTIONS_PER_REQ: usize = 4;
 const MAX_FREELLMAPI_DECISION_BYTES: usize = 6_800;
+const MAX_SSE_TOOL_CALLS: usize = 256;
+const DECISION_REQ_TIMEOUT: Duration = Duration::from_secs(20);
+const DECISION_COOLDOWN_FAILURES: u8 = 2;
+const DECISION_COOLDOWN_DURATION: Duration = Duration::from_secs(60);
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_arguments<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => Ok(other.to_string()),
+    }
+}
 
 // --- OpenAI Responses API & Chat Completions Wire Types ---
 // Note: `temperature` is intentionally omitted on both wire requests (reasoning models reject it).
@@ -52,21 +78,28 @@ struct ResponsesApiReq<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ResponsesApiResp {
-    output: Vec<Value>, usage: Option<WireUsage>, model: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")] output: Vec<Value>,
+    usage: Option<WireUsage>, model: Option<String>,
     status: Option<String>, incomplete_details: Option<Value>, error: Option<Value>,
 }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
-struct TokenDetails { cached_tokens: u32, reasoning_tokens: u32 }
+struct TokenDetails {
+    #[serde(deserialize_with = "deserialize_null_default")] cached_tokens: u32,
+    #[serde(deserialize_with = "deserialize_null_default")] reasoning_tokens: u32,
+}
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 struct WireUsage {
-    #[serde(alias = "prompt_tokens")] input_tokens: u32,
-    #[serde(alias = "completion_tokens")] output_tokens: u32,
+    #[serde(alias = "prompt_tokens", deserialize_with = "deserialize_null_default")] input_tokens: u32,
+    #[serde(alias = "completion_tokens", deserialize_with = "deserialize_null_default")] output_tokens: u32,
     #[serde(alias = "prompt_tokens_details")] input_tokens_details: Option<TokenDetails>,
     #[serde(alias = "completion_tokens_details")] output_tokens_details: Option<TokenDetails>,
     cost: Option<f64>,
 }
+
+#[derive(Serialize)]
+struct StreamOptions { include_usage: bool }
 
 #[derive(Serialize)]
 struct ChatCompletionsReq<'a> {
@@ -77,6 +110,7 @@ struct ChatCompletionsReq<'a> {
     #[serde(skip_serializing_if = "Option::is_none")] parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")] max_tokens: Option<u32>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")] stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")] prompt_cache_key: Option<&'a str>,
 }
 #[derive(Serialize)]
@@ -89,19 +123,31 @@ struct ChatMessage<'a> {
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ChatCompletionsResp { choices: Vec<ChatChoice>, usage: Option<WireUsage>, model: Option<String>, error: Option<Value> }
+struct ChatCompletionsResp {
+    #[serde(deserialize_with = "deserialize_null_default")] choices: Vec<ChatChoice>,
+    usage: Option<WireUsage>, model: Option<String>, error: Option<Value>,
+}
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ChatChoice { message: Option<ChatMessageResp>, delta: Option<ChatMessageResp>, finish_reason: Option<String> }
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
-struct ChatRespToolCall { id: String, function: ChatRespToolCallFn }
+struct ChatRespToolCall {
+    #[serde(deserialize_with = "deserialize_null_default")] id: String,
+    #[serde(deserialize_with = "deserialize_null_default")] function: ChatRespToolCallFn,
+}
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
-struct ChatRespToolCallFn { name: String, arguments: String }
+struct ChatRespToolCallFn {
+    #[serde(deserialize_with = "deserialize_null_default")] name: String,
+    #[serde(deserialize_with = "deserialize_arguments")] arguments: String,
+}
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ChatMessageResp { content: Option<String>, reasoning_content: Option<String>, reasoning: Option<String>, tool_calls: Vec<ChatRespToolCall> }
+struct ChatMessageResp {
+    content: Option<String>, reasoning_content: Option<String>, reasoning: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")] tool_calls: Vec<ChatRespToolCall>,
+}
 
 fn chat_tool_json(t: &ToolDefinition) -> Value {
     let mut f = serde_json::Map::from_iter([
@@ -244,14 +290,20 @@ pub trait LlmClient: Send + Sync {
 
 fn parse_output_items(raw_items: Vec<Value>) -> Vec<ResponseItem> {
     let mut out = Vec::with_capacity(raw_items.len());
-    for v in raw_items {
+    for (idx, v) in raw_items.into_iter().enumerate() {
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "function_call" => {
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
                 if !name.is_empty() {
-                    let call_id = v.get("call_id").or_else(|| v.get("id")).and_then(Value::as_str).unwrap_or("call_0");
+                    let call_id = ["call_id", "id"]
+                        .into_iter()
+                        .find_map(|k| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{idx}"));
                     let args = match v.get("arguments") {
-                        Some(Value::String(s)) => s.clone(), Some(other) => other.to_string(), None => "{}".into(),
+                        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                        Some(Value::String(_)) | Some(Value::Null) | None => "{}".into(),
+                        Some(other) => other.to_string(),
                     };
                     out.push(ResponseItem::function_call(call_id, name, args));
                 }
@@ -298,6 +350,7 @@ trait SseAccumulator: Default {
     type Output: serde::de::DeserializeOwned;
     /// Returns `true` only when the line carried meaningful response payload progress (not comments or empty keep-alives).
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) -> bool;
+    fn saw_sse_data(&self) -> bool;
     fn emitted_deltas(&self) -> bool;
     fn finish(self, raw_fallback: &str) -> std::result::Result<(Self::Output, bool), (String, bool, bool)>;
     fn to_response(parsed: Self::Output, req_model: &str) -> ModelOutcome;
@@ -311,6 +364,22 @@ fn fallback_json_or_err<T: serde::de::DeserializeOwned>(saw_sse: bool, emitted_d
     Err(("SSE stream ended without a completed response event".into(), !emitted_delta, emitted_delta))
 }
 
+fn ensure_assistant_message(output: &mut Vec<Value>, text_deltas: &str) {
+    if text_deltas.is_empty() { return; }
+    let has_assistant_msg = output.iter().any(|v| {
+        v.get("type").and_then(Value::as_str) == Some("message")
+            && matches!(v.get("role").and_then(Value::as_str), None | Some("assistant"))
+            && match v.get("content") {
+                Some(Value::String(s)) => !s.is_empty(),
+                Some(Value::Array(a)) => a.iter().any(|p| p.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())),
+                _ => false,
+            }
+    });
+    if !has_assistant_msg {
+        output.push(json!({ "type": "message", "role": "assistant", "content": text_deltas }));
+    }
+}
+
 #[derive(Default)]
 struct SseResponsesState {
     final_resp: Option<ResponsesApiResp>, done_items: Vec<Value>, text_deltas: String,
@@ -318,6 +387,7 @@ struct SseResponsesState {
 }
 impl SseAccumulator for SseResponsesState {
     type Output = ResponsesApiResp;
+    fn saw_sse_data(&self) -> bool { self.saw_sse_data }
     fn emitted_deltas(&self) -> bool { self.emitted_delta }
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) -> bool {
         let data = match parse_sse_data_line(raw_line, &mut self.saw_sse_data) {
@@ -326,22 +396,27 @@ impl SseAccumulator for SseResponsesState {
             SseLine::Data(d) => d,
         };
         let Ok(v) = serde_json::from_str::<Value>(data) else { return false; };
-        match v.get("type").and_then(Value::as_str).unwrap_or("") {
-            "response.completed" | "response.incomplete" | "response.failed" => {
+        let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "response.completed" | "response.incomplete" | "response.failed" | "response.cancelled" => {
                 if let Some(rv) = v.get("response") && let Ok(p) = serde_json::from_value(rv.clone()) { self.final_resp = Some(p); return true; }
                 false
             }
             "response.output_item.done" => if let Some(item) = v.get("item") { self.done_items.push(item.clone()); true } else { false },
             "response.output_text.delta" => if let Some(d) = v.get("delta").and_then(Value::as_str) && !d.is_empty() {
                 self.text_deltas.push_str(d);
-                self.emitted_delta = true;
-                if let Some(cb) = on_delta { cb(d); }
+                if let Some(cb) = on_delta { cb(d); self.emitted_delta = true; }
                 true
             } else { false },
-            "response.function_call_arguments.delta" | "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
-                v.get("delta").and_then(Value::as_str).is_some_and(|d| !d.is_empty())
-            }
+            "response.output_item.added" => v.get("item").is_some_and(|it| !it.is_null()),
             "error" => { self.sse_error = Some(v.get("error").cloned().unwrap_or(v)); true }
+            t if t.ends_with(".delta") => match v.get("delta") {
+                Some(Value::String(s)) => !s.is_empty(),
+                Some(Value::Object(m)) => !m.is_empty(),
+                Some(Value::Array(a)) => !a.is_empty(),
+                _ => false,
+            },
+            t if t.ends_with(".done") => true,
             _ => if v.get("output").is_some() && let Ok(p) = serde_json::from_value(v.clone()) {
                 self.final_resp = Some(p); true
             } else if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -353,6 +428,7 @@ impl SseAccumulator for SseResponsesState {
         let em = self.emitted_delta;
         if let Some(mut resp) = self.final_resp {
             if resp.output.is_empty() && !self.done_items.is_empty() { resp.output = self.done_items; }
+            ensure_assistant_message(&mut resp.output, &self.text_deltas);
             if resp.error.is_none() { resp.error = self.sse_error; }
             return Ok((resp, em));
         }
@@ -360,14 +436,17 @@ impl SseAccumulator for SseResponsesState {
             return Ok((ResponsesApiResp { status: Some("failed".into()), error: Some(err), ..Default::default() }, em));
         }
         if self.saw_done && (!self.done_items.is_empty() || !self.text_deltas.is_empty()) {
-            let output = if !self.done_items.is_empty() { self.done_items }
-                else { vec![json!({ "type": "message", "role": "assistant", "content": self.text_deltas })] };
+            let mut output = self.done_items;
+            ensure_assistant_message(&mut output, &self.text_deltas);
             return Ok((ResponsesApiResp { output, status: Some("completed".into()), ..Default::default() }, em));
         }
         fallback_json_or_err(self.saw_sse_data, em, raw_fallback)
     }
     fn to_response(parsed: ResponsesApiResp, req_model: &str) -> ModelOutcome {
-        if let Some(err) = parsed.error { return Err(err); }
+        if let Some(err) = parsed.error.filter(|e| !e.is_null()) { return Err(err); }
+        if let Some(st) = parsed.status.as_deref().filter(|s| matches!(*s, "failed" | "cancelled")) {
+            return Err(json!({ "status": st, "message": format!("Responses API returned status '{st}' without error details") }));
+        }
         let incomplete = parsed.incomplete_details.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str)
             .map(str::to_string).or_else(|| (parsed.status.as_deref() == Some("incomplete")).then(|| "incomplete".into()));
         Ok(usage_to_model_response(parse_output_items(parsed.output), parsed.usage, parsed.model, req_model, incomplete))
@@ -376,12 +455,13 @@ impl SseAccumulator for SseResponsesState {
 
 #[derive(Default)]
 struct SseChatState {
-    text_deltas: String, reasoning_deltas: String, tool_calls: Vec<ChatRespToolCall>,
+    text_deltas: String, reasoning_deltas: String, tool_calls: BTreeMap<usize, ChatRespToolCall>,
     usage: Option<WireUsage>, model: Option<String>, finish_reason: Option<String>,
-    sse_error: Option<Value>, saw_sse_data: bool, saw_done: bool, emitted_delta: bool,
+    sse_error: Option<Value>, saw_sse_data: bool, saw_choice: bool, saw_done: bool, emitted_delta: bool,
 }
 impl SseAccumulator for SseChatState {
     type Output = ChatCompletionsResp;
+    fn saw_sse_data(&self) -> bool { self.saw_sse_data }
     fn emitted_deltas(&self) -> bool { self.emitted_delta }
     fn ingest_line(&mut self, raw_line: &str, on_delta: Option<&TextDeltaCallback>) -> bool {
         let data = match parse_sse_data_line(raw_line, &mut self.saw_sse_data) {
@@ -395,28 +475,59 @@ impl SseAccumulator for SseChatState {
         if let Some(m) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) { self.model = Some(m.into()); }
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) && let Ok(u) = serde_json::from_value(u.clone()) { self.usage = Some(u); progress = true; }
         let Some(choices) = v.get("choices").and_then(Value::as_array) else { return progress; };
+        if !choices.is_empty() { self.saw_choice = true; }
         for choice in choices {
-            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) { self.finish_reason = Some(fr.into()); progress = true; }
-            let Some(delta) = choice.get("delta") else { continue; };
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                self.finish_reason = Some(fr.into());
+                progress = true;
+            }
+            let Some(delta) = choice.get("delta")
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                .or_else(|| choice.get("message").filter(|v| v.is_object()))
+            else { continue; };
             if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(Value::as_str) && !rc.is_empty() {
                 self.reasoning_deltas.push_str(rc);
                 progress = true;
             }
             if let Some(c) = delta.get("content").and_then(Value::as_str) && !c.is_empty() {
                 self.text_deltas.push_str(c);
-                self.emitted_delta = true;
-                if let Some(cb) = on_delta { cb(c); }
+                if let Some(cb) = on_delta { cb(c); self.emitted_delta = true; }
                 progress = true;
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
-                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    if self.tool_calls.len() <= idx { self.tool_calls.resize_with(idx + 1, ChatRespToolCall::default); }
-                    let slot = &mut self.tool_calls[idx];
-                    if let Some(id) = tc.get("id").and_then(Value::as_str) && !id.is_empty() { slot.id = id.into(); progress = true; }
+                    let id_opt = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let name_opt = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let idx = if let Some(i) = tc.get("index").and_then(Value::as_u64) {
+                        i as usize
+                    } else if let Some(id) = id_opt {
+                        self.tool_calls.iter().find_map(|(&k, v)| (v.id == id).then_some(k))
+                            .unwrap_or_else(|| self.tool_calls.keys().next_back().map_or(0, |k| k.saturating_add(1)))
+                    } else if name_opt.is_none() && let Some(&last_k) = self.tool_calls.keys().next_back() {
+                        last_k
+                    } else {
+                        self.tool_calls.keys().next_back().map_or(0, |k| k.saturating_add(1))
+                    };
+                    if !self.tool_calls.contains_key(&idx) && self.tool_calls.len() >= MAX_SSE_TOOL_CALLS {
+                        continue;
+                    }
+                    let slot = self.tool_calls.entry(idx).or_default();
+                    let same_id = id_opt.is_some_and(|id| !slot.id.is_empty() && slot.id == id);
+                    if let Some(id) = id_opt { slot.id = id.into(); progress = true; }
                     if let Some(f) = tc.get("function") {
-                        if let Some(n) = f.get("name").and_then(Value::as_str) && !n.is_empty() { slot.function.name.push_str(n); progress = true; }
-                        if let Some(a) = f.get("arguments").and_then(Value::as_str) && !a.is_empty() { slot.function.arguments.push_str(a); progress = true; }
+                        if let Some(n) = name_opt {
+                            if !(same_id && slot.function.name == n) {
+                                slot.function.name.push_str(n);
+                            }
+                            progress = true;
+                        }
+                        if let Some(a_val) = f.get("arguments") {
+                            match a_val {
+                                Value::String(a) if !a.is_empty() => { slot.function.arguments.push_str(a); progress = true; }
+                                Value::Object(_) | Value::Array(_) => { slot.function.arguments = a_val.to_string(); progress = true; }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -428,11 +539,20 @@ impl SseAccumulator for SseChatState {
         if let Some(err) = self.sse_error {
             return Ok((ChatCompletionsResp { usage: self.usage, model: self.model, error: Some(err), ..Default::default() }, em));
         }
+        if self.finish_reason.as_deref() == Some("error") {
+            return Err(("SSE stream ended with finish_reason=error".into(), !em, em));
+        }
         if self.saw_sse_data && (self.saw_done || self.finish_reason.is_some()) {
+            let has_output = !self.text_deltas.is_empty()
+                || !self.reasoning_deltas.is_empty()
+                || self.tool_calls.values().any(|tc| !tc.function.name.is_empty());
+            if !self.saw_choice || !has_output {
+                return Err(("SSE stream ended with empty choices/zero output".into(), !em, em));
+            }
             let msg = ChatMessageResp {
                 content: (!self.text_deltas.is_empty()).then_some(self.text_deltas),
                 reasoning_content: (!self.reasoning_deltas.is_empty()).then_some(self.reasoning_deltas),
-                reasoning: None, tool_calls: self.tool_calls,
+                reasoning: None, tool_calls: self.tool_calls.into_values().collect(),
             };
             let choice = ChatChoice { message: Some(msg), delta: None, finish_reason: self.finish_reason.or_else(|| Some("stop".into())) };
             return Ok((ChatCompletionsResp { choices: vec![choice], usage: self.usage, model: self.model, error: None }, em));
@@ -440,15 +560,18 @@ impl SseAccumulator for SseChatState {
         fallback_json_or_err(self.saw_sse_data, em, raw_fallback)
     }
     fn to_response(parsed: ChatCompletionsResp, req_model: &str) -> ModelOutcome {
-        if let Some(err) = parsed.error { return Err(err); }
-        let (content, reasoning_text, tool_calls, finish_reason) = match parsed.choices.into_iter().next() {
-            Some(c) => {
-                let msg = c.message.or(c.delta).unwrap_or_default();
-                let rc = msg.reasoning_content.filter(|s| !s.is_empty()).or_else(|| msg.reasoning.filter(|s| !s.is_empty()));
-                (msg.content.unwrap_or_default(), rc, msg.tool_calls, c.finish_reason)
-            }
-            None => (String::new(), None, Vec::new(), None),
+        if let Some(err) = parsed.error.filter(|e| !e.is_null()) { return Err(err); }
+        let Some(c) = parsed.choices.into_iter().next() else {
+            return Err(json!({ "type": "server_error", "message": "chat completion response had empty choices" }));
         };
+        let finish_reason = c.finish_reason.filter(|s| !s.is_empty());
+        if finish_reason.as_deref() == Some("error") {
+            return Err(json!({ "type": "server_error", "message": "chat completion ended with finish_reason=error" }));
+        }
+        let msg = c.message.or(c.delta).unwrap_or_default();
+        let reasoning_text = msg.reasoning_content.filter(|s| !s.is_empty()).or_else(|| msg.reasoning.filter(|s| !s.is_empty()));
+        let content = msg.content.unwrap_or_default();
+        let tool_calls = msg.tool_calls;
         let mut output = Vec::with_capacity(tool_calls.len() + 2);
         if let Some(rt) = reasoning_text {
             output.push(ResponseItem::Reasoning {
@@ -465,7 +588,7 @@ impl SseAccumulator for SseChatState {
                 });
             }
         }
-        let incomplete = (finish_reason.as_deref() == Some("length")).then(|| "max_output_tokens".into());
+        let incomplete = matches!(finish_reason.as_deref(), Some("length" | "max_tokens")).then(|| "max_output_tokens".into());
         Ok(usage_to_model_response(output, parsed.usage, parsed.model, req_model, incomplete))
     }
 }
@@ -515,7 +638,7 @@ async fn read_streaming_payload_with_timeout<S: SseAccumulator>(
             acc.finish(&raw).map_err(|(m, retry, em)| (m, retry, em, raw))
         }
     } else {
-        let (mut acc, mut line_buf, mut preview) = (S::default(), Vec::with_capacity(4096), String::new());
+        let (mut acc, mut line_buf, mut preview, mut non_sse_buf) = (S::default(), Vec::with_capacity(4096), String::new(), Vec::new());
         loop {
             let chunk = match tokio::time::timeout_at(idle_deadline, resp.chunk()).await {
                 Err(_) => {
@@ -541,6 +664,9 @@ async fn read_streaming_payload_with_timeout<S: SseAccumulator>(
                 let take = chunk.len().min(240 - preview.len());
                 preview.push_str(&String::from_utf8_lossy(&chunk[..take]));
             }
+            if !acc.saw_sse_data() {
+                non_sse_buf.extend_from_slice(&chunk);
+            }
             for &b in &chunk {
                 if b == b'\n' {
                     if acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta) {
@@ -551,9 +677,18 @@ async fn read_streaming_payload_with_timeout<S: SseAccumulator>(
                     line_buf.push(b);
                 }
             }
+            if acc.saw_sse_data() && !non_sse_buf.is_empty() {
+                non_sse_buf.clear();
+                non_sse_buf.shrink_to_fit();
+            }
         }
         if !line_buf.is_empty() { acc.ingest_line(&String::from_utf8_lossy(&line_buf), on_delta); }
-        acc.finish(&preview).map_err(|(m, retry, em)| (m, retry, em, preview))
+        let raw_fallback = if !acc.saw_sse_data() {
+            String::from_utf8_lossy(&non_sse_buf).into_owned()
+        } else {
+            String::new()
+        };
+        acc.finish(&raw_fallback).map_err(|(m, retry, em)| (m, retry, em, preview))
     };
     Ok(match parsed {
         Ok((out, em)) => StreamParse::Ok(S::to_response(out, req_model), em),
@@ -568,20 +703,49 @@ fn json_error_rejects_param(body: &str, param: &str) -> bool {
     let lo = msg.to_ascii_lowercase();
     if param == "cache_control" { return lo.contains("cache_control"); }
     let bytes = lo.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     lo.match_indices(param).any(|(s, _)| {
         let e = s + param.len();
-        (s == 0 || !bytes[s - 1].is_ascii_alphanumeric()) && (e == bytes.len() || !bytes[e].is_ascii_alphanumeric())
+        (s == 0 || !is_ident(bytes[s - 1])) && (e == bytes.len() || !is_ident(bytes[e]))
     })
 }
 
-fn is_retryable_embedded_error(err_val: &Value) -> bool {
-    let code = err_val.get("code").or_else(|| err_val.get("status"));
-    match code {
-        Some(Value::Number(n)) => n.as_u64().is_some_and(|c| c == 408 || c == 429 || c >= 500),
-        Some(Value::String(s)) => s.parse::<u16>().ok().is_some_and(|c| c == 408 || c == 429 || c >= 500)
-            || matches!(s.to_ascii_lowercase().as_str(), "rate_limit_exceeded" | "server_error" | "overloaded" | "timeout"),
-        _ => true,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbeddedErrorRetry {
+    NonRetryable,
+    Transient(Option<u16>),
+    RateLimit,
+}
+
+fn classify_embedded_error(err_val: &Value) -> EmbeddedErrorRetry {
+    let obj = err_val.get("error").filter(|v| v.is_object()).unwrap_or(err_val);
+    let check_num = |c: u64| match c {
+        429 => Some(EmbeddedErrorRetry::RateLimit),
+        408 | 500..=599 => Some(EmbeddedErrorRetry::Transient(u16::try_from(c).ok())),
+        _ => None,
+    };
+    let check_str = |s: &str| {
+        let t = s.trim();
+        if let Ok(c) = t.parse::<u64>() { return check_num(c); }
+        match t.to_ascii_lowercase().as_str() {
+            "rate_limit_exceeded" => Some(EmbeddedErrorRetry::RateLimit),
+            "server_error" | "overloaded" | "timeout" => Some(EmbeddedErrorRetry::Transient(None)),
+            _ => None,
+        }
+    };
+    for field in ["code", "status", "type"] {
+        match obj.get(field) {
+            Some(Value::Number(n)) => if let Some(r) = n.as_u64().and_then(check_num) { return r; }
+            Some(Value::String(s)) => if let Some(r) = check_str(s) { return r; }
+            _ => {}
+        }
     }
+    EmbeddedErrorRetry::NonRetryable
+}
+
+/// Fail-closed check for HTTP 200 embedded provider errors: returns `true` only for explicit retryable codes/types.
+pub fn is_retryable_embedded_error(err_val: &Value) -> bool {
+    classify_embedded_error(err_val) != EmbeddedErrorRetry::NonRetryable
 }
 
 fn routed_via_header(resp: &reqwest::Response) -> Option<String> {
@@ -600,6 +764,8 @@ pub struct ProviderClient {
     caps_cache: OnceCell<HashMap<String, ModelCaps>>,
     cache_ctrl_unsupported: Mutex<HashSet<String>>,
     stream_unsupported: Mutex<HashSet<String>>,
+    stream_options_unsupported: Mutex<HashSet<String>>,
+    decision_cooldown: Mutex<Option<(u8, Instant)>>,
 }
 impl ProviderClient {
     pub fn new(api_key: impl Into<String>) -> Self { Self::with_endpoint(api_key, DEFAULT_OPENROUTER_URL) }
@@ -611,6 +777,7 @@ impl ProviderClient {
             http: crate::fs_util::shared_http().clone(), credential, endpoint: endpoint.into(),
             provider_label: None, decisions_override: None, caps_cache: OnceCell::new(),
             cache_ctrl_unsupported: Mutex::default(), stream_unsupported: Mutex::default(),
+            stream_options_unsupported: Mutex::default(), decision_cooldown: Mutex::default(),
         }
     }
     pub fn with_provider_label(mut self, label: &'static str) -> Self { self.provider_label = Some(label); self }
@@ -630,24 +797,38 @@ impl ProviderClient {
             .map_or_else(|| format!("{}/v1/chat/completions", self.endpoint.trim_end_matches('/')), |p| format!("{p}/chat/completions"))
     }
     pub fn models_endpoint(&self) -> String {
-        if self.is_opencode() { return DEFAULT_OPENCODE_MODELS_URL.into(); }
-        strip_any(&self.endpoint, &["/responses", "/chat/completions"])
+        let ep = self.endpoint.trim_end_matches('/');
+        if self.is_opencode() {
+            return strip_any(ep, &["/openai/v1/responses", "/openai/v1/chat/completions"])
+                .map_or_else(|| DEFAULT_OPENCODE_MODELS_URL.into(), |p| format!("{p}/v1/models"));
+        }
+        strip_any(ep, &["/responses", "/chat/completions"])
             .map_or_else(|| DEFAULT_OPENROUTER_MODELS_URL.into(), |p| format!("{p}/models"))
     }
     pub fn decisions_endpoint(&self) -> String {
         if let Some(ov) = &self.decisions_override { return ov.clone(); }
+        let ep = self.endpoint.trim_end_matches('/');
         if self.is_freellmapi() {
-            let base = strip_any(&self.endpoint, &["/v1/responses", "/v1/chat/completions"])
-                .unwrap_or_else(|| self.endpoint.trim_end_matches('/'));
+            let base = strip_any(ep, &["/v1/responses", "/v1/chat/completions", "/v1"]).unwrap_or(ep);
             return format!("{base}/v1/decisions");
         }
-        if self.is_opencode() { return DEFAULT_OPENCODE_DECISIONS_URL.into(); }
-        self.endpoint.strip_suffix("/v1/responses")
+        if self.is_opencode() {
+            if let Some(base) = strip_any(ep, &["/openai/v1/responses", "/openai/v1/chat/completions"]) {
+                return format!("{base}/systemone/v1/systemone");
+            }
+            if let Some(base) = strip_any(ep, &["/v1/responses", "/v1/chat/completions"]) {
+                return format!("{base}/v1/decisions");
+            }
+            return DEFAULT_OPENCODE_DECISIONS_URL.into();
+        }
+        strip_any(ep, &["/v1/responses", "/v1/chat/completions"])
             .map_or_else(|| DEFAULT_OPENROUTER_DECISIONS_URL.into(), |p| format!("{p}/v1/decisions"))
     }
     fn post_req(&self, url: &str, session_id: Option<&str>, bearer: &str) -> reqwest::RequestBuilder {
         let ck = session_id.map(compact_cache_key);
-        let hsid = session_id.map(|s| if s.len() <= 256 { s } else { ck.as_deref().unwrap_or(s) });
+        let hsid = session_id.map(|s| {
+            if s.len() <= 256 && is_safe_header_token(s) { s } else { ck.as_deref().unwrap_or(s) }
+        });
         let mut r = self.http.post(url)
             .header("Authorization", format!("Bearer {bearer}"))
             .header("HTTP-Referer", "https://github.com/53gf4u1t/mochi")
@@ -658,6 +839,33 @@ impl ProviderClient {
             if self.is_opencode() { r = r.header("x-session-affinity", sid); }
         }
         r
+    }
+    fn check_decision_cooldown(&self) -> Result<()> {
+        let now = Instant::now();
+        let mut g = self.decision_cooldown.lock();
+        if let Some((fails, until)) = *g
+            && fails >= DECISION_COOLDOWN_FAILURES
+        {
+            if now < until {
+                let rem = until.saturating_duration_since(now).as_secs().max(1);
+                return Err(anyhow!(
+                    "{} Decisions temporarily in cooldown after repeated failures ({rem}s remaining)",
+                    self.provider_name()
+                ));
+            }
+            *g = Some((DECISION_COOLDOWN_FAILURES.saturating_sub(1), now));
+        }
+        Ok(())
+    }
+    fn record_decision_outage_failure(&self) {
+        let now = Instant::now();
+        let mut g = self.decision_cooldown.lock();
+        let fails = g.map_or(0, |(c, _)| c).saturating_add(1);
+        let until = if fails >= DECISION_COOLDOWN_FAILURES { now + DECISION_COOLDOWN_DURATION } else { now };
+        *g = Some((fails, until));
+    }
+    fn reset_decision_cooldown(&self) {
+        *self.decision_cooldown.lock() = None;
     }
     async fn load_catalog(&self) -> &HashMap<String, ModelCaps> {
         self.caps_cache.get_or_init(|| async {
@@ -676,16 +884,25 @@ impl ProviderClient {
         self.is_opencode_oauth()
             || caps.is_none_or(|c| c.supports_cache_write || c.supports_cache_read || model.ends_with(":free"))
     }
+    async fn send_decision_post(&self, ep: &str, session_id: Option<&str>, bearer: &str, payload: &Value, label: &str) -> Result<reqwest::Response> {
+        send_with_retries(
+            || self.post_req(ep, session_id, bearer).json(payload).timeout(DECISION_REQ_TIMEOUT),
+            label,
+            DECISION_RETRY_BACKOFFS_SECS,
+        ).await.inspect_err(|e| {
+            if !e.is::<NonRetryableHttpError>() { self.record_decision_outage_failure(); }
+        })
+    }
     async fn decide_batch_chunk(
         &self, model: &str, state: &Value, questions: &[DecisionChoice<'_>], session_id: Option<&str>, ep: &str, bearer: &str,
     ) -> Result<Option<DecisionBatch>> {
         let qmap: serde_json::Map<String, Value> = questions.iter().map(|q| (q.id.to_string(), choice_question_json(q))).collect();
         let payload = json!({ "model": model, "state": state, "questions": qmap });
         let label = format!("{} Decisions ({model})", self.provider_name());
-        let mut resp = send_with_retries(|| self.post_req(ep, session_id, bearer).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
+        let mut resp = self.send_decision_post(ep, session_id, bearer, &payload, &label).await?;
         if matches!(resp.status().as_u16(), 401 | 403) && self.credential.is_oauth() {
             let refreshed = self.credential.force_refresh_if_unchanged(bearer).await?;
-            resp = send_with_retries(|| self.post_req(ep, session_id, &refreshed).json(&payload), &label, &RETRY_BACKOFFS_SECS).await?;
+            resp = self.send_decision_post(ep, session_id, &refreshed, &payload, &label).await?;
         }
         if !resp.status().is_success() {
             let status = resp.status();
@@ -693,10 +910,13 @@ impl ProviderClient {
             if self.is_freellmapi() && matches!(status.as_u16(), 404 | 422) {
                 return Ok(None);
             }
+            if status.is_server_error() { self.record_decision_outage_failure(); }
             return Err(anyhow!("{} Decisions HTTP {status} for {model}: {body}", self.provider_name()));
         }
         let routed_hdr = routed_via_header(&resp);
-        let val: Value = read_bounded_json(resp, MAX_API_JSON_BYTES, &format!("{} Decisions", self.provider_name())).await?;
+        let val: Value = read_bounded_json(resp, MAX_API_JSON_BYTES, &format!("{} Decisions", self.provider_name()))
+            .await
+            .inspect_err(|_| self.record_decision_outage_failure())?;
         let routed_model = routed_hdr.or_else(|| val.get("model").and_then(Value::as_str).map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")).map(str::to_string));
         let mut out = HashMap::with_capacity(questions.len());
@@ -708,7 +928,11 @@ impl ProviderClient {
             ].iter().find_map(|ptr| val.pointer(ptr).and_then(Value::as_f64));
             if let Some(v) = p { out.insert(id.to_string(), v as f32); }
         }
-        if out.is_empty() { return Err(anyhow!("missing decision choice answers in {val}")); }
+        let missing: Vec<&str> = questions.iter().map(|q| q.id).filter(|id| !out.contains_key(*id)).collect();
+        if !missing.is_empty() || out.len() != questions.len() {
+            return Err(anyhow!("missing decision choice answers for [{}] in {val}", missing.join(", ")));
+        }
+        self.reset_decision_cooldown();
         Ok(Some(DecisionBatch { scores: out, routed_model }))
     }
 }
@@ -800,69 +1024,160 @@ fn trim_largest_array(v: &mut Value, respect_protected: bool, in_protected: bool
     arr.extend(tail_items);
     true
 }
+fn trim_largest_object(v: &mut Value, respect_protected: bool, in_protected: bool) -> bool {
+    fn find<'a>(
+        v: &'a mut Value, depth: usize, respect_protected: bool, in_protected: bool,
+        best: &mut Option<(usize, &'a mut serde_json::Map<String, Value>)>,
+    ) {
+        match v {
+            Value::Object(map) => {
+                if depth > 0 && (!respect_protected || !in_protected) && map.len() > 8 {
+                    let sz = serde_json::to_vec(map).map_or(0, |b| b.len());
+                    if best.as_ref().is_none_or(|(n, _)| sz > *n) { *best = Some((sz, map)); }
+                } else {
+                    for (k, val) in map.iter_mut() {
+                        find(val, depth + 1, respect_protected, in_protected || is_protected_key(k), best);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for it in arr { find(it, depth + 1, respect_protected, in_protected, best); }
+            }
+            _ => {}
+        }
+    }
+    let mut best = None;
+    find(v, 0, respect_protected, in_protected, &mut best);
+    let Some((_, map)) = best else { return false };
+    let keys: Vec<String> = map.keys().cloned().collect();
+    let n = keys.len();
+    let keep = (n / 2).max(4);
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let omitted = n.saturating_sub(head + tail);
+    if omitted == 0 { return false; }
+    for k in &keys[head..n - tail] { map.remove(k); }
+    map.insert("_omitted_keys".into(), Value::String(format!("...[{omitted} keys omitted]...")));
+    true
+}
+fn json_serialized_len(v: &Value) -> usize { serde_json::to_vec(v).map_or(0, |b| b.len()) }
+fn is_proposed_key(k: &str) -> bool { k.starts_with("proposed_") }
+fn shrink_strings_to_budget(v: &mut Value, max_bytes: usize, respect_protected: bool, floors: &[usize]) {
+    for &floor in floors {
+        for _ in 0..4096 {
+            let len = json_serialized_len(v);
+            if len <= max_bytes { return; }
+            let mut best = None;
+            find_longest_string_mut(v, respect_protected, false, floor, &mut best);
+            let Some((jb, target)) = best else { break };
+            let cut = (len - max_bytes).min((jb / 3).max(64));
+            let next_b = jb.saturating_sub(cut).max(floor);
+            let compacted = compact_middle_to_json_bytes(target, next_b);
+            if json_str_bytes(&compacted) >= jb { break; }
+            *target = compacted;
+        }
+    }
+}
+fn shrink_value_to_bytes(val: &mut Value, max_bytes: usize) {
+    if json_serialized_len(val) <= max_bytes { return; }
+    if let Value::String(s) = val {
+        *s = compact_middle_to_json_bytes(s, max_bytes);
+        return;
+    }
+    shrink_strings_to_budget(val, max_bytes, false, &[120, 44, 16]);
+    for _ in 0..128 {
+        if json_serialized_len(val) <= max_bytes { return; }
+        if !trim_largest_array(val, false, false) { break; }
+    }
+    if json_serialized_len(val) > max_bytes && let Value::Array(arr) = val {
+        while arr.len() > 1 && serde_json::to_vec(arr).map_or(0, |b| b.len()) > max_bytes {
+            arr.pop();
+        }
+        if let Some(Value::String(s)) = arr.first_mut() && json_str_bytes(s) + 2 > max_bytes {
+            *s = compact_middle_to_json_bytes(s, max_bytes.saturating_sub(2));
+        }
+    }
+}
+fn cap_oversized_user_messages(out: &mut Value, max_bytes: usize) {
+    let um_cap = (max_bytes / 2).max(64);
+    if let Some(map) = out.as_object_mut()
+        && let Some(um) = map.get_mut("user_messages")
+        && json_serialized_len(um) > um_cap
+    {
+        shrink_value_to_bytes(um, um_cap);
+    }
+}
 fn drop_largest_key(v: &mut Value, respect_protected: bool) -> bool {
     let Some(map) = v.as_object_mut() else { return false };
     if map.len() <= 1 { return false; }
     if map.contains_key("context") { map.remove("context"); return true; }
-    let victim = map.iter().filter(|(k, _)| !respect_protected || !is_protected_key(k))
-        .max_by_key(|(_, val)| serde_json::to_vec(val).map_or(0, |b| b.len()))
+    let victim = map.iter()
+        .filter(|(k, _)| !is_proposed_key(k) && (!respect_protected || !is_protected_key(k)))
+        .max_by_key(|(_, val)| json_serialized_len(val))
         .map(|(k, _)| k.clone());
     if let Some(k) = victim { map.remove(&k); true } else { false }
 }
 /// Deterministically compacts `state` until its serialized JSON fits `max_bytes`, protecting
-/// `user_messages`/`prohibitions`/`probe_constraints`/`reason` until all non-protected content is compacted.
+/// `proposed_*` keys from ever being dropped and keeping `user_messages`/`prohibitions`/`probe_constraints`/`reason`
+/// intact unless oversized relative to the budget.
 pub fn compact_json_state_to_bytes(state: &Value, max_bytes: usize) -> Value {
-    let cur_len = |v: &Value| serde_json::to_vec(v).map_or(0, |b| b.len());
-    if cur_len(state) <= max_bytes { return state.clone(); }
+    if json_serialized_len(state) <= max_bytes { return state.clone(); }
     let mut out = state.clone();
-    // Phase 1: shrink non-protected string leaves (120B floor, then 64B floor) — zero wasted passes.
-    for floor in [120usize, 64] {
-        for _ in 0..256 {
-            let len = cur_len(&out);
-            if len <= max_bytes { return out; }
-            let mut best = None;
-            find_longest_string_mut(&mut out, true, false, floor, &mut best);
-            let Some((jb, target)) = best else { break };
-            let cut = (len - max_bytes).min((jb / 3).max(64));
-            let next_b = jb.saturating_sub(cut).max(floor);
-            let compacted = compact_middle_to_json_bytes(target, next_b);
-            if json_str_bytes(&compacted) >= jb { break; }
-            *target = compacted;
-        }
+    // If `user_messages` alone consumes >50% of budget and even dropping `context` would not fit,
+    // cap `user_messages` first so proposed action payloads are never pulverized to 64B stubs.
+    let needs_early_um_cap = out.as_object().is_some_and(|map| {
+        map.get("user_messages").is_some_and(|um| json_serialized_len(um) > (max_bytes / 2).max(64))
+            && json_serialized_len(&out).saturating_sub(map.get("context").map_or(0, json_serialized_len)) > max_bytes
+    });
+    if needs_early_um_cap {
+        cap_oversized_user_messages(&mut out, max_bytes);
+        if json_serialized_len(&out) <= max_bytes { return out; }
     }
-    // Phase 2: trim large non-protected arrays (head+tail), then drop largest non-protected top-level keys (`context` first).
-    for _ in 0..32 {
-        if cur_len(&out) <= max_bytes { return out; }
+    // Phase 1: shrink non-protected string leaves (120B floor, then 64B floor) — zero wasted passes.
+    shrink_strings_to_budget(&mut out, max_bytes, true, &[120, 64]);
+    if json_serialized_len(&out) <= max_bytes { return out; }
+    // Phase 2: trim large non-protected arrays (head+tail), drop `context`, cap oversized `user_messages`,
+    // then drop largest non-protected non-`proposed_*` top-level keys.
+    for _ in 0..128 {
+        if json_serialized_len(&out) <= max_bytes { return out; }
         if !trim_largest_array(&mut out, true, false) { break; }
     }
+    if json_serialized_len(&out) > max_bytes && let Some(map) = out.as_object_mut() {
+        map.remove("context");
+    }
+    if json_serialized_len(&out) > max_bytes {
+        cap_oversized_user_messages(&mut out, max_bytes);
+    }
     for _ in 0..32 {
-        if cur_len(&out) <= max_bytes { return out; }
+        if json_serialized_len(&out) <= max_bytes { return out; }
         if !drop_largest_key(&mut out, true) { break; }
     }
-    // Phase 3 (last resort): shrink protected strings, trim protected arrays, and drop keys until `<= max_bytes`.
-    for floor in [120usize, 44, 16] {
-        for _ in 0..256 {
-            let len = cur_len(&out);
-            if len <= max_bytes { return out; }
-            let mut best = None;
-            find_longest_string_mut(&mut out, false, false, floor, &mut best);
-            let Some((jb, target)) = best else { break };
-            let cut = (len - max_bytes).min((jb / 3).max(64));
-            let next_b = jb.saturating_sub(cut).max(floor);
-            let compacted = compact_middle_to_json_bytes(target, next_b);
-            if json_str_bytes(&compacted) >= jb { break; }
-            *target = compacted;
-        }
+    // Phase 3 (last resort): shrink protected strings, trim protected arrays & nested objects,
+    // and drop non-`proposed_*` keys until `<= max_bytes`.
+    shrink_strings_to_budget(&mut out, max_bytes, false, &[120, 44, 16]);
+    for _ in 0..128 {
+        if json_serialized_len(&out) <= max_bytes { return out; }
+        if !trim_largest_array(&mut out, false, false) && !trim_largest_object(&mut out, false, false) { break; }
     }
     for _ in 0..32 {
-        if cur_len(&out) <= max_bytes { return out; }
-        if !trim_largest_array(&mut out, false, false) { break; }
-    }
-    for _ in 0..32 {
-        if cur_len(&out) <= max_bytes { return out; }
+        if json_serialized_len(&out) <= max_bytes { return out; }
         if !drop_largest_key(&mut out, false) { break; }
     }
-    if cur_len(&out) > max_bytes && max_bytes >= 24 {
+    if json_serialized_len(&out) > max_bytes && let Some(map) = out.as_object_mut() {
+        let proposed_keys: Vec<String> = map.keys().filter(|k| is_proposed_key(k)).cloned().collect();
+        for k in proposed_keys {
+            let total = serde_json::to_vec(&*map).map_or(0, |b| b.len());
+            if total <= max_bytes { break; }
+            let val_len = map.get(&k).map_or(0, json_serialized_len);
+            let other_len = total.saturating_sub(val_len);
+            let target = max_bytes.saturating_sub(other_len).max(16);
+            if let Some(slot) = map.get_mut(&k) {
+                let raw = serde_json::to_string(slot).unwrap_or_default();
+                *slot = Value::String(compact_middle_to_json_bytes(&raw, target));
+            }
+        }
+    }
+    if json_serialized_len(&out) > max_bytes && max_bytes >= 24 {
         let raw = serde_json::to_string(&out).unwrap_or_default();
         return json!({ "s": compact_middle_to_json_bytes(&raw, max_bytes - 10) });
     }
@@ -902,13 +1217,14 @@ impl LlmClient for ProviderClient {
         let caps = self.model_caps(req.model).await;
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut use_stream = !self.stream_unsupported.lock().contains(req.model);
-        let (mut body_retries, mut oauth_refreshed) = (0usize, false);
+        let mut use_stream_options = !self.stream_options_unsupported.lock().contains(req.model);
+        let (mut body_retries, mut rl_embedded_retries, mut oauth_refreshed) = (0usize, 0usize, false);
         let (cache_key, use_chat, url) = (req.session_id.map(compact_cache_key), self.is_freellmapi(), self.inference_endpoint());
         let chat_input = use_chat.then(|| prepare_freellmapi_chat_input(&req));
         let label = format!("{} ({})", self.provider_name(), req.model);
         let mut last_err: Option<anyhow::Error> = None;
 
-        for _ in 0..8 {
+        for _ in 0..18 {
             let bearer = self.credential.bearer().await?;
             let resp = send_with_retries(|| {
                 let mut rb = self.post_req(&url, req.session_id, &bearer);
@@ -924,7 +1240,9 @@ impl LlmClient for ProviderClient {
                         model: req.model, messages: build_chat_messages(chat_items),
                         tools: Some(wire_tools.iter().map(chat_tool_json).collect()), tool_choice: wire_choice,
                         parallel_tool_calls: (!req.tools.is_empty()).then_some(true),
-                        max_tokens: req.max_output_tokens, stream: use_stream, prompt_cache_key: cache_key.as_deref(),
+                        max_tokens: req.max_output_tokens, stream: use_stream,
+                        stream_options: (use_stream && use_stream_options).then_some(StreamOptions { include_usage: true }),
+                        prompt_cache_key: cache_key.as_deref(),
                     })
                 } else {
                     rb.json(&ResponsesApiReq {
@@ -945,6 +1263,12 @@ impl LlmClient for ProviderClient {
                 if matches!(status.as_u16(), 401 | 403) && self.credential.is_oauth() && !oauth_refreshed {
                     oauth_refreshed = true;
                     self.credential.force_refresh_if_unchanged(&bearer).await?;
+                    continue;
+                }
+                if status.as_u16() == 400 && use_chat && use_stream && use_stream_options && json_error_rejects_param(&body, "stream_options") {
+                    self.stream_options_unsupported.lock().insert(req.model.into());
+                    use_stream_options = false;
+                    last_err = Some(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
                     continue;
                 }
                 if status.as_u16() == 400 && use_stream && json_error_rejects_param(&body, "stream") {
@@ -993,13 +1317,33 @@ impl LlmClient for ProviderClient {
             };
             let mut model_resp = match model_res {
                 Ok(r) => r,
-                Err(err_val) if is_retryable_embedded_error(&err_val) && !emitted_deltas && body_retries < 3 => {
-                    body_retries += 1;
-                    last_err = Some(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model));
-                    tokio::time::sleep(Duration::from_secs(body_retries as u64 * 2)).await;
-                    continue;
-                }
-                Err(err_val) => return Err(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model)),
+                Err(err_val) => match classify_embedded_error(&err_val) {
+                    EmbeddedErrorRetry::RateLimit if !emitted_deltas && rl_embedded_retries < RATE_LIMIT_BACKOFFS_SECS.len() => {
+                        let delay = compute_retry_sleep(Duration::from_secs(RATE_LIMIT_BACKOFFS_SECS[rl_embedded_retries]), false);
+                        rl_embedded_retries += 1;
+                        let detail: String = err_val.to_string().chars().take(160).collect();
+                        crate::system_log::emit(None, None, crate::system_log::SystemEventKind::HttpRetry {
+                            label: label.clone(), attempt: rl_embedded_retries, status: Some(429),
+                            delay_ms: delay.as_millis() as u64, detail,
+                        });
+                        last_err = Some(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model));
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    EmbeddedErrorRetry::Transient(status_opt) if !emitted_deltas && body_retries < 3 => {
+                        body_retries += 1;
+                        let delay = compute_retry_sleep(Duration::from_secs(body_retries as u64 * 2), false);
+                        let detail: String = err_val.to_string().chars().take(160).collect();
+                        crate::system_log::emit(None, None, crate::system_log::SystemEventKind::HttpRetry {
+                            label: label.clone(), attempt: body_retries, status: status_opt,
+                            delay_ms: delay.as_millis() as u64, detail,
+                        });
+                        last_err = Some(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model));
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    _ => return Err(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model)),
+                },
             };
             if model_resp.routed_model.is_none() { model_resp.routed_model = routed_via; }
             if !emitted_deltas && let Some(cb) = &req.on_text_delta {
@@ -1019,11 +1363,20 @@ impl LlmClient for ProviderClient {
         validate_model_id(model)?;
         if self.credential_is_empty() { return Err(self.empty_key_error()); }
         if questions.is_empty() { return Ok(Some(DecisionBatch::default())); }
+        self.check_decision_cooldown()?;
         let (ep, bearer) = (self.decisions_endpoint(), self.credential.bearer().await?);
         let byte_limit = self.is_freellmapi().then_some(MAX_FREELLMAPI_DECISION_BYTES);
         let state = if let Some(limit) = byte_limit {
             let max_q = questions.iter().map(question_json_bytes).max().unwrap_or(512);
-            compact_json_state_to_bytes(&state, limit.saturating_sub(max_q + 160).max(1_024))
+            let total_q: usize = questions.iter().map(question_json_bytes).sum();
+            let state_budget = if questions.len() <= MAX_DECISION_QUESTIONS_PER_REQ
+                && limit.saturating_sub(total_q.saturating_add(160)) >= 2_048
+            {
+                limit.saturating_sub(total_q.saturating_add(160))
+            } else {
+                limit.saturating_sub(max_q.saturating_add(160)).max(1_024)
+            }.min(limit);
+            compact_json_state_to_bytes(&state, state_budget)
         } else { state };
         let state_bytes = serde_json::to_vec(&state).map_or(0, |b| b.len());
         let chunks = pack_decision_chunks(questions, state_bytes, byte_limit);
@@ -1036,8 +1389,8 @@ impl LlmClient for ProviderClient {
             self.decide_batch_chunk(model, &state, chunk, session_id, &ep, &bearer).await
         });
         let (mut merged, mut routed_model) = (HashMap::with_capacity(questions.len()), None);
-        for res in join_all(futs).await {
-            let Some(part) = res? else { return Ok(None); };
+        for part_opt in try_join_all(futs).await? {
+            let Some(part) = part_opt else { return Ok(None); };
             if routed_model.is_none() { routed_model = part.routed_model; }
             merged.extend(part.scores);
         }
@@ -1145,8 +1498,12 @@ mod mock {
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::{MockLlmClient, MockReply, RecordedCall};
 
+fn is_safe_header_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
 pub fn compact_cache_key(session_id: &str) -> String {
-    if session_id.len() <= 64 { session_id.to_string() }
+    if session_id.len() <= 64 && is_safe_header_token(session_id) { session_id.to_string() }
     else { format!("mochi-{}", &blake3::hash(session_id.as_bytes()).to_hex()[..32]) }
 }
 
@@ -1226,7 +1583,7 @@ mod sse_idle_timeout_tests {
         ).await.expect("parse result");
         match parsed {
             StreamParse::Ok(Ok(model_resp), emitted) => {
-                assert!(emitted);
+                assert!(!emitted, "emitted_delta must stay false when on_delta callback is None");
                 assert_eq!(model_resp.output_text(), "hello");
                 assert!(model_resp.output.iter().any(|i| matches!(i, ResponseItem::Reasoning { content: Some(c), .. } if {
                     let s = serde_json::to_string(c).unwrap_or_default();
@@ -1235,6 +1592,32 @@ mod sse_idle_timeout_tests {
             }
             StreamParse::Ok(Err(e), _) => panic!("unexpected embedded error: {e}"),
             StreamParse::Err { msg, .. } => panic!("active SSE deltas must reset idle timeout and succeed, got: {msg}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_responses_reasoning_delta_resets_idle_and_synthesizes_text_deltas() {
+        let url = spawn_sse_server(
+            vec![
+                (45, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\"}}\n\n"),
+                (45, "data: {\"type\":\"response.reasoning.delta\",\"delta\":\"thinking step 1\"}\n\n"),
+                (45, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"final answer\"}\n\n"),
+                (45, "data: {\"type\":\"response.output_text.done\"}\n\n"),
+                (10, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"),
+            ],
+            false,
+        ).await;
+        let resp = Client::new().get(&url).send().await.expect("send");
+        let parsed = read_streaming_payload_with_timeout::<SseResponsesState>(
+            resp, "test/model", None, Duration::from_millis(130),
+        ).await.expect("parse result");
+        match parsed {
+            StreamParse::Ok(Ok(model_resp), emitted) => {
+                assert!(!emitted, "emitted_delta must stay false when on_delta is None");
+                assert_eq!(model_resp.output_text(), "final answer");
+            }
+            StreamParse::Ok(Err(e), _) => panic!("unexpected embedded error: {e}"),
+            StreamParse::Err { msg, .. } => panic!("reasoning.delta / output_item.added / *.done must reset idle timeout, got: {msg}"),
         }
     }
 }

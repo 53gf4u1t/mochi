@@ -309,11 +309,13 @@ fn ledger_and_cache_canonical_and_in_ram() -> Result<()> {
     let hit = cache.get(&k1)?.expect("cache hit");
     assert!(hit.passed);
     assert_eq!(cache.count()?, 1);
-    // Cold reload from disk + corrupted cache entry yields error cleanly
+    // Cold reload from disk + corrupted cache entry deletes corrupt file and returns miss cleanly (A1.5)
     let cold = SpecCache::open(&cache_dir)?;
     assert!(cold.get(&k1)?.expect("disk cache hit").passed);
-    std::fs::write(cold.path_for("corrupt_key"), b"{not valid json")?;
-    assert!(cold.get("corrupt_key").is_err());
+    let corrupt_path = cold.path_for("corrupt_key");
+    std::fs::write(&corrupt_path, b"{not valid json")?;
+    assert!(cold.get("corrupt_key")?.is_none(), "corrupt cache entry must be treated as miss");
+    assert!(!corrupt_path.exists(), "corrupt cache file must be deleted on read");
     Ok(())
 }
 
@@ -1279,5 +1281,263 @@ async fn pillar3_web_research_failed_query_retryable_and_underscore_plugin_skill
         "skills inside underscore-named plugin `my_plugin` must be discovered, got: {:?}",
         discovered.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+#[test]
+fn transcript_gc_prevents_zero_prune_and_parallel_batch_corruption() -> Result<()> {
+    use mochi::llm::MessageRole;
+
+    fn assert_no_orphans_or_mid_batch_user(items: &[ResponseItem]) {
+        let mut fc_pos: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut fco_pos: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (idx, it) in items.iter().enumerate() {
+            match it {
+                ResponseItem::FunctionCall { call_id, .. } => { fc_pos.insert(call_id.as_str(), idx); }
+                ResponseItem::FunctionCallOutput { call_id, .. } => { fco_pos.insert(call_id.as_str(), idx); }
+                _ => {}
+            }
+        }
+        assert_eq!(fc_pos.len(), fco_pos.len(), "FC/FCO count mismatch: fc={fc_pos:?} fco={fco_pos:?}");
+        for (cid, &start) in &fc_pos {
+            let &end = fco_pos.get(cid).unwrap_or_else(|| panic!("orphaned FunctionCall `{cid}`"));
+            assert!(start < end, "FCO before FC for `{cid}`");
+            for (i, mid) in items.iter().enumerate().take(end).skip(start + 1) {
+                assert!(
+                    !matches!(mid, ResponseItem::Message { role: MessageRole::User, .. }),
+                    "User message wedged at index {i} between FC({cid})@{start} and FCO({cid})@{end}"
+                );
+            }
+        }
+        for cid in fco_pos.keys() {
+            assert!(fc_pos.contains_key(cid), "orphaned FunctionCallOutput `{cid}`");
+        }
+    }
+
+    // 1. Tail `mark_prunable` Reasoning must NEVER trigger a `0/0` self-prune when its target sits behind a large kept suffix.
+    let mut tx0 = Transcript::new("SYS", None)?;
+    tx0.push(ResponseItem::user("goal"))?;
+    tx0.push(ResponseItem::function_call("c_old", "bash", r#"{"command":"ls","timeout_sec":5}"#))?;
+    tx0.push_tagged_tool_output("c_old", "ok", None)?;
+    tx0.push(ResponseItem::user("kept middle context ".repeat(1_500)))?;
+    tx0.push(ResponseItem::Reasoning {
+        id: Some("rs_tail_mk".into()),
+        summary: vec![serde_json::json!("R".repeat(16_000))],
+        content: None,
+        encrypted_content: None,
+    })?;
+    tx0.push(ResponseItem::function_call("mk_tail", "mark_prunable", r#"{"call_ids":["c1"],"note":null}"#))?;
+    let ack0 = tx0.apply_mark_prunable("mk_tail", &["c1".into()], None);
+    tx0.push(ResponseItem::function_call_output("mk_tail", ack0))?;
+    assert!(
+        tx0.collect_marked_if_optimal(0.25, 2, false)?.is_none(),
+        "tail mark_prunable Reasoning must NOT trigger a 0/0 self-prune when cutting at c_old is unprofitable"
+    );
+    assert_eq!(tx0.self_prune_count, 0);
+    assert_eq!(tx0.pending_marked_count(), 1);
+    assert_no_orphans_or_mid_batch_user(&tx0.items);
+    // And when the horizon IS large enough that cutting back to c_old saves real tokens, it MUST prune c_old (never dropped_count == 0).
+    let st0 = tx0.collect_marked_if_optimal(0.25, 12, false)?.expect("beneficial cut at c_old should prune");
+    assert!(st0.dropped_count >= 1 && st0.tokens_saved > 0, "must never emit a 0/0 self-prune: {st0:?}");
+    assert_no_orphans_or_mid_batch_user(&tx0.items);
+
+    // 2a. Parallel batch `[Reasoning, FC(c1), FC(c2), FCO(c1), FCO(c2)]` with only c1 marked + note:
+    // must NOT split FC/FCO or wedge PruneSummary between Reasoning/FC(c2) and FCO(c2).
+    let mut tx_par = Transcript::new("SYS", None)?;
+    tx_par.push(ResponseItem::user("start"))?;
+    tx_par.push(ResponseItem::Reasoning {
+        id: Some("rs_par".into()),
+        summary: vec![serde_json::json!("parallel thought")],
+        content: None,
+        encrypted_content: None,
+    })?;
+    tx_par.push(ResponseItem::function_call("p_c1", "bash", r#"{"command":"cat big","timeout_sec":5}"#))?;
+    tx_par.push(ResponseItem::function_call("p_c2", "bash", r#"{"command":"echo keep","timeout_sec":5}"#))?;
+    tx_par.push_tagged_tool_output("p_c1", &"X".repeat(14_000), None)?;
+    tx_par.push_tagged_tool_output("p_c2", "keep this output", None)?;
+    assert_eq!(tx_par.mark_prunable("mk_par", &["c1".into()], Some("saved p_c1 fact".into())), 1);
+    let stats_par = tx_par.collect_marked_if_optimal(0.25, 12, false)?.expect("14KB marked parallel output must prune");
+    assert_eq!(stats_par.dropped_count, 1);
+    assert!(stats_par.tokens_saved > 2_000);
+    assert_no_orphans_or_mid_batch_user(&tx_par.items);
+    assert!(!tx_par.items.iter().any(|it| matches!(it, ResponseItem::FunctionCall { call_id, .. } | ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "p_c1")));
+    assert!(tx_par.items.iter().any(|it| matches!(it, ResponseItem::Reasoning { id: Some(id), .. } if id == "rs_par")));
+    let prune_pos = tx_par.items.iter().position(|it| it.text().contains("saved p_c1 fact")).expect("prune summary present");
+    let rs_pos = tx_par.items.iter().position(|it| matches!(it, ResponseItem::Reasoning { id: Some(id), .. } if id == "rs_par")).expect("rs_par present");
+    assert!(prune_pos < rs_pos, "PruneSummary ({prune_pos}) must sit at turn boundary BEFORE Reasoning ({rs_pos})");
+
+    // 2b. Parallel batch with unmarked sibling FIRST `[FC(keep), FC(drop), FCO(keep), FCO(drop)]`:
+    let mut tx_par2 = Transcript::new("SYS", None)?;
+    tx_par2.push(ResponseItem::user("start"))?;
+    tx_par2.push(ResponseItem::function_call("k_first", "bash", r#"{"command":"echo keep","timeout_sec":5}"#))?;
+    tx_par2.push(ResponseItem::function_call("d_second", "bash", r#"{"command":"cat huge","timeout_sec":5}"#))?;
+    tx_par2.push_tagged_tool_output("k_first", "keep", None)?;
+    tx_par2.push_tagged_tool_output("d_second", &"Y".repeat(14_000), None)?;
+    assert_eq!(tx_par2.mark_prunable("mk_par2", &["c2".into()], Some("dropped second sibling".into())), 1);
+    let stats_par2 = tx_par2.collect_marked_if_optimal(0.25, 12, false)?.expect("marked second sibling must prune cleanly");
+    assert_eq!(stats_par2.dropped_count, 1);
+    assert_no_orphans_or_mid_batch_user(&tx_par2.items);
+
+    // 3. `calibrated_should_compact` uses caller's calibrated token count even when raw estimate is lower.
+    assert!(tx_par2.items.len() <= 5 || tx_par2.calibrated_should_compact(80_000, 100_000, 0.75));
+    let mut tx_cal = Transcript::new("SYS", None)?;
+    for i in 0..6 { tx_cal.push(ResponseItem::user(format!("turn {i}")))?; }
+    assert!(!tx_cal.should_compact(100_000, 0.75));
+    assert!(tx_cal.calibrated_should_compact(80_000, 100_000, 0.75));
+
+    // 4. `emergency_compact` never leaves orphaned FunctionCalls or FunctionCallOutputs across parallel batches or pre-existing orphans.
+    let mut tx_em = Transcript::new("SYS", None)?;
+    tx_em.push(ResponseItem::user("goal"))?;
+    for i in 0..4 {
+        let cid = format!("e{i}");
+        tx_em.push(ResponseItem::function_call(&cid, "bash", r#"{"command":"echo hi","timeout_sec":5}"#))?;
+        tx_em.push_tagged_tool_output(&cid, &"Z".repeat(2_000), None)?;
+    }
+    // Existing orphans + trailing 3-way parallel batch (so `len - 4` lands mid-batch!)
+    tx_em.push(ResponseItem::function_call("orphan_fc", "bash", r#"{"command":"aborted","timeout_sec":5}"#))?;
+    tx_em.push(ResponseItem::function_call_output("orphan_fco", "dangling output"))?;
+    for i in 1..=3 {
+        tx_em.push(ResponseItem::function_call(format!("par_{i}"), "bash", r#"{"command":"echo p","timeout_sec":5}"#))?;
+    }
+    for i in 1..=3 {
+        tx_em.push_tagged_tool_output(&format!("par_{i}"), &"W".repeat(1_600), None)?;
+    }
+    assert!(tx_em.emergency_compact(512, 0.5)?);
+    assert_no_orphans_or_mid_batch_user(&tx_em.items);
+    Ok(())
+}
+
+#[test]
+fn circuit_breaker_dedup_identical_streaks_workspace_edit_and_reset_probe() {
+    let mut cb = CircuitBreaker::new(3);
+    let mut last_state = CircuitState::Closed { streak: 0 };
+    for _ in 0..11 {
+        last_state = cb.record_outcome("p1", "r1", false, "expected 42, got 0");
+    }
+    match last_state {
+        CircuitState::Tripped { streak, history } => {
+            assert_eq!(streak, 11);
+            assert_eq!(history, vec!["11x identical: expected 42, got 0".to_string()]);
+        }
+        other => panic!("expected Tripped, got {other:?}"),
+    }
+    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 11);
+    assert_eq!(cb.identical_no_edit_streak(None), 11);
+    assert_eq!(cb.identical_no_edit_streak(Some("other")), 0);
+
+    // Distinct failure appends cleanly and resets identical_no_edit_streak to 1.
+    match cb.record_outcome("p1", "r1", false, "segfault") {
+        CircuitState::Tripped { streak, history } => {
+            assert_eq!(streak, 12);
+            assert_eq!(history, vec!["11x identical: expected 42, got 0".to_string(), "#12: segfault".to_string()]);
+        }
+        other => panic!("expected Tripped, got {other:?}"),
+    }
+    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 1);
+
+    for _ in 0..3 { let _ = cb.record_outcome("p1", "r2", false, "same err"); }
+    for _ in 0..2 { let _ = cb.record_outcome("p2", "r1", false, "other err"); }
+    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 3);
+    assert_eq!(cb.identical_no_edit_streak(Some("p2")), 2);
+    assert_eq!(cb.identical_no_edit_streak(None), 3);
+
+    // Editing workspace resets identical_no_edit_streak across all keys, without wiping total streak.
+    cb.note_workspace_edited();
+    assert_eq!(cb.identical_no_edit_streak(None), 0);
+    assert!(matches!(cb.record_outcome("p1", "r2", false, "same err"), CircuitState::Tripped { streak: 4, .. }));
+    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 1);
+
+    // `reset_probe` clears every request streak for that probe while preserving other probes.
+    cb.reset_probe("p1");
+    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 0);
+    assert!(matches!(cb.record_outcome("p1", "r1", false, "fresh"), CircuitState::Closed { streak: 1 }));
+    assert!(matches!(cb.record_outcome("p2", "r1", false, "other err"), CircuitState::Tripped { streak: 3, .. }));
+}
+
+#[test]
+fn probe_meta_baseline_already_passing_and_prompt_contracts() -> Result<()> {
+    use mochi::envelope::Entity;
+    use mochi::ledger::ProbeMeta;
+    use mochi::prompts::{
+        executor_system_prompt, exploiter_system_prompt, peers_legend,
+        specifier_adjudicate_prompt, specifier_adjudicate_system_prompt, specifier_system_prompt,
+    };
+
+    // Legacy meta.json without `baseline_already_passing` deserializes cleanly as `false`.
+    let legacy: ProbeMeta = serde_json::from_str(r#"{"id":"p","summary":"check"}"#)?;
+    assert!(!legacy.baseline_already_passing);
+    let mut reg = legacy;
+    reg.baseline_already_passing = true;
+    let rt: ProbeMeta = serde_json::from_str(&serde_json::to_string(&reg)?)?;
+    assert!(rt.baseline_already_passing);
+
+    // Prompt contracts: unwrap clarity, mandatory stderr, FastPathExecutor legend, appeal toolset, <3800B Specifier.
+    let spec = specifier_system_prompt("", "/ws", "api", "/p/api", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
+    assert!(spec.len() < 3_800, "specifier_system_prompt exceeded 3800 bytes: {}", spec.len());
+    assert!(spec.contains("observed = adapter[\"output\"]") && spec.contains("never double-wrapped"));
+    assert!(spec.contains("stderr") && spec.contains("never silent exit 1"));
+
+    let expl = exploiter_system_prompt("/ws", "api", "/p/api", "/cs", "/ps", "/e", "/ep", None);
+    assert!(expl.contains("observed = adapter[\"output\"]") && expl.contains("{\"id\",\"ok\",\"output\"}"));
+
+    let exec = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/e", "/ep", true, 5, None);
+    assert!(exec.contains("observed = adapter[\"output\"]") && exec.contains("submit_appeal"));
+
+    let fp = peers_legend(Entity::FastPathExecutor);
+    assert!(!fp.contains("submit_appeal") && !fp.contains("ProbeUpdate") && !fp.contains("mochi probe run"));
+    assert!(fp.contains("done"));
+
+    let adj_sys = specifier_adjudicate_system_prompt("", "/ws", "api", "/p/api", "/ps", "/cs", "/ca", None);
+    assert!(adj_sys.contains("adjudicate_appeal") && adj_sys.contains("never call `plan` or `publish_probe`"));
+    let appeal = Appeal {
+        probe_name: "api".into(), request_id: "r1".into(), is_executor_fault: false,
+        flaw_description: "err".into(), tried_and_failed: vec![], commands_run: vec![],
+        observed_evidence: "obs".into(), logical_proof: "proof".into(), requested_resolution: "fix".into(),
+    };
+    let adj_msg = specifier_adjudicate_prompt(&appeal, "/p");
+    assert!(adj_msg.contains("never call `plan` or `publish_probe`"));
+    Ok(())
+}
+
+#[test]
+fn context_gate_disarms_on_compaction_and_zero_live_outputs_and_unarmed_prune() -> Result<()> {
+    use mochi::agent_runtime::ContextGate;
+    use mochi::llm::MockLlmClient;
+    use mochi::tool_guard::GuardAgent;
+
+    let llm = MockLlmClient::new(Vec::<mochi::llm::MockReply>::new());
+    let mut tx = Transcript::new("SYS", None)?;
+    let mut meter = ResourceMeter::new(50, 100_000);
+    let mut gate = ContextGate::new(GuardAgent::Executor);
+
+    // Voluntary prune while unarmed must NOT push out next_trigger_tokens!
+    meter.context_tokens = 20_000;
+    meter.live_outputs = 3;
+    meter.live_output_tokens = 8_000;
+    gate.record_pruned(&meter);
+
+    // At the normal gate threshold (48k), gate MUST still arm (not suppressed by earlier voluntary prune).
+    meter.context_tokens = meter.context_gate_threshold() + 1_000;
+    meter.live_outputs = 4;
+    meter.live_output_tokens = 10_000;
+    gate.before_llm_turn(&mut tx, &mut meter)?;
+    assert!(gate.check_tool_allowed(&llm, "bash").is_some(), "gate must block bash once armed");
+    assert!(gate.check_tool_allowed(&llm, "mark_prunable").is_none(), "mark_prunable must always stay allowed");
+
+    // Emergency compaction disarms the gate immediately (zero deadlock!).
+    gate.reset_after_compaction();
+    assert!(gate.check_tool_allowed(&llm, "bash").is_none(), "reset_after_compaction must disarm gate");
+
+    // Re-arm, then drop live_outputs to 0 -> before_llm_turn auto-disarms cleanly!
+    meter.context_tokens = meter.context_gate_threshold() + 1_000;
+    meter.live_outputs = 4;
+    meter.live_output_tokens = 10_000;
+    gate.before_llm_turn(&mut tx, &mut meter)?;
+    assert!(gate.check_tool_allowed(&llm, "bash").is_some());
+    meter.context_tokens = meter.context_gate_threshold() + 1_000;
+    meter.live_outputs = 0;
+    meter.live_output_tokens = 0;
+    gate.before_llm_turn(&mut tx, &mut meter)?;
+    assert!(gate.check_tool_allowed(&llm, "bash").is_none(), "live_outputs == 0 must auto-disarm gate");
     Ok(())
 }

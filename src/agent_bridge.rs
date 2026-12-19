@@ -221,6 +221,17 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
             if !state.allowed_build_write_roots.iter().any(|r| pre_parent.starts_with(r)) {
                 return BridgeResponse::err(format!("output path {} is outside allowed writable roots ({})", res_out.display(), pre_parent.display()));
             }
+            let Some(file_name) = res_out.file_name() else { return BridgeResponse::err("output path must include a filename"); };
+            let probe_dir_guard = |parent: &Path| -> Option<BridgeResponse> {
+                let pdir = state.specifier_probe_dir.as_ref()?;
+                (parent.starts_with(pdir) && (parent != pdir.as_path() || file_name != "adapter")).then(|| {
+                    BridgeResponse::err(format!(
+                        "Do not build into `{}` — `mochi probe check` compiles `probe.rs` automatically into Mochi's cache. `mochi rust build -o {}/adapter` is only for compiling an optional `adapter.rs`.",
+                        parent.join(file_name).display(), pdir.display()
+                    ))
+                })
+            };
+            if let Some(resp) = probe_dir_guard(&pre_parent) { return resp; }
             if !out_parent_raw.exists() && let Err(e) = std::fs::create_dir_all(out_parent_raw) {
                 return BridgeResponse::err(format!("create output parent dir {}: {e}", out_parent_raw.display()));
             }
@@ -230,13 +241,7 @@ async fn dispatch_op(state: &BridgeState, op: BridgeOp) -> BridgeResponse {
             if !state.allowed_build_write_roots.iter().any(|r| out_parent.starts_with(r)) {
                 return BridgeResponse::err(format!("output parent {} is outside allowed writable roots", out_parent.display()));
             }
-            let Some(file_name) = res_out.file_name() else { return BridgeResponse::err("output path must include a filename"); };
-            if let Some(ref pdir) = state.specifier_probe_dir && out_parent.starts_with(pdir) && file_name != "adapter" {
-                return BridgeResponse::err(format!(
-                    "Do not build into `{}` — `mochi probe check` compiles `probe.rs` automatically into Mochi's cache. `mochi rust build -o {}/adapter` is only for compiling an optional `adapter.rs`.",
-                    out_parent.join(file_name).display(), pdir.display()
-                ));
-            }
+            if let Some(resp) = probe_dir_guard(&out_parent) { return resp; }
             BridgeResponse::from_res(build_rust_binary_locally_with_spill(&canon_src, &out_parent.join(file_name), &state.cache_bin_dir, Some(&state.tool_outputs_dir)).await)
         }
         BridgeOp::SkillRead { name, file } => call_ext(state, "Skills", "read_skill", json!({ "name": name, "file": file.unwrap_or_default() })).await,
@@ -294,6 +299,11 @@ pub async fn check_probe_locally_caged(probe_path: &Path, cache_bin_dir: &Path, 
         let Some(case_req) = spec.requests.iter().find(|r| r.id == cid) else {
             bail!("case id `{cid}` not found (public: [{}], private: [{}])", pub_ids.join(", "), priv_ids.join(", "));
         };
+        if matches!(case_req.check, crate::probe::CheckKind::Subjective { .. }) {
+            bail!(
+                "case id `{cid}` is a `subjective` check (evaluated by the Subjective Judge, not `probe.rs --check`); test deterministic `RustCheck` case IDs with `mochi probe check --case` or run `mochi probe run` to verify the Adapter."
+            );
+        }
         let parsed: Value = serde_json::from_str(check_input_json.unwrap_or("{}")).with_context(|| format!("invalid JSON for `--check {cid}` observed input"))?;
         crate::rust_probe::reject_wrapped_probe_envelope(&parsed, "--input")?;
         let (passed, detail) = run_rust_check_caged(&bin_path, case_req, &parsed, 30_000, sandbox_enabled).await?;

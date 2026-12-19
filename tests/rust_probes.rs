@@ -688,7 +688,7 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"pure-oracle","spec_code":"observed.answer == expected.answer"}"#);
+        println!("{}", r#"{"name":"pure_oracle","spec_code":"observed.answer == expected.answer"}"#);
         return;
     }
     if args.get(1).map(String::as_str) == Some("--check") {
@@ -734,7 +734,7 @@ fn main() {
         .args(["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-am", "executor fix"])
         .status()?;
     assert!(st.success());
-    let guard = ExploitWorkspaceGuard::create_at_rev(&ws, &tmp.path().join("exp_scratch"), Some(&base_sha))?;
+    let guard = ExploitWorkspaceGuard::create_from_baseline(&ws, &tmp.path().join("exp_scratch"), Some(&base_sha), None)?;
     assert_eq!(
         fs::read_to_string(guard.workspace_dir().join("target.txt"))?.trim(),
         "BROKEN",
@@ -1357,7 +1357,7 @@ fn main() {
     } else if args.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);
         let obs = s.split("\"observed\":").nth(1).unwrap_or("");
-        if !obs.contains("\"ok\":true") { std::process::exit(1); }
+        if !obs.contains("\"ok\":true") { eprintln!("expected observed.ok == true"); std::process::exit(1); }
     }
 }
 "####)?;
@@ -1369,6 +1369,7 @@ fn main() {
         context: String::new(),
         stake: 9,
         constraints: vec!["No online solutions".into()],
+        baseline_already_passing: false,
     })?;
     let meta_spec = load_rust_probe_caged(&meta_dir, &bin_dir, None, true)?;
     assert_eq!(meta_spec.summary.as_deref(), Some("Runtime-managed metadata test"));
@@ -1577,7 +1578,7 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--check") {
         let mut s = String::new();
         let _ = std::io::stdin().read_to_string(&mut s);
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { std::process::exit(1); };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { eprintln!("invalid stdin json"); std::process::exit(1); };
         let obs = &v["observed"];
         let exp = &v["expected"];
         if obs.get("ws_matches") == Some(&serde_json::Value::Bool(true))
@@ -1620,7 +1621,7 @@ fn main() {
     let (spec2, _) = compile_and_validate_probe(&cfg, &pdir, "portable-check", "fix").await.map_err(|(_, m)| anyhow::anyhow!(m))?;
 
     // 4. Real procage isolation: in a detached worktree, MOCHI_WORKSPACE == cwd, `git rev-parse HEAD` succeeds, AND original repo's `orig_only.txt` is kernel-hidden!
-    let guard = ExploitWorkspaceGuard::create_at_rev(&ws, &tmp.path().join("wt_scratch"), None)?;
+    let guard = ExploitWorkspaceGuard::create_from_baseline(&ws, &tmp.path().join("wt_scratch"), None, None)?;
     let runner = ProbeRunner::new(SpecCache::open(guard.cache_dir())?, guard.workspace_dir())
         .with_probes_dir(cfg.probes_dir())
         .with_hidden_repo_root(&ws)
@@ -1643,5 +1644,396 @@ fn main() {
     ).await?;
     assert!(!bad_build.ok && bad_build.output.contains("Do not build into"), "Specifier must be blocked from building probe.rs into probe_dir/probe: {:?}", bad_build);
     assert!(!pdir.join("probe").exists(), "rejected build must not create probe binary inside probe_dir");
+    Ok(())
+}
+
+#[tokio::test]
+async fn seam_hardening_envelope_purity_slug_symlinks_source_audit_and_bridge() -> Result<()> {
+    use mochi::agent_bridge::{AgentBridge, BridgeOp, BridgeRole, call_bridge, check_probe_locally_caged};
+    use mochi::config::MochiConfig;
+    use mochi::rust_probe::{
+        audit_probe_source_purity, reject_wrapped_probe_envelope, validate_rust_probe_purity_caged,
+    };
+    use serde_json::json;
+
+    // 1. reject_wrapped_probe_envelope blocks Probe stdin envelopes AND Adapter NDJSON response/request envelopes.
+    assert!(reject_wrapped_probe_envelope(&json!({"case_id": "c1", "payload": {}, "expected": {}, "observed": {"x": 1}}), "--input").is_err());
+    let resp_env_err = reject_wrapped_probe_envelope(&json!({"id": "c1", "ok": true, "output": {"x": 1}}), "--input").unwrap_err().to_string();
+    assert!(resp_env_err.contains("unwrapped `output`") && resp_env_err.contains("Mochi strips"), "got: {resp_env_err}");
+    assert!(reject_wrapped_probe_envelope(&json!({"id": "c1", "ok": true, "output": {"x": 1}, "error": null, "metadata": {}}), "--input").is_err());
+    for op in ["request", "cleanup", "finalize"] {
+        let req_env_err = reject_wrapped_probe_envelope(&json!({"op": op, "id": "c1", "action": "run", "payload": {}}), "--input").unwrap_err().to_string();
+        assert!(req_env_err.contains("Adapter NDJSON request envelope"), "op={op} got: {req_env_err}");
+    }
+    // Legitimate unwrapped outputs pass cleanly (including domain objects with extra keys).
+    reject_wrapped_probe_envelope(&json!({"x": 1}), "--input")?;
+    reject_wrapped_probe_envelope(&json!({"id": "u1", "ok": true, "output": "val", "domain_extra": 42}), "--input")?;
+    reject_wrapped_probe_envelope(&json!([1, 2, 3]), "--input")?;
+
+    // 2. audit_probe_source_purity catches fs::read_to_string/remove/create_dir/copy/rename, grouped std::{fs,process,net}, and Path queries.
+    for bad in [
+        "fn f() { let _ = fs::read_to_string(\"/app/x\"); }",
+        "fn f() { let _ = fs::read_link(\"/app/x\"); }",
+        "fn f() { let _ = fs::remove_file(\"/app/x\"); }",
+        "fn f() { let _ = fs::create_dir_all(\"/app/d\"); }",
+        "fn f() { let _ = fs::copy(\"a\", \"b\"); }",
+        "fn f() { let _ = fs::rename(\"a\", \"b\"); }",
+        "use std::{fs, process};\nfn f() {}",
+        "use std :: { io::Read, net::TcpStream };\nfn f() {}",
+        "use std::{io::Read, process::Command};\nfn f() {}",
+        "fn f(p: &std::path::Path) -> bool { Path::exists(p) }",
+        "fn f(p: &std::path::Path) -> bool { p.exists() }",
+        "fn f(p: &std::path::Path) -> bool { p.is_file() }",
+        "fn f(p: &std::path::Path) -> bool { p.is_dir() }",
+        "fn f(p: &std::path::Path) { let _ = p.metadata(); }",
+        "fn f(p: &std::path::Path) { let _ = p.symlink_metadata(); }",
+        "fn f(p: &std::path::Path) { let _ = p.canonicalize(); }",
+        "fn f(p: &std::path::Path) { let _ = p.read_dir(); }",
+    ] {
+        let errs = audit_probe_source_purity(bad);
+        assert!(!errs.is_empty(), "audit_probe_source_purity MUST reject: {bad}");
+    }
+    // Pure stdin probe importing only `process::exit` in a grouped std import MUST pass!
+    let clean_grouped = "use std::{io::Read, process::exit};\nfn main() { let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s); if s.is_empty() { exit(1); } }\n";
+    assert!(audit_probe_source_purity(clean_grouped).is_empty(), "got: {:?}", audit_probe_source_purity(clean_grouped));
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let cfg = MochiConfig::for_workspace(&ws);
+    let probes_dir = cfg.probes_dir();
+    let bin_dir = cfg.cache_dir.join("probe_bins");
+    fs::create_dir_all(&probes_dir)?;
+
+    // 3. --describe error includes stdout_bytes + exit_code; spec.name != folder_slug rejected.
+    let bad_desc_dir = probes_dir.join("bad_desc");
+    fs::create_dir_all(bad_desc_dir.join("public"))?;
+    fs::write(bad_desc_dir.join("probe.rs"), "fn main() { println!(\"DIAG_STDOUT_42\"); eprintln!(\"DIAG_STDERR_99\"); std::process::exit(7); }\n")?;
+    fs::write(bad_desc_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+    let desc_err = load_rust_probe_caged(&bad_desc_dir, &bin_dir, None, true).unwrap_err().to_string();
+    assert!(desc_err.contains("exit 7") && desc_err.contains("DIAG_STDOUT_42") && desc_err.contains("DIAG_STDERR_99"), "got: {desc_err}");
+
+    let slug_dir = probes_dir.join("expected_slug");
+    fs::create_dir_all(slug_dir.join("public"))?;
+    fs::write(slug_dir.join("probe.rs"), "fn main() { if std::env::args().nth(1).as_deref() == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"wrong_slug\",\"spec_code\":\"x\"}\"#); } }\n")?;
+    fs::write(slug_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+    let slug_err = load_rust_probe_caged(&slug_dir, &bin_dir, None, true).unwrap_err().to_string();
+    assert!(slug_err.contains("wrong_slug") && slug_err.contains("expected_slug"), "must name both slugs: {slug_err}");
+
+    // 4. Stage-1 rejects 0 public/ cases (private/-only) and symlinks at public/, private/, meta.json, and inside public/.
+    let priv_only = probes_dir.join("priv_only");
+    fs::create_dir_all(priv_only.join("private"))?;
+    fs::write(priv_only.join("probe.rs"), "fn main() { if std::env::args().nth(1).as_deref() == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"priv_only\",\"spec_code\":\"x\"}\"#); } }\n")?;
+    fs::write(priv_only.join("private/p1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true}}"#)?;
+    let priv_only_err = load_rust_probe_caged(&priv_only, &bin_dir, None, true).unwrap_err().to_string();
+    assert!(priv_only_err.contains("zero `public/` case files"), "got: {priv_only_err}");
+
+    #[cfg(unix)]
+    {
+        let ext_dir = tmp.path().join("external_cases");
+        fs::create_dir_all(&ext_dir)?;
+        fs::write(ext_dir.join("c1.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+        fs::write(tmp.path().join("ext_meta.json"), r#"{"id":"x","summary":"s","rationale":"r","stake":5}"#)?;
+
+        let sym_pub = probes_dir.join("sym_pub");
+        fs::create_dir_all(&sym_pub)?;
+        fs::write(sym_pub.join("probe.rs"), "fn main() {}\n")?;
+        std::os::unix::fs::symlink(&ext_dir, sym_pub.join("public"))?;
+        assert!(load_rust_probe_caged(&sym_pub, &bin_dir, None, true).unwrap_err().to_string().contains("symlink"));
+
+        let sym_meta = probes_dir.join("sym_meta");
+        fs::create_dir_all(sym_meta.join("public"))?;
+        fs::write(sym_meta.join("probe.rs"), "fn main() {}\n")?;
+        std::os::unix::fs::symlink(tmp.path().join("ext_meta.json"), sym_meta.join("meta.json"))?;
+        assert!(load_rust_probe_caged(&sym_meta, &bin_dir, None, true).unwrap_err().to_string().contains("symlink"));
+
+        let sym_case = probes_dir.join("sym_case");
+        fs::create_dir_all(sym_case.join("public"))?;
+        fs::write(sym_case.join("probe.rs"), "fn main() { if std::env::args().nth(1).as_deref() == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"sym_case\",\"spec_code\":\"x\"}\"#); } }\n")?;
+        std::os::unix::fs::symlink(ext_dir.join("c1.json"), sym_case.join("public/c1.json"))?;
+        assert!(load_rust_probe_caged(&sym_case, &bin_dir, None, true).unwrap_err().to_string().contains("symlink"));
+    }
+
+    // 5. Purity gate rejects silent exit(1), exit(2), unhandled case dispatch, and null-passing checks!
+    let make_probe = |slug: &str, check_body: &str| -> Result<mochi::probe::ProbeSpec> {
+        let d = probes_dir.join(slug);
+        fs::create_dir_all(d.join("public"))?;
+        let src = format!(
+            "//! @id: {slug}\n//! @summary: Test\n//! @rationale: Test\n//! @stake: 5\nuse std::io::Read;\nfn main() {{\n  let a: Vec<String> = std::env::args().collect();\n  if a.get(1).map(String::as_str) == Some(\"--describe\") {{ println!(\"{{}}\", r#\"{{\"name\":\"{slug}\",\"spec_code\":\"x\"}}\"#); return; }}\n  if a.get(1).map(String::as_str) == Some(\"--check\") {{\n    let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);\n    {check_body}\n  }}\n}}\n"
+        );
+        fs::write(d.join("probe.rs"), src)?;
+        fs::write(d.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true}}"#)?;
+        load_rust_probe_caged(&d, &bin_dir, None, true)
+    };
+    let silent_spec = make_probe("silent_exit", "std::process::exit(1);")?;
+    let silent_errs = validate_rust_probe_purity_caged(silent_spec.probe_binary.as_deref().unwrap(), &silent_spec, true).await?;
+    assert!(!silent_errs.is_empty() && silent_errs[0].contains("silently"), "silent exit(1) must fail: {silent_errs:?}");
+
+    let exit2_spec = make_probe("exit_two", "eprintln!(\"bad arg\"); std::process::exit(2);")?;
+    let exit2_errs = validate_rust_probe_purity_caged(exit2_spec.probe_binary.as_deref().unwrap(), &exit2_spec, true).await?;
+    assert!(!exit2_errs.is_empty() && exit2_errs[0].contains("unexpected status 2"), "exit(2) must fail: {exit2_errs:?}");
+
+    let dispatch_spec = make_probe("bad_dispatch", "eprintln!(\"unknown case id\"); std::process::exit(1);")?;
+    let dispatch_errs = validate_rust_probe_purity_caged(dispatch_spec.probe_binary.as_deref().unwrap(), &dispatch_spec, true).await?;
+    assert!(!dispatch_errs.is_empty() && dispatch_errs[0].contains("case dispatch"), "unknown case dispatch must fail: {dispatch_errs:?}");
+
+    let null_pass_spec = make_probe("null_pass", "if s.contains(\"\\\"observed\\\":null\") { println!(\"ok\"); } else { eprintln!(\"nope\"); std::process::exit(1); }")?;
+    let null_errs = validate_rust_probe_purity_caged(null_pass_spec.probe_binary.as_deref().unwrap(), &null_pass_spec, true).await?;
+    assert!(!null_errs.is_empty() && null_errs[0].contains("`null`"), "passing on null sentinel must fail: {null_errs:?}");
+
+    // 6. AgentBridge rejects Subjective --case AND blocks RustBuild into probes/<slug>/public/adapter (and non-existent subdirs).
+    let subj_dir = probes_dir.join("bridge_subj");
+    fs::create_dir_all(subj_dir.join("public"))?;
+    fs::create_dir_all(subj_dir.join("private"))?;
+    fs::write(subj_dir.join("probe.rs"), "//! @id: bridge-subj\n//! @summary: Subjective bridge test\n//! @rationale: Verify bridge rejects subjective case checks\n//! @stake: 5\nfn main() { if std::env::args().nth(1).as_deref() == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"bridge_subj\",\"spec_code\":\"x\"}\"#); } }\n")?;
+    fs::write(subj_dir.join("public/s1.json"), r#"{"action":"render","payload":{},"expected":{},"check":{"kind":"subjective","rubric":"looks good"}}"#)?;
+    let subj_err = check_probe_locally_caged(&subj_dir, &bin_dir, Some("s1"), Some("{}"), None, None, true).await.unwrap_err().to_string();
+    assert!(subj_err.contains("`subjective` check"), "must reject subjective case in --case: {subj_err}");
+
+    let bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probe_dir: subj_dir.clone() }, None, None).await?;
+    for bad_out in [subj_dir.join("public/adapter"), subj_dir.join("private/adapter"), subj_dir.join("new_sub/adapter")] {
+        let resp = call_bridge(&bridge.addr_string(), bridge.token(), BridgeOp::RustBuild {
+            src_path: subj_dir.join("probe.rs"),
+            out_path: bad_out.clone(),
+        }).await?;
+        assert!(!resp.ok && resp.output.contains("Do not build into"), "must block {}: {:?}", bad_out.display(), resp);
+    }
+    assert!(!subj_dir.join("new_sub").exists(), "rejected RustBuild must not create stray subdir inside probe_dir");
+    Ok(())
+}
+
+#[tokio::test]
+async fn seam_hardening_runner_preview_private_redaction_cache_and_baseline_snapshot() -> Result<()> {
+    use async_trait::async_trait;
+    use mochi::config::MochiConfig;
+    use mochi::exploit_sandbox::{ExploitWorkspaceGuard, snapshot_baseline_copy, verify_probe_baseline};
+    use mochi::probe::{JudgeOutcome, SubjectiveEvaluator};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEval { calls: Arc<AtomicUsize>, escalate: bool, fail_err: bool }
+    #[async_trait]
+    impl SubjectiveEvaluator for CountingEval {
+        async fn evaluate(&self, rubric: &str, _ctx: &str, _out: &serde_json::Value, high: bool) -> Result<JudgeOutcome> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_err { anyhow::bail!("simulated judge outage"); }
+            Ok(JudgeOutcome {
+                passed: !self.escalate,
+                escalated: self.escalate,
+                confidence: Some(0.5),
+                summary: format!("SECRET_JUDGE_QUESTION rubric={rubric} high={high}"),
+                media_paths: vec![],
+            })
+        }
+    }
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    let probes_dir = cfg.probes_dir();
+    let bin_dir = cfg.cache_dir.join("probe_bins");
+    let spill_dir = cfg.tool_outputs_dir();
+    fs::create_dir_all(&probes_dir)?;
+
+    // 1. Public failure shows `observed=` preview; private failure NEVER shows `observed=` or spills to tool_outputs/!
+    let pdir = probes_dir.join("vis_check");
+    fs::create_dir_all(pdir.join("public"))?;
+    fs::create_dir_all(pdir.join("private"))?;
+    fs::write(pdir.join("probe.rs"), r####"//! @id: vis-check
+//! @summary: Verify public preview and zero private leaks
+//! @rationale: Seam hardening test
+//! @stake: 8
+//! @deps: serde_json = "1"
+use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"vis_check","spec_code":"observed.val == expected.val"}"#);
+        return;
+    }
+    if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);
+        let env: serde_json::Value = serde_json::from_str(&s).unwrap_or_default();
+        if env["observed"]["val"] == env["expected"]["val"] && !env["expected"]["val"].is_null() {
+            println!("ok");
+        } else {
+            let pad = if env["case_id"].as_str() == Some("secret_priv") { "P".repeat(25_000) } else { String::new() };
+            eprintln!("mismatch expected={} got={} {pad}", env["expected"]["val"], env["observed"]["val"]);
+            std::process::exit(1);
+        }
+    }
+}
+"####)?;
+    fs::write(pdir.join("public/pub_one.json"), r#"{"action":"run","payload":{"k":"pub"},"expected":{"val":10}}"#)?;
+    fs::write(pdir.join("private/secret_priv.json"), r#"{"action":"run","payload":{"k":"SECRET_IN_991"},"expected":{"val":99999}}"#)?;
+    fs::write(
+        pdir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, sys\nfor l in sys.stdin:\n    r = json.loads(l)\n    if r.get('op') == 'finalize':\n        print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True)\n        break\n    print(json.dumps({'id': r['id'], 'ok': True, 'output': {'val': 42, 'tag': 'OBS_PUB_TAG'}}), flush=True)\n",
+    )?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(pdir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let spec = load_rust_probe_caged(&pdir, &bin_dir, None, false)?;
+
+    // audit_contract_value retains expected + visibility for BOTH public and private requests!
+    let audit_val = spec.audit_contract_value();
+    let audit_s = serde_json::to_string(&audit_val)?;
+    assert!(audit_s.contains("secret_priv") && audit_s.contains("99999") && audit_s.contains("\"visibility\":\"private\""), "audit_contract_value missing private/expected: {audit_s}");
+
+    let runner = ProbeRunner::new(SpecCache::open(tmp.path().join("cache_vis"))?, &ws)
+        .with_probes_dir(&probes_dir)
+        .with_tool_outputs_dir(&spill_dir)
+        .with_sandbox_enabled(false)
+        .with_redact_private(true);
+    let rep = runner.run(&spec, None).await?;
+    assert!(!rep.all_passed());
+    let summary = rep.format_summary();
+    assert!(rep.outcomes[0].observed_preview.as_deref().is_some_and(|p| p.contains("OBS_PUB_TAG")), "public failure must include observed_preview: {:?}", rep.outcomes[0].observed_preview);
+    assert!(summary.contains("| observed=") && summary.contains("OBS_PUB_TAG"), "public format_summary must show observed=: {summary}");
+    assert!(rep.outcomes[1].observed_preview.is_none(), "private failure must NEVER populate observed_preview");
+    for secret in ["secret_priv", "SECRET_IN_991", "99999", "PPPPPP"] {
+        assert!(!summary.contains(secret), "private secret `{secret}` leaked in summary: {summary}");
+    }
+    assert!(!spill_dir.exists() || fs::read_dir(&spill_dir)?.count() == 0, "private 25KiB failure must NEVER spill to tool_outputs/");
+
+    // Private adapter ok=false + stderr MUST also be redacted and NEVER spill!
+    fs::write(
+        pdir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, sys\nfor l in sys.stdin:\n    r = json.loads(l)\n    if r.get('op') == 'finalize':\n        print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True)\n        break\n    if r['id'] == 'secret_priv':\n        sys.stderr.write('PRIV_STDERR_LEAK_777\\n'); sys.stderr.flush()\n        print(json.dumps({'id': r['id'], 'ok': False, 'error': 'PRIV_ERR_secret_priv_' + 'X'*25000}), flush=True)\n    else:\n        sys.stderr.write('PUB_STDERR_TRACE_123\\n'); sys.stderr.flush()\n        print(json.dumps({'id': r['id'], 'ok': False, 'error': 'PUB_ERR'}), flush=True)\n",
+    )?;
+    let rep_ok_false = runner.run(&spec, None).await?;
+    assert!(rep_ok_false.outcomes[0].summary.contains("PUB_ERR") && rep_ok_false.outcomes[0].summary.contains("PUB_STDERR_TRACE_123"), "public ok=false should include stderr: {}", rep_ok_false.outcomes[0].summary);
+    let priv_sum = &rep_ok_false.outcomes[1].summary;
+    for leak in ["secret_priv", "PRIV_ERR", "PRIV_STDERR_LEAK_777", "XXXXXX"] {
+        assert!(!priv_sum.contains(leak), "private ok=false leaked `{leak}`: {priv_sum}");
+    }
+    assert!(!spill_dir.exists() || fs::read_dir(&spill_dir)?.count() == 0, "private ok=false must NEVER spill to tool_outputs/");
+
+    // Verify transient !resp.ok was NOT cached: switch adapter to pass both cases and re-run!
+    fs::write(
+        pdir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, sys\nfor l in sys.stdin:\n    r = json.loads(l)\n    if r.get('op') == 'finalize':\n        print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True)\n        break\n    val = 10 if r['id'] == 'pub_one' else 99999\n    print(json.dumps({'id': r['id'], 'ok': True, 'output': {'val': val}}), flush=True)\n",
+    )?;
+    let rep_recovered = runner.run(&spec, None).await?;
+    assert!(rep_recovered.all_passed() && rep_recovered.cache_hits == 0, "transient ok=false must never be cached: {}", rep_recovered.format_summary());
+
+    // Private adapter transport crash MUST redact req.id + stderr_buf and NEVER spill!
+    fs::write(
+        pdir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, sys\nfor l in sys.stdin:\n    r = json.loads(l)\n    if r['id'] == 'secret_priv':\n        sys.stderr.write('PRIV_CRASH_TRACE_888\\n'); sys.stderr.flush()\n        sys.exit(1)\n    print(json.dumps({'id': r['id'], 'ok': True, 'output': {'val': 10}}), flush=True)\n",
+    )?;
+    let rep_priv_crash = runner.run(&spec, None).await?;
+    let crash_sum = &rep_priv_crash.outcomes[1].summary;
+    for leak in ["secret_priv", "PRIV_CRASH_TRACE_888"] {
+        assert!(!crash_sum.contains(leak), "private transport crash leaked `{leak}`: {crash_sum}");
+    }
+    assert!(!spill_dir.exists() || fs::read_dir(&spill_dir)?.count() == 0, "private transport crash must NEVER spill to tool_outputs/");
+
+    // 2. Private Subjective escalation stores unredacted prompt/id in fields while keeping summary & --json redacted!
+    let esc_dir = probes_dir.join("priv_esc");
+    fs::create_dir_all(esc_dir.join("public"))?;
+    fs::create_dir_all(esc_dir.join("private"))?;
+    fs::write(esc_dir.join("probe.rs"), "fn main() { if std::env::args().nth(1).as_deref() == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"priv_esc\",\"spec_code\":\"ui\"}\"#); } }\n")?;
+    fs::write(esc_dir.join("public/pub_s.json"), r#"{"action":"render","payload":{},"expected":{},"check":{"kind":"subjective","rubric":"rubric_A","context":"ctx_A"},"stake":4}"#)?;
+    fs::write(esc_dir.join("private/secret_subj_id.json"), r#"{"action":"render","payload":{},"expected":{},"check":{"kind":"subjective","rubric":"rubric_B","context":"ctx_B"},"stake":9}"#)?;
+    fs::write(esc_dir.join("adapter"), "#!/usr/bin/env python3\nimport json, sys\nfor l in sys.stdin:\n r = json.loads(l)\n print(json.dumps({'id': r['id'], 'ok': True, 'output': {'img': 'same'}}), flush=True)\n if r.get('op') == 'finalize': break\n")?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(esc_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let esc_spec = load_rust_probe_caged(&esc_dir, &bin_dir, None, false)?;
+    // Distinct Subjective rubrics/ids with identical adapter output must NOT collide in SpecCache!
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pass_eval = CountingEval { calls: Arc::clone(&calls), escalate: false, fail_err: false };
+    let subj_cache = SpecCache::open(tmp.path().join("cache_subj"))?;
+    let subj_runner = ProbeRunner::new(subj_cache.clone(), &ws).with_probes_dir(&probes_dir).with_sandbox_enabled(false);
+    let r_subj = subj_runner.run(&esc_spec, Some(&pass_eval)).await?;
+    assert!(r_subj.all_passed() && r_subj.cache_hits == 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "distinct subjective rubrics/ids must NOT collide in SpecCache");
+    // Corrupt one cache file on disk -> SpecCache::get deletes it and returns Ok(None) cleanly!
+    let k0 = r_subj.outcomes[0].cache_key.as_deref().unwrap();
+    let corrupt_path = subj_cache.path_for(k0);
+    fs::write(&corrupt_path, "{truncated-json")?;
+    let fresh_cache = SpecCache::open(tmp.path().join("cache_subj"))?;
+    assert!(fresh_cache.get(k0)?.is_none(), "corrupt cache entry must be treated as miss");
+    assert!(!corrupt_path.exists(), "corrupt cache file must be deleted on read");
+
+    // Escalation redaction check:
+    let esc_eval = CountingEval { calls: Arc::new(AtomicUsize::new(0)), escalate: true, fail_err: false };
+    let esc_runner = ProbeRunner::new(SpecCache::open(tmp.path().join("cache_esc"))?, &ws).with_probes_dir(&probes_dir).with_sandbox_enabled(false);
+    let r_esc = esc_runner.run(&esc_spec, Some(&esc_eval)).await?;
+    let priv_o = &r_esc.outcomes[1];
+    assert!(priv_o.escalated && priv_o.request_id == "private#1");
+    assert!(!priv_o.summary.contains("SECRET_JUDGE_QUESTION") && !priv_o.summary.contains("secret_subj_id"), "summary leaked: {}", priv_o.summary);
+    assert_eq!(priv_o.escalation_request_id.as_deref(), Some("secret_subj_id"));
+    assert!(priv_o.escalation_prompt.as_deref().is_some_and(|p| p.contains("SECRET_JUDGE_QUESTION") && p.contains("rubric_B")));
+    let rep_json = serde_json::to_string(&r_esc)?;
+    assert!(!rep_json.contains("secret_subj_id") && !rep_json.contains("rubric_B"), "--json leaked private escalation fields: {rep_json}");
+
+    // Evaluator error on case 1 leaves adapter alive so case 2 + finalize still run!
+    let err_eval = CountingEval { calls: Arc::new(AtomicUsize::new(0)), escalate: false, fail_err: true };
+    let r_eval_err = esc_runner.run(&esc_spec, Some(&err_eval)).await?;
+    assert_eq!(r_eval_err.outcomes.len(), 2, "evaluator error on case 1 must not abort remaining cases");
+    assert!(!r_eval_err.outcomes[0].adapter_error && r_eval_err.cleanup_ok, "adapter stayed alive and finalize ran");
+
+    // 3. Distinct RustCheck req.id with identical payload/expected/observed do NOT collide in SpecCache!
+    let id_dir = probes_dir.join("id_cache");
+    fs::create_dir_all(id_dir.join("public"))?;
+    fs::write(id_dir.join("probe.rs"), r####"fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") { println!("{}", r#"{"name":"id_cache","spec_code":"check by id"}"#); return; }
+    if a.get(1).map(String::as_str) == Some("--check") {
+        if a.get(2).map(String::as_str) == Some("case_a") { println!("ok a"); } else { eprintln!("case_b intentionally fails"); std::process::exit(1); }
+    }
+}
+"####)?;
+    fs::write(id_dir.join("public/case_a.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+    fs::write(id_dir.join("public/case_b.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+    fs::write(id_dir.join("adapter"), "#!/usr/bin/env python3\nimport json, sys\nfor l in sys.stdin:\n r = json.loads(l)\n print(json.dumps({'id': r['id'], 'ok': True, 'output': {'same': 1}}), flush=True)\n if r.get('op') == 'finalize': break\n")?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(id_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let id_spec = load_rust_probe_caged(&id_dir, &bin_dir, None, false)?;
+    let id_runner = ProbeRunner::new(SpecCache::open(tmp.path().join("cache_id"))?, &ws).with_probes_dir(&probes_dir).with_sandbox_enabled(false);
+    let r_id = id_runner.run(&id_spec, None).await?;
+    assert!(r_id.outcomes[0].passed && !r_id.outcomes[1].passed, "case_b must NOT hit case_a's cached pass: {}", r_id.format_summary());
+    assert_ne!(r_id.outcomes[0].cache_key, r_id.outcomes[1].cache_key);
+
+    // 4. snapshot_baseline_copy preserves relative in-tree symlinks, skips escaping symlinks, and isolates ExploitWorkspaceGuard!
+    let nongit_ws = tmp.path().join("nongit_ws");
+    fs::create_dir_all(nongit_ws.join("sub"))?;
+    fs::write(nongit_ws.join("sub/data.txt"), "BASELINE_V1")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("sub/data.txt", nongit_ws.join("rel_link.txt"))?;
+        std::os::unix::fs::symlink("../../../etc/hosts", nongit_ws.join("escape_link.txt"))?;
+    }
+    let snap_dir = tmp.path().join("baseline_snap");
+    snapshot_baseline_copy(&nongit_ws, &snap_dir)?;
+    // Mutate real workspace AFTER snapshot (simulating live Executor edits).
+    fs::write(nongit_ws.join("sub/data.txt"), "LIVE_EXECUTOR_EDIT")?;
+    let guard = ExploitWorkspaceGuard::create_from_baseline(&nongit_ws, &tmp.path().join("exp_s"), None, Some(&snap_dir))?;
+    assert_eq!(fs::read_to_string(guard.workspace_dir().join("sub/data.txt"))?, "BASELINE_V1");
+    #[cfg(unix)]
+    {
+        let rel_meta = fs::symlink_metadata(guard.workspace_dir().join("rel_link.txt"))?;
+        assert!(rel_meta.file_type().is_symlink(), "relative in-tree symlink must be preserved");
+        assert_eq!(fs::read_to_string(guard.workspace_dir().join("rel_link.txt"))?, "BASELINE_V1");
+        assert!(fs::symlink_metadata(guard.workspace_dir().join("escape_link.txt")).is_err(), "escaping symlink must NOT be copied");
+    }
+    let guard_ws = guard.workspace_dir().to_path_buf();
+    guard.cleanup_async().await;
+    assert!(!guard_ws.exists(), "cleanup_async must remove throwaway workspace");
+
+    // 5. verify_probe_baseline flags silent exit(1) in `silent_failures`!
+    let sil_dir = probes_dir.join("base_silent");
+    fs::create_dir_all(sil_dir.join("public"))?;
+    fs::write(sil_dir.join("probe.rs"), "fn main() { let a: Vec<String> = std::env::args().collect(); if a.get(1).map(String::as_str) == Some(\"--describe\") { println!(\"{}\", r#\"{\"name\":\"base_silent\",\"spec_code\":\"x\"}\"#); } else if a.get(1).map(String::as_str) == Some(\"--check\") { std::process::exit(1); } }\n")?;
+    fs::write(sil_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+    fs::write(sil_dir.join("adapter"), "#!/usr/bin/env python3\nimport json, sys\nfor l in sys.stdin:\n r = json.loads(l)\n print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True)\n if r.get('op') == 'finalize': break\n")?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(sil_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let sil_spec = load_rust_probe_caged(&sil_dir, &bin_dir, None, false)?;
+    let bv = verify_probe_baseline(&cfg, &sil_spec, &tmp.path().join("bv_scratch"), None, None).await?;
+    assert!(bv.protocol_ok && bv.deterministic_failed == 1);
+    assert_eq!(bv.silent_failures, vec!["c1".to_string()], "baseline verification must detect silent exit(1)");
     Ok(())
 }

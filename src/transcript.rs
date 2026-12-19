@@ -281,43 +281,94 @@ impl Transcript {
     /// blocks, deleted housekeeping, and cache block re-materialization cost.
     pub fn collect_marked_if_optimal(&mut self, cache_read_ratio: f32, remaining_turns: usize, force: bool) -> Result<Option<SelfPruneStats>> {
         const CACHE_BLOCK_TOKENS: usize = 2048;
-        if self.marked_prunable.is_empty() { return Ok(None); }
+        if self.marked_prunable.is_empty() || self.items.len() <= 1 { return Ok(None); }
         let r_groups = reasoning_call_groups(&self.items);
-        let prunable_reasoning: HashSet<usize> = r_groups.iter()
-            .filter(|(_, cids)| !cids.is_empty() && cids.iter().all(|c| self.marked_prunable.contains_key(*c) || self.mark_housekeeping.contains_key(*c)))
-            .map(|(&idx, _)| idx).collect();
+        let existing_ids: HashSet<&str> = self.items.iter().skip(1).filter_map(item_call_id).collect();
+        let hk_live_targets: HashMap<&str, Vec<&str>> = self.mark_housekeeping.iter()
+            .map(|(hk, targets)| (hk.as_str(), targets.iter().map(String::as_str).filter(|t| existing_ids.contains(t)).collect()))
+            .collect();
+        let boundaries = safe_turn_boundaries(&self.items);
         let (alpha, horizon) = (cache_read_ratio.clamp(0.05, 0.95), remaining_turns.clamp(1, 12) as f32);
         let (mut best, mut waste, mut kept_suffix, mut note_tokens) = (None::<(usize, f32)>, 0usize, 0usize, 0usize);
-        let mut seen_notes: HashSet<&str> = HashSet::new();
-        for k in (1..self.items.len()).rev() {
-            let (item, tok) = (&self.items[k], self.items[k].estimated_tokens());
-            let cid = item_call_id(item);
-            if let Some(id) = cid && let Some(maybe_note) = self.marked_prunable.get(id) {
-                waste += tok;
-                if let Some(n) = maybe_note.as_deref() && seen_notes.insert(n) { note_tokens += (n.len() / 4).max(1) + 4; }
-            } else if prunable_reasoning.contains(&k) {
-                waste += tok;
-            } else if cid.is_some_and(|id| self.mark_housekeeping.contains_key(id)) {
-                continue;
-            } else {
-                kept_suffix += tok;
-                continue;
+        let (mut seen_marked, mut seen_notes, mut active_hk) = (HashSet::<&str>::new(), HashSet::<&str>::new(), HashSet::<&str>::new());
+        let mut pending_hk: Vec<(&str, usize)> = Vec::new();
+        let mut pending_reasoning: Vec<(usize, usize)> = Vec::new();
+
+        for win in boundaries.windows(2).rev() {
+            let (start, end) = (win[0], win[1]);
+            let mut chunk_has_marked = false;
+            let mut chunk_hk_tokens: HashMap<&str, (usize, bool)> = HashMap::new();
+            for k in start..end {
+                let (item, tok) = (&self.items[k], self.items[k].estimated_tokens());
+                let cid = item_call_id(item);
+                if let Some(id) = cid && let Some(maybe_note) = self.marked_prunable.get(id) {
+                    chunk_has_marked = true;
+                    seen_marked.insert(id);
+                    waste += tok;
+                    if let Some(n) = maybe_note.as_deref() && seen_notes.insert(n) { note_tokens += (n.len() / 4).max(1) + 4; }
+                } else if let Some(id) = cid && self.mark_housekeeping.contains_key(id) {
+                    let slot = chunk_hk_tokens.entry(id).or_insert((0, false));
+                    slot.0 += tok;
+                    if matches!(item, ResponseItem::FunctionCall { .. }) { slot.1 = true; }
+                    kept_suffix += tok;
+                } else if let Some(cids) = r_groups.get(&k)
+                    && !cids.is_empty()
+                    && cids.iter().all(|c| self.marked_prunable.contains_key(*c) || self.mark_housekeeping.contains_key(*c))
+                {
+                    pending_reasoning.push((k, tok));
+                    kept_suffix += tok;
+                } else {
+                    kept_suffix += tok;
+                }
             }
-            if force { best = Some((k, 0.0)); continue; }
+            for (hk_id, (tok, has_fc)) in chunk_hk_tokens {
+                if has_fc { pending_hk.push((hk_id, tok)); }
+            }
+            if !seen_marked.is_empty() {
+                pending_hk.retain(|&(hk_id, tok)| {
+                    let ready = hk_live_targets.get(hk_id).is_some_and(|ts| ts.iter().all(|t| seen_marked.contains(t)));
+                    if ready {
+                        active_hk.insert(hk_id);
+                        kept_suffix = kept_suffix.saturating_sub(tok);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                pending_reasoning.retain(|&(r_idx, tok)| {
+                    let ready = r_groups.get(&r_idx).is_some_and(|cids| cids.iter().all(|c| seen_marked.contains(c) || active_hk.contains(c)));
+                    if ready {
+                        kept_suffix = kept_suffix.saturating_sub(tok);
+                        waste += tok;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if !chunk_has_marked || seen_marked.is_empty() { continue; }
+            if force { best = Some((start, 0.0)); continue; }
             let overhead = if seen_notes.is_empty() { 0 } else { note_tokens + 12 };
             let net_waste = waste.saturating_sub(overhead);
             if net_waste == 0 { continue; }
             let net_saving = (horizon * alpha * net_waste as f32) - ((1.0 - alpha) * (kept_suffix + CACHE_BLOCK_TOKENS) as f32) - overhead as f32;
-            if net_saving > 0.0 && best.is_none_or(|(_, s)| net_saving >= s) { best = Some((k, net_saving)); }
+            if net_saving > 0.0 && best.is_none_or(|(_, s)| net_saving >= s) { best = Some((start, net_saving)); }
         }
         if best.is_none() && force { self.marked_prunable.clear(); return Ok(None); }
         let Some((cut_k, _)) = best else { return Ok(None); };
 
         let pruned_ids: HashSet<String> = self.items[cut_k..].iter().filter_map(item_call_id)
             .filter(|id| self.marked_prunable.contains_key(*id)).map(str::to_string).collect();
+        if pruned_ids.is_empty() { return Ok(None); }
         let remaining_ids: HashSet<&str> = self.items.iter().filter_map(item_call_id).filter(|id| !pruned_ids.contains(*id)).collect();
+        let suffix_fc_ids: HashSet<&str> = self.items[cut_k..].iter().filter_map(|item| match item {
+            ResponseItem::FunctionCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        }).collect();
         let hk_ids: HashSet<String> = self.mark_housekeeping.iter()
-            .filter(|(_, targets)| targets.iter().all(|t| !remaining_ids.contains(t.as_str()))).map(|(hk, _)| hk.clone()).collect();
+            .filter(|(hk, targets)| suffix_fc_ids.contains(hk.as_str()) && targets.iter().all(|t| !remaining_ids.contains(t.as_str())))
+            .map(|(hk, _)| hk.clone()).collect();
+        let prefix_ids: HashSet<String> = self.items[..cut_k].iter().filter_map(item_call_id).map(str::to_string).collect();
         let drop_reasoning: HashSet<usize> = r_groups.iter()
             .filter(|(idx, cids)| **idx >= cut_k && !cids.is_empty() && cids.iter().all(|c| pruned_ids.contains(*c) || hk_ids.contains(*c)))
             .map(|(idx, _)| *idx).collect();
@@ -326,7 +377,10 @@ impl Transcript {
         let before_tokens = self.estimated_tokens();
         let mut notes = Vec::new();
         for id in &pruned_ids { if let Some(Some(n)) = self.marked_prunable.remove(id) && !notes.contains(&n) { notes.push(n); } }
-        for hk in &hk_ids { self.mark_housekeeping.remove(hk); }
+        let stale_hk: Vec<String> = self.mark_housekeeping.iter()
+            .filter(|(hk, targets)| hk_ids.contains(*hk) || (!prefix_ids.contains(*hk) && targets.iter().all(|t| !remaining_ids.contains(t.as_str()))))
+            .map(|(hk, _)| hk.clone()).collect();
+        for hk in &stale_hk { self.mark_housekeeping.remove(hk); }
 
         let (mut next, mut next_metas) = (Vec::with_capacity(self.items.len()), Vec::with_capacity(self.metas.len()));
         next.extend(self.items[..cut_k].iter().cloned()); next_metas.extend(self.metas[..cut_k].iter().cloned());
@@ -353,22 +407,38 @@ impl Transcript {
         Ok(Some(SelfPruneStats { before_tokens, after_tokens, tokens_saved, dropped_count: pruned_ids.len(), edit_number: self.self_prune_count }))
     }
     pub fn estimated_tokens(&self) -> usize { self.items.iter().map(ResponseItem::estimated_tokens).sum() }
+    pub fn calibrated_should_compact(&self, calibrated_tokens: usize, context_limit: usize, compaction_ratio: f32) -> bool {
+        calibrated_tokens >= ((context_limit as f32) * compaction_ratio).max(1.0) as usize && self.items.len() > 5
+    }
     pub fn should_compact(&self, context_limit: usize, threshold_ratio: f32) -> bool {
-        self.estimated_tokens() >= ((context_limit as f32) * threshold_ratio).max(1.0) as usize && self.items.len() > 5
+        self.calibrated_should_compact(self.estimated_tokens(), context_limit, threshold_ratio)
     }
     pub fn emergency_compact(&mut self, context_limit: usize, threshold_ratio: f32) -> Result<bool> {
+        self.emergency_compact_calibrated(self.estimated_tokens(), context_limit, threshold_ratio)
+    }
+    pub fn emergency_compact_calibrated(&mut self, calibrated_tokens: usize, context_limit: usize, threshold_ratio: f32) -> Result<bool> {
         use std::fmt::Write as _;
-        if !self.should_compact(context_limit, threshold_ratio) { return Ok(false); }
-        let target_tokens = ((context_limit as f32) * (threshold_ratio * 0.75).max(0.25)).max(256.0) as usize;
+        if !self.calibrated_should_compact(calibrated_tokens, context_limit, threshold_ratio) { return Ok(false); }
+        let raw_before = self.estimated_tokens().max(1);
+        let target_calibrated = ((context_limit as f32) * (threshold_ratio * 0.75).max(0.25)).max(256.0) as usize;
+        let target_tokens = if calibrated_tokens > raw_before {
+            ((target_calibrated as u128).saturating_mul(raw_before as u128) / (calibrated_tokens as u128)).max(256) as usize
+        } else {
+            target_calibrated
+        };
         let max_digest_chars = target_tokens.saturating_mul(2).clamp(512, 12288);
-        let mut tail_start = self.items.len().saturating_sub(4);
-        while tail_start < self.items.len() && self.items[tail_start].is_function_call_output() { tail_start += 1; }
+        let keep_first_user = self.items.get(1).is_some_and(|it| matches!(it, ResponseItem::Message { .. }));
+        let digest_start = if keep_first_user { 2 } else { 1 };
+        let boundaries = safe_turn_boundaries(&self.items);
+        let min_tail = self.items.len().saturating_sub(4).max(digest_start);
+        let tail_start = boundaries.iter().copied().find(|&b| b >= min_tail).unwrap_or(self.items.len());
+
         let (mut kept, mut kept_metas) = (Vec::with_capacity(self.items.len()), Vec::with_capacity(self.metas.len()));
         kept.push(self.original_developer.clone()); kept_metas.push(self.metas.first().cloned().flatten());
-        if self.items.len() > 1 { kept.push(self.items[1].clone()); kept_metas.push(self.metas.get(1).cloned().flatten()); }
+        if keep_first_user { kept.push(self.items[1].clone()); kept_metas.push(self.metas.get(1).cloned().flatten()); }
         let mut digest = String::from("Earlier turns trimmed by emergency auto-cut; full un-trimmed log remains readable on disk.\n");
         let mut omitted = 0usize;
-        for item in self.items.iter().take(tail_start).skip(2) {
+        for item in self.items.iter().take(tail_start).skip(digest_start) {
             if digest.len() >= max_digest_chars { omitted += 1; continue; }
             let (tag, body) = match item {
                 ResponseItem::Message { role: MessageRole::Developer, content } => ("dev", compact_snippet(content, 160)),
@@ -384,15 +454,79 @@ impl Transcript {
         let now = now_unix_ms();
         let env = render_envelope(Entity::MochiRuntime, EnvelopeEvent::CompactionDigest, self.reply_channel, &digest, &EnvelopeMeta::default(), now, now);
         kept.push(ResponseItem::user(env)); kept_metas.push(Some(ItemMeta::message(Entity::MochiRuntime.meta_key(), now, now)));
+        let tail_base = kept.len();
         kept.extend(self.items[tail_start..].iter().cloned()); kept_metas.extend(self.metas[tail_start..].iter().cloned());
-        while kept.len() > 5 && kept.iter().map(ResponseItem::estimated_tokens).sum::<usize>() > target_tokens {
-            kept.remove(3); kept_metas.remove(3);
-            while kept.len() > 4 && kept[3].is_function_call_output() { kept.remove(3); kept_metas.remove(3); }
+
+        while kept.len() > tail_base + 2 && kept.iter().map(ResponseItem::estimated_tokens).sum::<usize>() > target_tokens {
+            let kept_bounds = safe_turn_boundaries(&kept);
+            let next_b = kept_bounds.iter().copied().find(|&b| b > tail_base).unwrap_or(kept.len());
+            kept.drain(tail_base..next_b);
+            kept_metas.drain(tail_base..next_b);
         }
+        strip_orphaned_tool_items(&mut kept, &mut kept_metas);
         (self.items, self.metas) = (kept, kept_metas);
         self.marked_prunable.clear(); self.mark_housekeeping.clear(); self.rebuild_call_handles();
         self.compactions += 1; self.flush_to_disk()?; Ok(true)
     }
+}
+
+/// Returns indices `1 = b_0 < b_1 < ... < b_m = items.len()` of safe turn boundaries where
+/// no `call_id` spans across `b_j`, no `Reasoning` is separated from its following assistant
+/// items, and no `b_j > 1` lands directly on a `FunctionCallOutput`.
+fn safe_turn_boundaries(items: &[ResponseItem]) -> Vec<usize> {
+    let n = items.len();
+    if n <= 1 { return vec![n]; }
+    let mut span: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (idx, item) in items.iter().enumerate().skip(1) {
+        if let Some(cid) = item_call_id(item) {
+            span.entry(cid).and_modify(|e| e.1 = idx).or_insert((idx, idx));
+        }
+    }
+    let mut unsafe_cut = vec![false; n];
+    for (first, last) in span.values().copied() {
+        if first < last { unsafe_cut[(first + 1)..=last].fill(true); }
+    }
+    for k in 2..n {
+        if items[k].is_function_call_output() { unsafe_cut[k] = true; continue; }
+        if matches!(items[k - 1], ResponseItem::Reasoning { .. })
+            && matches!(items[k], ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. } | ResponseItem::Message { role: MessageRole::Assistant, .. })
+        {
+            unsafe_cut[k] = true;
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    out.push(1);
+    for (k, &is_unsafe) in unsafe_cut.iter().enumerate().skip(2) {
+        if !is_unsafe { out.push(k); }
+    }
+    out.push(n);
+    out
+}
+
+/// Drops any `FunctionCall` without a matching `FunctionCallOutput`, any `FunctionCallOutput`
+/// without a matching `FunctionCall`, and any `Reasoning` whose paired calls were all removed.
+fn strip_orphaned_tool_items(items: &mut Vec<ResponseItem>, metas: &mut Vec<Option<ItemMeta>>) {
+    let mut fc_ids: HashSet<String> = HashSet::new();
+    let mut fco_ids: HashSet<String> = HashSet::new();
+    for item in items.iter() {
+        match item {
+            ResponseItem::FunctionCall { call_id, .. } => { fc_ids.insert(call_id.clone()); }
+            ResponseItem::FunctionCallOutput { call_id, .. } => { fco_ids.insert(call_id.clone()); }
+            _ => {}
+        }
+    }
+    let r_groups: HashMap<usize, Vec<String>> = reasoning_call_groups(items).into_iter()
+        .map(|(k, v)| (k, v.into_iter().map(str::to_string).collect())).collect();
+    let drop_reasoning: HashSet<usize> = r_groups.into_iter()
+        .filter(|(_, cids)| !cids.is_empty() && cids.iter().all(|c| !(fc_ids.contains(c) && fco_ids.contains(c))))
+        .map(|(idx, _)| idx).collect();
+    let (mut next_items, mut next_metas) = (Vec::with_capacity(items.len()), Vec::with_capacity(metas.len()));
+    for (idx, (item, meta)) in items.drain(..).zip(metas.drain(..)).enumerate() {
+        if drop_reasoning.contains(&idx) { continue; }
+        if let Some(cid) = item_call_id(&item) && !(fc_ids.contains(cid) && fco_ids.contains(cid)) { continue; }
+        next_items.push(item); next_metas.push(meta);
+    }
+    *items = next_items; *metas = next_metas;
 }
 
 /// Maps each `ResponseItem::Reasoning` index to the immediately following contiguous run of

@@ -79,6 +79,18 @@ fn validate_dep_value(name: &str, val: &toml::Value) -> Result<String> {
     }
 }
 
+fn is_cargo_home_writable(dir: &Path) -> bool {
+    if dir.is_dir() {
+        if NamedTempFile::new_in(dir).is_err() { return false; }
+        let pkg_cache = dir.join(".package-cache");
+        !pkg_cache.exists() || fs::OpenOptions::new().write(true).open(&pkg_cache).is_ok()
+    } else if dir.exists() {
+        false
+    } else {
+        dir.parent().is_some_and(|p| p.is_dir() && NamedTempFile::new_in(p).is_ok())
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn compile_probe_with_deps_in(rs_path: &Path, cache_bin_dir: &Path, pool_dir: &Path, deps: &[(String, String)]) -> Result<(PathBuf, String)> {
     let src = fs::read_to_string(rs_path).with_context(|| format!("read Rust probe {}", rs_path.display()))?;
@@ -113,6 +125,15 @@ pub fn compile_probe_with_deps_from_src(rs_path: &Path, src: &str, cache_bin_dir
     fs::write(work_dir.join("src/main.rs"), bytes)?;
     let mut cmd = StdCommand::new("cargo");
     cmd.args(["build", "--quiet", "--manifest-path"]).arg(work_dir.join("Cargo.toml")).arg("--target-dir").arg(&target_dir);
+    let inherited_cargo = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".cargo")));
+    if !inherited_cargo.as_deref().is_some_and(is_cargo_home_writable) {
+        let fallback_cargo = pool_dir.join("cargo_home");
+        fs::create_dir_all(&fallback_cargo)?;
+        cmd.env("CARGO_HOME", &fallback_cargo);
+    }
     if validated.is_empty() { cmd.arg("--offline"); }
     if let Some(linker) = crate::rust_probe::fallback_c_linker() { cmd.env("CC", linker).env("RUSTFLAGS", format!("-C debuginfo=0 -C linker={linker}")); } else { cmd.env("RUSTFLAGS", "-C debuginfo=0"); }
     let out = crate::tool_output::run_cmd_capped(&mut cmd, crate::tool_output::MAX_SUBPROCESS_CAPTURE_BYTES)

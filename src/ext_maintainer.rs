@@ -17,15 +17,15 @@ use crate::{
         freehand_pruning_rule, iterative_pacing_rule, peers_legend, persona_block,
         planning_protocol_rule, reactive_tool_execution_rule, ste100_style_rule,
     },
+    protocol::DelegationPacket,
     sandbox::SandboxPolicy,
     system_log::{self, SystemEventKind},
-    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done},
+    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_done, record_stage1_block},
     tools::system_enhancer_tools,
     transcript::Transcript,
     web_research::{WebResearchManager, WebToolkit, is_web_research_tool, sleep_until_next_result},
 };
 use anyhow::{Context, Result};
-use serde_json::json;
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
@@ -205,7 +205,12 @@ fn system_enhancer_prompt(persona: &str, workspace_dir: &str, ext_dir: &str, eph
     )
 }
 
-async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &str, from: Entity, event: EnvelopeEvent, allow_web_and_net: bool, mut extra_ro_paths: Vec<PathBuf>) -> Result<String> {
+#[allow(clippy::too_many_arguments)]
+async fn run_enhancer_loop(
+    cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &str, contract_toml: &str,
+    prohibitions: Vec<String>, from: Entity, event: EnvelopeEvent, allow_web_and_net: bool,
+    mut extra_ro_paths: Vec<PathBuf>,
+) -> Result<String> {
     let data_dir = cfg.resolved_data_dir();
     let ext_dir = ensure_extensions_repo(&data_dir).context("initialize Mochi extensions git repo")?;
     let eph_dir = cfg.ephemeral_extensions_dir();
@@ -228,7 +233,8 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
     base_cfg.workspace_dir = run_cwd.clone();
     let mut policy = SandboxPolicy::from_config(&base_cfg)
         .with_workspace_readonly(!allow_web_and_net)
-        .with_scratchpad_only_writes(true)
+        .with_protected_probe_dir(cfg.probes_dir())
+        .with_protected_repo_root(cfg.workspace_dir.clone())
         .with_extensions_from_config(cfg, true)
         .with_extra_readonly_paths(extra_ro_paths);
     if web_enabled { policy.set_allow_network(true); }
@@ -241,12 +247,18 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
     let mut drv = FreehandDriver::new(&run_cwd, cfg.max_timeout_sec.min(180), ctx_limit, 0.75, policy, None, None);
     drv.resolve_dynamic_context(cfg, llm.as_ref(), &model, false, &mut meter).await;
 
+    let active_prohibs = GuardContext {
+        contract_toml: contract_toml.to_string(),
+        prohibitions,
+        ..Default::default()
+    }.active_prohibitions();
     let mut web = web_enabled.then(|| {
         let tk = WebToolkit::new(data_dir.clone(), cfg.web_search_port, cfg.web_search_url.clone());
         WebResearchManager::new(Arc::clone(&llm), cfg.research_model.clone(), tk, Some(cfg.research_dir()))
             .with_config(cfg.clone())
             .with_session_prefix(cfg.project_session_id("web_research", "system_enhancer"))
             .with_max_steps(cfg.max_specifier_turns)
+            .with_prohibitions(active_prohibs.clone())
     });
     let tools = system_enhancer_tools(web_enabled);
     let sid = cfg.project_session_id("system_enhancer", "main");
@@ -258,6 +270,7 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
     let mut plan_gate = PlanGate::new(GuardAgent::SystemEnhancer, &cfg.conv_scratchpad_dir(), "enhancer");
     let mut context_gate = ContextGate::new(GuardAgent::SystemEnhancer);
     let mut breaker = RejectedCallBreaker::default();
+    let mut parse_errs = 0usize;
     let full_tx_str = transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
 
     let spill_dir = cfg.tool_outputs_dir();
@@ -271,32 +284,54 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
                 push_web_notification(&mut transcript, &n, "", Some(&spill_dir))?;
                 continue;
             }
-            let txt = resp.output_text().trim().to_string();
-            if !txt.is_empty() { final_summary = txt; break; }
-            let notice = if web_enabled {
-                "Use `bash`, `web_research_*`, or call `done(summary)`."
+            parse_errs += 1;
+            if parse_errs > 5 {
+                if let Some(w) = &mut web { w.kill_all(); }
+                anyhow::bail!("SystemEnhancer exceeded empty/no-tool-call retry limit");
+            }
+            let notice = if resp.incomplete_reason.is_some() {
+                "Previous response was truncated mid-output; keep reasoning concise and emit a tool call (`plan`, `bash`, or `done`) now."
+            } else if plan_gate.version() == 0 {
+                "Submit your structured plan via `plan` first — do not emit plain text without a tool call."
+            } else if web_enabled {
+                "Respond with a tool call (`plan`, `bash`, `web_research_*`, `mark_prunable`, or `done(summary)`) — plain text does not complete the task."
             } else {
-                "Use `bash` or call `done(summary)`."
+                "Respond with a tool call (`plan`, `bash`, `mark_prunable`, or `done(summary)`) — plain text does not complete the task."
             };
+            transcript.sync_meter(&mut meter);
             transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, notice, Some(meter.format()))?;
             continue;
         }
+        parse_errs = 0;
         let only_async = calls.iter().all(|(_, n, _)| is_web_research_tool(n));
         let (mut async_dispatched, mut done_hit, mut pending_redirect, mut idx) = (false, false, None::<String>, 0usize);
         let budget = meter.format();
         while idx < calls.len() {
             let gctx = GuardContext {
-                contract_toml: prompt.to_string(),
-                full_transcript_path: full_tx_str.clone(), receipt: Some(receipt.clone()), ..Default::default()
+                contract_toml: contract_toml.to_string(),
+                prohibitions: active_prohibs.clone(),
+                full_transcript_path: full_tx_str.clone(),
+                receipt: Some(receipt.clone()),
+                ..Default::default()
             };
             if calls[idx].1 == "bash" {
-                let col = collect_bash_batch(&calls, &mut idx, llm.as_ref(), Some(&plan_gate), Some(&context_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget)?;
+                let col = match collect_bash_batch(&calls, &mut idx, llm.as_ref(), Some(&plan_gate), Some(&context_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget) {
+                    Ok(c) => c,
+                    Err(e) => { let _ = close_skipped_calls(&calls[idx..], &format!("aborted on error: {e}"), &mut transcript); return Err(e); }
+                };
                 if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; anyhow::bail!("SystemEnhancer {msg}"); }
                 if !col.batch.is_empty() {
                     let res = drv.exec_guarded_bash_batch(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, &mut receipt, &col.batch).await;
-                    if let Some(msg) = record_bash_batch_results(col.batch, col.raw_args, res, Some(&mut plan_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget, |_, _, o| o)? {
-                        close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
-                        anyhow::bail!("SystemEnhancer {msg}");
+                    match record_bash_batch_results(col.batch, col.raw_args, res, Some(&mut plan_gate), &mut breaker, &mut pending_redirect, &mut transcript, &mut meter, &budget, |_, _, o| o) {
+                        Ok(Some(msg)) => {
+                            close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                            anyhow::bail!("SystemEnhancer {msg}");
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = close_skipped_calls(&calls[idx..], &format!("aborted on error: {e}"), &mut transcript);
+                            return Err(e);
+                        }
                     }
                 }
                 continue;
@@ -306,30 +341,45 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
             // Allow clean no-op `done("no-op...")` after recon without forcing a pointless Turn-2 edit plan.
             let bypass_noop_plan = name == "done" && !allow_web_and_net && plan_gate.version() >= 1
                 && extract_json_value(raw_args).ok().and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(|s| s.trim().to_ascii_lowercase().starts_with("no-op"))).unwrap_or(false)
-                && Command::new("git").arg("-C").arg(&ext_dir).args(["status", "--short"]).output().ok().is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim().is_empty());
+                && tokio::process::Command::new("git").args(["-c", "safe.directory=*"]).arg("-C").arg(&ext_dir).args(["status", "--short"]).output().await.ok().is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim().is_empty());
             let gate_for_call = (!bypass_noop_plan).then_some(&mut plan_gate);
             match dispatch_common_tool(
                 GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, cid, name, raw_args,
                 gate_for_call, Some(&mut context_gate), &mut breaker, &mut pending_redirect,
                 web.as_mut(), None, &mut transcript, &mut meter,
-            ).await? {
-                CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; anyhow::bail!("SystemEnhancer {msg}"); }
-                CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
-                CommonToolOutcome::NotHandled => {}
+            ).await {
+                Ok(CommonToolOutcome::Aborted(msg)) => { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; anyhow::bail!("SystemEnhancer {msg}"); }
+                Ok(CommonToolOutcome::Handled { async_dispatched: d }) => { async_dispatched |= d; continue; }
+                Ok(CommonToolOutcome::NotHandled) => {}
+                Err(e) => {
+                    let _ = close_skipped_calls(&calls[idx..], &format!("aborted on error: {e}"), &mut transcript);
+                    return Err(e);
+                }
             }
             if name == "done" {
-                let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
-                let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("").trim();
-                let git_st = Command::new("git").arg("-C").arg(&ext_dir).args(["status", "--short"]).output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                let gv = guard_done(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, summary, &git_st).await;
-                if !gv.passed {
+                let parsed = extract_json_value(raw_args).ok()
+                    .filter(|v| v.is_object() && v.get("_truncated_invalid_json").and_then(serde_json::Value::as_bool) != Some(true));
+                let Some(v) = parsed else {
+                    let fb = record_stage1_block(llm.as_ref(), GuardAgent::SystemEnhancer, "done", "invalid_json", "Blocked [invalid_json]: Invalid JSON arguments for `done`.".into(), "").feedback;
+                    transcript.sync_meter(&mut meter);
+                    transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{fb}\n{}", meter.format())))?;
                     if let Some(msg) = breaker.track_rejection("done", raw_args, &mut pending_redirect) {
-                        transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{}\n{}", gv.feedback, meter.format())))?;
                         close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
                         anyhow::bail!("SystemEnhancer {msg}");
                     }
+                    continue;
+                };
+                let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("").trim();
+                let git_st = tokio::process::Command::new("git").args(["-c", "safe.directory=*"]).arg("-C").arg(&ext_dir).args(["status", "--short"]).output().await
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+                let gv = guard_done(GuardAgent::SystemEnhancer, cfg, llm.as_ref(), &gctx, summary, &git_st).await;
+                if !gv.passed {
+                    transcript.sync_meter(&mut meter);
                     transcript.push(ResponseItem::function_call_output(cid.clone(), format!("{}\n{}", gv.feedback, meter.format())))?;
+                    if let Some(msg) = breaker.track_rejection("done", raw_args, &mut pending_redirect) {
+                        close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                        anyhow::bail!("SystemEnhancer {msg}");
+                    }
                     continue;
                 }
                 breaker.record_progress();
@@ -343,7 +393,12 @@ async fn run_enhancer_loop(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, prompt: &
                 done_hit = true;
                 break;
             } else {
-                transcript.push(ResponseItem::function_call_output(cid.clone(), format!("Unknown tool `{name}`.")))?;
+                transcript.sync_meter(&mut meter);
+                transcript.push(ResponseItem::function_call_output(cid.clone(), format!("Unknown tool `{name}`.\n{}", meter.format())))?;
+                if let Some(msg) = breaker.track_rejection(name, raw_args, &mut pending_redirect) {
+                    close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                    anyhow::bail!("SystemEnhancer {msg}");
+                }
             }
         }
         if done_hit { break; }
@@ -364,8 +419,12 @@ fn format_recent_git(data_dir: &Path, limit: usize) -> String {
 pub async fn run_extension_request(cfg: &MochiConfig, llm: Arc<dyn LlmClient>, request: &str) -> Result<String> {
     let data_dir = cfg.resolved_data_dir();
     let ext_dir = ensure_extensions_repo(&data_dir)?;
+    let raw_toml = request.trim();
+    let prohibitions = DelegationPacket::from_toml_str(raw_toml)
+        .map(|p| p.boundaries.prohibitions)
+        .unwrap_or_default();
     let prompt = format!("User extension request:\n{request}\n\nMochi extensions repo: `{}`\nRecent git history:\n{}", ext_dir.display(), format_recent_git(&data_dir, 6));
-    let summary = run_enhancer_loop(cfg, llm, &prompt, Entity::Companion, EnvelopeEvent::Delegation, true, Vec::new()).await?;
+    let summary = run_enhancer_loop(cfg, llm, &prompt, raw_toml, prohibitions, Entity::Companion, EnvelopeEvent::Delegation, true, Vec::new()).await?;
     let _ = git_commit_if_dirty(&ext_dir, "adapt(extensions): apply requested extension update");
     Ok(summary)
 }
@@ -393,7 +452,7 @@ pub async fn run_post_task_evolution(cfg: &MochiConfig, llm: Arc<dyn LlmClient>,
         trigger.summary, trigger.exploiter_rounds, trigger.appeal_count, trigger.web_research_used, trigger.user_feedback_turns,
         trigger.ephemeral_dir.display(), subconvs.display(), probes_dir.display(), format_recent_git(&data_dir, 10),
     );
-    let summary = run_enhancer_loop(cfg, llm, &prompt, Entity::MochiRuntime, EnvelopeEvent::Delegation, false, ro_paths).await?;
+    let summary = run_enhancer_loop(cfg, llm, &prompt, &prompt, Vec::new(), Entity::MochiRuntime, EnvelopeEvent::Delegation, false, ro_paths).await?;
     if trigger.probes_passed { let _ = git_commit_if_dirty(&ext_dir, "feat(extensions): promote verified post-task learning"); }
     let head_after = git_stdout(&ext_dir, &["rev-parse", "--short", "HEAD"]);
     if head_after != head_before {
@@ -435,7 +494,7 @@ pub async fn run_learn_from_conversation(cfg: &MochiConfig, llm: Arc<dyn LlmClie
          - Recent extensions git log:\n{}",
         ext_dir.display(), eph_dir.display(), subconvs.display(), probes_dir.display(), format_recent_git(&data_dir, 10),
     );
-    let summary = run_enhancer_loop(cfg, llm, &prompt, Entity::User, EnvelopeEvent::Delegation, false, ro_paths).await?;
+    let summary = run_enhancer_loop(cfg, llm, &prompt, &prompt, Vec::new(), Entity::User, EnvelopeEvent::Delegation, false, ro_paths).await?;
     let _ = git_commit_if_dirty(&ext_dir, "feat(extensions): persist /learn session lessons");
     let head_after = git_stdout(&ext_dir, &["rev-parse", "--short", "HEAD"]);
     if head_after != head_before {

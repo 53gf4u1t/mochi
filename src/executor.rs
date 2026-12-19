@@ -40,7 +40,12 @@ enum DoneGate { Approved, Rejected(String), Escalated(JudgeEscalation, String) }
 
 struct ExecutorProbeState {
     probes: Vec<ProbeSpec>, cb: CircuitBreaker, seen_vers: HashMap<String, u64>,
-    last_probes_passed: bool, baseline_dirty: bool, pending_events: Vec<ExecutorEvent>, pending_escalation: Option<JudgeEscalation>,
+    last_probes_passed: bool, baseline_dirty: bool,
+    last_probe_ws_fp: Option<u64>,
+    pending_events: Vec<ExecutorEvent>,
+    pending_update_notes: Vec<String>,
+    pending_notices: Vec<String>,
+    pending_escalation: Option<JudgeEscalation>,
 }
 
 pub struct ExecutorLoop<'a> {
@@ -103,10 +108,16 @@ impl<'a> ExecutorLoop<'a> {
         let state = Arc::new(AsyncMutex::new(ExecutorProbeState {
             probes: self.probes.clone(),
             cb: CircuitBreaker::new(self.config.circuit_breaker_threshold),
-            seen_vers: probe_names.iter().map(|n| (n.clone(), 1)).collect(),
+            seen_vers: probe_names.iter().map(|n| {
+                let v = self.probe_hub.as_ref().map(|h| h.current_version(n)).unwrap_or(1);
+                (n.clone(), v)
+            }).collect(),
             last_probes_passed: false,
             baseline_dirty: false,
+            last_probe_ws_fp: None,
             pending_events: Vec::new(),
+            pending_update_notes: Vec::new(),
+            pending_notices: Vec::new(),
             pending_escalation: None,
         }));
 
@@ -118,6 +129,11 @@ impl<'a> ExecutorLoop<'a> {
             ).await
         {
             drain_state_events(&state, on_event).await;
+            {
+                let mut st = state.lock().await;
+                st.pending_update_notes.clear();
+                st.pending_notices.clear();
+            }
             if let Some(e) = esc { return Ok(escalated_outcome(e, 0)); }
             if all_ok && self.probe_hub.as_ref().is_none_or(|h| h.all_finalized(&probe_names)) {
                 return Ok(done_outcome(format!("Verified via SpecCache/Probes (0 extra LLM turns).\n{summary}"), 0, &transcript));
@@ -135,13 +151,15 @@ impl<'a> ExecutorLoop<'a> {
         let mut policy = SandboxPolicy::from_config(self.config)
             .with_extensions_from_config(self.config, true)
             .with_extra_readonly_paths(ro_paths)
-            .with_probes_public_only(self.config.probes_dir());
+            .with_probes_public_only(self.config.probes_dir())
+            .with_protected_probe_dir(self.config.probes_dir());
         if let Some(ref root) = self.hidden_repo_root { policy = policy.with_protected_repo_root(root.clone()); }
         if let Some(b) = &_bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
         let mut meter = ResourceMeter::new(self.config.max_executor_turns, self.context_limit).with_compaction_ratio(self.compaction_ratio);
+        let init_hashes = snapshot_probes_idle(self.probe_hub.as_ref(), &self.readonly_probe_paths).await?;
         let mut drv = FreehandDriver::new(
             &self.config.workspace_dir, self.config.max_timeout_sec, self.context_limit, self.compaction_ratio,
-            policy, self.approver.clone(), Some(snapshot_probe_hashes(&self.readonly_probe_paths)?),
+            policy, self.approver.clone(), Some(init_hashes),
         ).with_probe_write_guard(self.probe_hub.as_ref().map(|h| h.write_guard()));
         drv.resolve_dynamic_context(self.config, self.llm, &self.config.executor_model, self.custom_compaction, &mut meter).await;
         self.context_limit = drv.context_limit;
@@ -181,6 +199,11 @@ impl<'a> ExecutorLoop<'a> {
         let mut context_gate = ContextGate::new(GuardAgent::Executor);
         let mut breaker = RejectedCallBreaker::default();
         let exec_full_tx = transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
+        let objective_summary = if initial_prompt.trim().is_empty() {
+            String::new()
+        } else {
+            crate::llm::compact_middle_str(initial_prompt.trim(), 1_500)
+        };
 
         for turn in 1..=max_turns {
             if let Some(w) = &mut self.web {
@@ -194,14 +217,19 @@ impl<'a> ExecutorLoop<'a> {
                 transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &s.format_message(), None)?;
             }
             if let Some(hub) = &self.probe_hub {
-                let mut st = state.lock().await;
-                let ups = hub.poll_updates(&probe_names, &mut st.seen_vers);
-                if !ups.is_empty() {
-                    let _ = sched.notify_event("probe_hub");
-                    st.last_probes_passed = false;
-                    drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
-                    let note = ProbeHub::apply_updates(&mut st.probes, &ups);
-                    drop(st);
+                let ups = {
+                    let mut st = state.lock().await;
+                    let ups = hub.poll_updates(&probe_names, &mut st.seen_vers);
+                    if !ups.is_empty() {
+                        let _ = sched.notify_event("probe_hub");
+                        st.last_probes_passed = false;
+                        for u in &ups { st.cb.reset_probe(&u.spec.name); }
+                        let note = ProbeHub::apply_updates(&mut st.probes, &ups);
+                        Some(note)
+                    } else { None }
+                };
+                if let Some(note) = ups {
+                    drv.baseline_hashes = Some(snapshot_probes_idle(self.probe_hub.as_ref(), &self.readonly_probe_paths).await?);
                     transcript.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeUpdate, &note, EnvelopeMeta::default(), now_unix_ms())?;
                 }
             }
@@ -267,15 +295,24 @@ impl<'a> ExecutorLoop<'a> {
                         )?;
                         if let Some(msg) = ab { close_skipped_calls(&calls[idx..], &msg, &mut transcript)?; return Err(anyhow!("Executor {msg}")); }
                         drain_state_events(&state, on_event).await;
-                        let esc = {
+                        let (dirty, esc, upd_notes, notices) = {
                             let mut st = state.lock().await;
                             if !single_cmd { st.last_probes_passed = false; }
-                            if st.baseline_dirty {
-                                st.baseline_dirty = false;
-                                if let Ok(snap) = snapshot_probe_hashes(&self.readonly_probe_paths) { drv.baseline_hashes = Some(snap); }
-                            }
-                            st.pending_escalation.take()
+                            let dirty = std::mem::take(&mut st.baseline_dirty);
+                            let esc = st.pending_escalation.take();
+                            let upd_notes = std::mem::take(&mut st.pending_update_notes);
+                            let notices = std::mem::take(&mut st.pending_notices);
+                            (dirty, esc, upd_notes, notices)
                         };
+                        if dirty && let Ok(snap) = snapshot_probes_idle(self.probe_hub.as_ref(), &self.readonly_probe_paths).await {
+                            drv.baseline_hashes = Some(snap);
+                        }
+                        for note in upd_notes {
+                            transcript.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeUpdate, &note, EnvelopeMeta::default(), now_unix_ms())?;
+                        }
+                        for notice in notices {
+                            transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, &notice, Some(meter.format()))?;
+                        }
                         if let Some(e) = esc {
                             on_event(ExecutorEvent::AppealResolved { summary: format!("Judge escalated '{}/{}' to user", e.probe_name, e.request_id) });
                             close_skipped_calls(&calls[idx..], "escalated to user for Judge verdict", &mut transcript)?;
@@ -312,11 +349,18 @@ impl<'a> ExecutorLoop<'a> {
                     let Ok(pkt) = EscalationPacket::parse_and_validate_stage1(&v) else {
                         transcript.sync_meter(&mut meter);
                         transcript.push(ResponseItem::function_call_output(call_id, format!("Invalid SBAR EscalationPacket.\n{}", meter.format())))?;
+                        if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) {
+                            close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
+                            return Err(anyhow!("Executor {msg}"));
+                        }
                         continue;
                     };
                     let appeal = Appeal::from_escalation_packet(pkt);
                     breaker.record_progress();
-                    let res = state.lock().await.cb.adjudicate_appeal(&appeal, self.specifier).await?;
+                    let res = match CircuitBreaker::validate_appeal(&appeal) {
+                        Err(reason) => AppealResolution::RejectedExecutorFault { reason },
+                        Ok(()) => self.specifier.adjudicate(&appeal).await?,
+                    };
                     if let AppealResolution::EscalateToUser { question, contradiction } = &res {
                         on_event(ExecutorEvent::AppealResolved { summary: format!("Escalated to user: {question}") });
                         transcript.push(ResponseItem::function_call_output(call_id, format!("Escalated to user: {question}")))?;
@@ -326,11 +370,21 @@ impl<'a> ExecutorLoop<'a> {
                             question: question.clone(), contradiction: contradiction.clone(), cache_key: None, media_paths: vec![], turns: turn,
                         });
                     }
-                    let mut st = state.lock().await;
-                    let fb = format_appeal_feedback(&mut st.probes, &appeal, &res, on_event);
-                    if matches!(res, AppealResolution::ProbeFixed { .. }) {
-                        drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
-                        st.last_probes_passed = false;
+                    let probe_fixed = matches!(res, AppealResolution::ProbeFixed { .. });
+                    let fb = {
+                        let mut st = state.lock().await;
+                        let fb = format_appeal_feedback(&mut st.probes, &appeal, &res, on_event);
+                        if probe_fixed {
+                            st.cb.reset_probe(&appeal.probe_name);
+                            if let Some(hub) = &self.probe_hub {
+                                st.seen_vers.insert(appeal.probe_name.clone(), hub.current_version(&appeal.probe_name));
+                            }
+                            st.last_probes_passed = false;
+                        }
+                        fb
+                    };
+                    if probe_fixed {
+                        drv.baseline_hashes = Some(snapshot_probes_idle(self.probe_hub.as_ref(), &self.readonly_probe_paths).await?);
                     }
                     transcript.sync_meter(&mut meter);
                     transcript.push(ResponseItem::function_call_output(call_id, format!("{fb}\n{}", meter.format())))?;
@@ -359,11 +413,19 @@ impl<'a> ExecutorLoop<'a> {
                     }
                 };
                 let summary = v.get("summary").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-                let feedback = match self.try_finalize_done(&runner, &state, &probe_names, &mut drv, on_event).await {
+                let done_res = self.try_finalize_done(&runner, &state, &probe_names, &mut drv, on_event).await;
+                let (upd_notes, notices) = {
+                    let mut st = state.lock().await;
+                    (std::mem::take(&mut st.pending_update_notes), std::mem::take(&mut st.pending_notices))
+                };
+                let feedback = match done_res {
                     Ok(DoneGate::Approved) => {
-                        let git_st = tokio::process::Command::new("git").arg("-C").arg(&self.config.workspace_dir).args(["status", "--short"])
+                        let git_st = tokio::process::Command::new("git").args(["-c", "safe.directory=*"]).arg("-C").arg(&self.config.workspace_dir).args(["status", "--short"])
                             .output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-                        let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &gctx, &summary, &git_st).await;
+                        let mut done_gctx = gctx.clone();
+                        done_gctx.objective_summary = objective_summary.clone();
+                        done_gctx.verified_probes_passed = Some(true);
+                        let gv = guard_done(GuardAgent::Executor, self.config, self.llm, &done_gctx, &summary, &git_st).await;
                         if !gv.passed { gv.feedback } else {
                             transcript.push(ResponseItem::function_call_output(call_id, format!("ok{}", gv.advisory_suffix())))?;
                             close_skipped_calls(&calls[idx..], "task completed via done", &mut transcript)?;
@@ -376,10 +438,24 @@ impl<'a> ExecutorLoop<'a> {
                         return Ok(escalated_outcome(e, turn));
                     }
                     Ok(DoneGate::Rejected(msg)) => msg,
-                    Err(e) => { state.lock().await.last_probes_passed = false; format!("DONE REJECTED — probe error: {e}") }
+                    Err(e) => {
+                        if e.downcast_ref::<crate::freehand::ProbeTamperError>().is_some() {
+                            transcript.push(ResponseItem::function_call_output(call_id, format!("DONE BLOCKED — {e}")))?;
+                            close_skipped_calls(&calls[idx..], "probe integrity violation", &mut transcript)?;
+                            return Err(e);
+                        }
+                        state.lock().await.last_probes_passed = false;
+                        format!("DONE REJECTED — probe error: {e}")
+                    }
                 };
                 transcript.sync_meter(&mut meter);
                 transcript.push(ResponseItem::function_call_output(call_id, format!("{feedback}\n{}", meter.format())))?;
+                for note in upd_notes {
+                    transcript.push_envelope(Entity::Specifier, EnvelopeEvent::ProbeUpdate, &note, EnvelopeMeta::default(), now_unix_ms())?;
+                }
+                for notice in notices {
+                    transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, &notice, Some(meter.format()))?;
+                }
                 if let Some(msg) = breaker.track_rejection("done", "", &mut pending_redirect) {
                     close_skipped_calls(&calls[idx..], &msg, &mut transcript)?;
                     return Err(anyhow!("Executor {msg} (last rejection: {feedback})"));
@@ -403,19 +479,26 @@ impl<'a> ExecutorLoop<'a> {
         drv: &mut FreehandDriver<'_>,
         on_event: &mut (dyn FnMut(ExecutorEvent) + Send),
     ) -> Result<DoneGate> {
-        let need = {
+        drv.verify_probe_integrity().await?;
+        let (need, updated_hashes) = {
             let mut st = state.lock().await;
             let mut n = st.probes.iter().any(|p| !p.requests.is_empty()) && !st.last_probes_passed;
+            let mut upd = false;
             if let Some(hub) = &self.probe_hub {
                 let ups = hub.poll_updates(probe_names, &mut st.seen_vers);
                 if !ups.is_empty() {
-                    drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
-                    ProbeHub::apply_updates(&mut st.probes, &ups);
+                    for u in &ups { st.cb.reset_probe(&u.spec.name); }
+                    let note = ProbeHub::apply_updates(&mut st.probes, &ups);
+                    st.pending_update_notes.push(note);
                     n = true;
+                    upd = true;
                 }
             }
-            n
+            (n, upd)
         };
+        if updated_hashes {
+            drv.baseline_hashes = Some(snapshot_probes_idle(self.probe_hub.as_ref(), &self.readonly_probe_paths).await?);
+        }
         if need {
             let (p_sum, ok, esc) = run_probes_into_state(state, runner, self.evaluator.clone(), self.probe_hub.as_ref(), probe_names, &self.config.ledger_path(), &self.config.probes_dir(), None, false).await?;
             drain_state_events(state, on_event).await;
@@ -432,9 +515,12 @@ impl<'a> ExecutorLoop<'a> {
             let note = {
                 let mut st = state.lock().await;
                 st.seen_vers = seen_copy;
-                drv.baseline_hashes = Some(snapshot_probe_hashes(&self.readonly_probe_paths)?);
-                ProbeHub::apply_updates(&mut st.probes, &ups)
+                for u in &ups { st.cb.reset_probe(&u.spec.name); }
+                let note = ProbeHub::apply_updates(&mut st.probes, &ups);
+                st.pending_update_notes.push(note.clone());
+                note
             };
+            drv.baseline_hashes = Some(snapshot_probes_idle(self.probe_hub.as_ref(), &self.readonly_probe_paths).await?);
             let (p_sum, ok, esc) = run_probes_into_state(state, runner, self.evaluator.clone(), None, probe_names, &self.config.ledger_path(), &self.config.probes_dir(), None, false).await?;
             drain_state_events(state, on_event).await;
             if let Some(e) = esc { return Ok(DoneGate::Escalated(e, p_sum)); }
@@ -444,6 +530,48 @@ impl<'a> ExecutorLoop<'a> {
         }
         Ok(DoneGate::Approved)
     }
+}
+
+async fn snapshot_probes_idle(hub: Option<&Arc<ProbeHub>>, paths: &[PathBuf]) -> Result<HashMap<PathBuf, String>> {
+    if let Some(h) = hub { h.write_guard().wait_until_idle().await; }
+    let p = paths.to_vec();
+    tokio::task::spawn_blocking(move || snapshot_probe_hashes(&p)).await?
+}
+
+fn workspace_fingerprint(root: &Path) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    const MAX_ENTRIES: usize = 8_192;
+    let mut stack = vec![root.to_path_buf()];
+    let mut entries: Vec<(PathBuf, u64, u128)> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let s = name.to_string_lossy();
+            if matches!(s.as_ref(), ".git" | ".mochi" | "target" | "node_modules" | "__pycache__" | ".venv") {
+                continue;
+            }
+            let path = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            let ft = meta.file_type();
+            if ft.is_dir() && !ft.is_symlink() {
+                stack.push(path);
+                continue;
+            }
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let mtime = meta.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            entries.push((rel, meta.len(), mtime));
+            if entries.len() > MAX_ENTRIES { return None; }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = DefaultHasher::new();
+    for (p, len, mt) in entries { p.hash(&mut h); len.hash(&mut h); mt.hash(&mut h); }
+    Some(h.finish())
 }
 
 async fn build_exec_guard_ctx(
@@ -457,7 +585,7 @@ async fn build_exec_guard_ctx(
         (
             st.probes.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             st.probes.iter().flat_map(|p| p.constraints.iter().cloned()).collect::<Vec<_>>(),
-            serde_json::to_string(&st.probes).unwrap_or_else(|_| contracts.to_string()),
+            ProbeSpec::public_contracts_json(&st.probes).unwrap_or_else(|_| contracts.to_string()),
         )
     };
     let mut tbl = toml::Table::new();
@@ -492,12 +620,31 @@ fn make_probe_run_handler(
             evaluator.clone(), probe_hub.clone(), probe_names.clone(), ledger_path.clone(), probes_dir.clone(),
         );
         Box::pin(async move {
+            let ws_c = ws.clone();
+            let pre_fp = tokio::task::spawn_blocking(move || workspace_fingerprint(&ws_c)).await.ok().flatten();
+            {
+                let mut st = state.lock().await;
+                if pre_fp.is_none() || st.last_probe_ws_fp.is_some_and(|prev| pre_fp != Some(prev)) {
+                    st.cb.note_workspace_edited();
+                }
+                let gate_limit = st.cb.threshold().saturating_mul(2);
+                let no_edit_streak = st.cb.identical_no_edit_streak(probe_filter.as_deref());
+                if no_edit_streak >= gate_limit {
+                    return Err(anyhow!(
+                        "ANTI-SPIN GATE: Probe {} already failed {} consecutive identical times with ZERO workspace edits in between. Stop re-running `mochi probe run` unchanged: either edit workspace files to fix the failure, or call `submit_appeal` with exact stderr and observed output if the Probe/Adapter itself is defective.",
+                        probe_filter.as_deref().unwrap_or("(suite)"), no_edit_streak
+                    ));
+                }
+            }
             let mut runner = ProbeRunner::new(cache, &ws)
                 .with_probes_dir(&pdir)
                 .with_tool_outputs_dir(&tod)
                 .with_sandbox_enabled(sandbox_enabled);
             if let Some(ref root) = hrr { runner = runner.with_hidden_repo_root(root); }
             let (summary, all_ok, esc) = run_probes_into_state(&state, &runner, eval, hub.as_ref(), &pnames, &lpath, &pdir, probe_filter.as_deref(), json).await?;
+            let ws_after = ws.clone();
+            let post_fp = tokio::task::spawn_blocking(move || workspace_fingerprint(&ws_after)).await.ok().flatten();
+            state.lock().await.last_probe_ws_fp = post_fp;
             if let Some(e) = esc {
                 state.lock().await.pending_escalation = Some(e);
                 return Ok(format!("{summary}\nPaused for user Judge verdict."));
@@ -523,7 +670,10 @@ async fn run_probes_into_state(
         let mut st = state.lock().await;
         let pre = probe_hub.map(|h| h.poll_updates(probe_names, &mut st.seen_vers)).filter(|u| !u.is_empty()).map(|u| {
             st.baseline_dirty = true;
-            format!("{}\n", ProbeHub::apply_updates(&mut st.probes, &u))
+            for upd in &u { st.cb.reset_probe(&upd.spec.name); }
+            let note = ProbeHub::apply_updates(&mut st.probes, &u);
+            st.pending_update_notes.push(note.clone());
+            format!("{note}\n")
         }).unwrap_or_default();
         let sel: Vec<ProbeSpec> = st.probes.iter().filter(|p| probe_filter.is_none_or(|f| p.name == f)).cloned().collect();
         (pre, sel)
@@ -543,22 +693,26 @@ async fn run_probes_into_state(
         for o in &report.outcomes {
             if o.escalated {
                 if judge_esc.is_none() {
+                    let esc_req_id = o.escalation_request_id.clone().unwrap_or_else(|| o.request_id.clone());
+                    let esc_question = o.escalation_prompt.clone().unwrap_or_else(|| o.summary.clone());
                     let detail = st.probes.iter().find(|p| p.name == report.probe_name)
-                        .and_then(|p| p.requests.iter().find(|r| r.id == o.request_id))
+                        .and_then(|p| p.requests.iter().find(|r| r.id == esc_req_id))
                         .map(|r| match &r.check {
                             CheckKind::Subjective { rubric, context } => if context.is_empty() { rubric.clone() } else { format!("{rubric} ({context})") },
                             _ => r.spec_code.clone(),
                         }).unwrap_or_default();
-                    judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), question: o.summary.clone(), detail, cache_key: o.cache_key.clone(), media_paths: o.media_paths.clone() });
+                    judge_esc = Some(JudgeEscalation { probe_name: report.probe_name.clone(), request_id: esc_req_id, question: esc_question, detail, cache_key: o.cache_key.clone(), media_paths: o.media_paths.clone() });
                 }
                 continue;
             }
             if let CircuitState::Tripped { streak, history } = st.cb.record_outcome(&report.probe_name, &o.request_id, o.passed && report.cleanup_ok, &o.summary) {
                 st.pending_events.push(ExecutorEvent::CircuitTripped { probe_name: report.probe_name.clone(), request_id: o.request_id.clone(), streak });
-                tripped.push(format!(
+                let notice = format!(
                     "CIRCUIT_BREAKER_TRIPPED on '{}/{}' after {streak} consecutive failures ({}). Stop repeating this approach: diagnose whether you hit an unaided limitation (requiring external tools or research), a flawed process assumption, or a genuine Probe defect (call `submit_appeal` with exact stderr and Adapter output).",
                     report.probe_name, o.request_id, history.join("; ")
-                ));
+                );
+                if json { st.pending_notices.push(notice.clone()); }
+                tripped.push(notice);
             }
         }
     }
@@ -597,7 +751,7 @@ fn format_appeal_feedback(probes: &mut [ProbeSpec], appeal: &Appeal, res: &Appea
         }
         AppealResolution::RejectAppeal { guidance } => {
             on_event(ExecutorEvent::AppealResolved { summary: format!("Appeal Rejected: {guidance}") });
-            format!("Appeal REJECTED — Probe is valid. Fix your implementation or Adapter:\n{guidance}")
+            format!("Appeal REJECTED — Probe is valid. Fix your workspace implementation:\n{guidance}")
         }
         AppealResolution::EscalateToUser { .. } => unreachable!(),
     }

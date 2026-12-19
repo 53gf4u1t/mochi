@@ -12,13 +12,12 @@ use crate::{
     research::{FACT_TOOL_PREFIX, ProjectFactAgent}, rust_probe::discover_probes_in_dir_caged,
     sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool},
     system_log::{self, SystemEventKind},
-    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_ask_project_fact, guard_ask_question, guard_commit_probe_plan, guard_dispatch_direct_executor, guard_manage_extension, guard_review_direct_failures, guard_schedule},
+    tool_guard::{AgentReceipt, GuardAgent, GuardContext, guard_ask_project_fact, guard_ask_question, guard_commit_probe_plan, guard_dispatch_direct_executor, guard_manage_extension, guard_review_direct_failures, guard_schedule, record_stage1_block},
     tools::companion_tools, transcript::Transcript,
     web_research::{WebResearchManager, WebToolkit, is_web_research_tool, sleep_until_next_result},
 };
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::{collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, sync::Arc};
 
 const MAX_PROBE_AUTHOR_RETRIES: usize = 3;
@@ -208,21 +207,43 @@ fn probe_update_item_from_wire(it: &serde_json::Value, reason: &str) -> Result<P
 fn unwrap_answer_body(raw: &str) -> String { parse_envelope(raw).map(|e| e.body).unwrap_or_else(|| raw.to_string()) }
 fn is_user_answer_text(raw: &str) -> bool { unwrap_answer_body(raw).starts_with(USER_ANSWER_PREFIX) }
 
+fn parse_object_args(raw_args: &str) -> std::result::Result<serde_json::Value, &'static str> {
+    let v = extract_json_value(raw_args).map_err(|_| "Invalid JSON arguments.")?;
+    if !v.is_object() {
+        return Err("Tool arguments must be a JSON object.");
+    }
+    if v.get("_truncated_invalid_json").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err("Invalid truncated JSON arguments.");
+    }
+    Ok(v)
+}
+
+fn close_other_function_calls(items: &[ResponseItem], keep_call_id: &str, reason: &str, tx: &mut Transcript) -> Result<()> {
+    for item in items {
+        if let ResponseItem::FunctionCall { call_id, name, .. } = item && call_id != keep_call_id {
+            tx.push(ResponseItem::function_call_output(call_id, format!("Skipped `{name}`: {reason}")))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn find_pending_ask_call_id(history: &[ResponseItem]) -> Option<String> {
-    let mut pending: Option<String> = None;
-    for (i, item) in history.iter().enumerate() {
+    let mut pending: Vec<String> = Vec::new();
+    for item in history {
         match item {
             ResponseItem::FunctionCall { call_id, name, .. } if name == "ask_question" => {
-                let is_clone = history.get(i + 1).is_some_and(|n| matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX)));
-                if !is_clone { pending = Some(call_id.clone()); }
+                pending.push(call_id.clone());
             }
-            ResponseItem::FunctionCallOutput { call_id, output }
-                if is_user_answer_text(output) && pending.as_deref() == Some(call_id.as_str()) => pending = None,
-            ResponseItem::Message { role: MessageRole::User, content } if is_user_answer_text(content) => pending = None,
+            ResponseItem::FunctionCallOutput { call_id, output } if output != PENDING_WIRE_NOTE => {
+                pending.retain(|id| id != call_id);
+            }
+            ResponseItem::Message { role: MessageRole::User, content } if is_user_answer_text(content) => {
+                pending.clear();
+            }
             _ => {}
         }
     }
-    pending
+    pending.pop()
 }
 
 struct ThinkStripper {
@@ -306,7 +327,10 @@ impl Companion {
         let mut meter = ResourceMeter::new(config.max_specifier_turns, init_limit);
         transcript.sync_meter(&mut meter);
 
-        let mut policy = SandboxPolicy::from_config(&config).with_workspace_readonly(true).with_scratchpad_only_writes(true).with_extensions_from_config(&config, false);
+        let mut policy = SandboxPolicy::from_config(&config)
+            .with_workspace_readonly(true)
+            .with_protected_probe_dir(config.probes_dir())
+            .with_extensions_from_config(&config, false);
         policy.set_allow_network(false);
         if let Some(full) = transcript.full_log_path() { policy = policy.with_extra_readonly_paths([full.to_path_buf()]); }
 
@@ -464,8 +488,29 @@ impl Companion {
         (instructions, companion_tools(self.headless, self.config.web_research_enabled), drv)
     }
 
+    fn sent_window_raw_tokens(&self, input: &[ResponseItem]) -> usize {
+        let dev = self.transcript.items.first().filter(|i| i.is_developer()).map_or(0, ResponseItem::estimated_tokens);
+        dev + input.iter().map(ResponseItem::estimated_tokens).sum::<usize>()
+    }
+
+    async fn check_ask_question(&self, gctx: &GuardContext, raw_args: &str) -> (bool, String) {
+        match parse_object_args(raw_args) {
+            Ok(v) => {
+                let gv = guard_ask_question(&self.config, self.llm.as_ref(), gctx, &v).await;
+                (gv.passed, gv.feedback)
+            }
+            Err(e) => (
+                false,
+                record_stage1_block(self.llm.as_ref(), GuardAgent::Companion, "ask_question", "invalid_json", format!("Blocked [invalid_json]: {e}"), "").feedback,
+            ),
+        }
+    }
+
     async fn run_ask_project_fact(&mut self, gctx: &GuardContext, raw_args: &str) -> (bool, String) {
-        let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
+        let v = match parse_object_args(raw_args) {
+            Ok(v) => v,
+            Err(e) => return (false, record_stage1_block(self.llm.as_ref(), GuardAgent::Companion, "ask_project_fact", "invalid_json", format!("Blocked [invalid_json]: {e}"), "").feedback),
+        };
         let gv = guard_ask_project_fact(&self.config, self.llm.as_ref(), gctx, &v).await;
         if !gv.passed { return (false, gv.feedback); }
         let Ok(pkt) = DelegationPacket::parse_and_validate_stage1_lookup(&v, true) else { return (false, "Invalid ask_project_fact packet.".into()); };
@@ -478,7 +523,10 @@ impl Companion {
     }
 
     async fn run_manage_extension(&mut self, gctx: &GuardContext, raw_args: &str, fallback_msg: &str) -> (bool, String) {
-        let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
+        let v = match parse_object_args(raw_args) {
+            Ok(v) => v,
+            Err(e) => return (false, record_stage1_block(self.llm.as_ref(), GuardAgent::Companion, "manage_extension", "invalid_json", format!("Blocked [invalid_json]: {e}"), "").feedback),
+        };
         let gv = guard_manage_extension(&self.config, self.llm.as_ref(), gctx, &v).await;
         if !gv.passed { return (false, gv.feedback); }
         let Ok(pkt) = DelegationPacket::parse_and_validate_stage1_lookup(&v, true) else { return (false, "Invalid manage_extension packet.".into()); };
@@ -548,7 +596,7 @@ impl Companion {
         let ws_dir = self.config.workspace_dir.clone();
         let (instructions, tools, drv) = self.prepare_runtime(&ws_dir).await;
         let max_steps = effective_step_limit(self.config.max_specifier_turns);
-        let (mut fast_sess, mut author_failures, mut outcome, mut breaker) = (None::<FastPathSession>, 0usize, CompanionTurnOutcome::default(), RejectedCallBreaker::default());
+        let (mut fast_sess, mut author_failures, mut parse_errs, mut outcome, mut breaker) = (None::<FastPathSession>, 0usize, 0usize, CompanionTurnOutcome::default(), RejectedCallBreaker::default());
 
         let spill_dir = self.config.tool_outputs_dir();
         for step in 1..=max_steps {
@@ -563,13 +611,16 @@ impl Companion {
             self.meter.turn = step;
             let (pruned, compacted) = drv.maybe_gc_or_compact_for(&mut self.transcript, &self.meter, self.llm.as_ref(), "companion", &sid)?;
             if let Some(p) = pruned { on_event(PlanEvent::SelfPruned { turn: step, before_tokens: p.before_tokens, after_tokens: p.after_tokens }); }
-            if let Some(c) = compacted { on_event(PlanEvent::Compacted { count: c }); }
+            if let Some(c) = compacted {
+                self.context_gate.reset_after_compaction();
+                on_event(PlanEvent::Compacted { count: c });
+            }
             self.transcript.sync_meter(&mut self.meter);
             self.context_gate.before_llm_turn(&mut self.transcript, &mut self.meter)?;
             on_event(PlanEvent::TurnStarted { turn: step, meter: self.meter.format() });
 
-            let pre_raw_est = self.transcript.estimated_tokens();
             let input = self.build_input_window(&instructions, self.context_limit);
+            let pre_raw_est = self.sent_window_raw_tokens(&input);
             let mut req = ResponseRequest::new(&model, &input).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&sid);
             let stripper = on_delta.as_ref().map(|cb| ThinkStripper::new(Arc::clone(cb)));
             if let Some(s) = &stripper { req = req.with_on_text_delta(s.callback()); }
@@ -580,6 +631,22 @@ impl Companion {
             self.meter.add_cached_tokens(resp.cached_tokens);
             let eff_model = resp.effective_model(&model);
             let (out_items, calls) = normalize_tool_calls(&resp);
+            let truncated_calls = resp.incomplete_reason.is_some()
+                && (calls.is_empty() || calls.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
+            if truncated_calls {
+                parse_errs += 1;
+                if parse_errs > 5 {
+                    return Err(anyhow!("Companion exceeded truncated/empty response retry limit"));
+                }
+                self.transcript.sync_meter(&mut self.meter);
+                let hint = if self.headless {
+                    "Previous response was truncated mid-output; keep reasoning concise and call `commit_probe_plan` (or `dispatch_direct_executor`)."
+                } else {
+                    "Previous response was truncated mid-output; keep reasoning concise and emit your valid tool call or concise reply now."
+                };
+                self.transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, hint, Some(self.meter.format()))?;
+                continue;
+            }
 
             if calls.is_empty() {
                 if self.web.active_count() > 0 && let Some(n) = sleep_until_next_result(&mut self.web).await {
@@ -588,8 +655,13 @@ impl Companion {
                     continue;
                 }
                 if self.headless {
-                    if !out_items.is_empty() && resp.incomplete_reason.as_deref() != Some("max_output_tokens") {
+                    parse_errs += 1;
+                    if parse_errs > 5 {
+                        return Err(anyhow!("Companion exceeded empty/no-tool-call retry limit in headless mode"));
+                    }
+                    if !out_items.is_empty() {
                         self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
+                        self.transcript.sync_meter(&mut self.meter);
                     }
                     self.transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Call `commit_probe_plan` (or `dispatch_direct_executor`).", Some(self.meter.format()))?;
                     continue;
@@ -598,27 +670,39 @@ impl Companion {
                 let reply = if !cleaned.is_empty() { Some(cleaned) }
                     else if outcome.plan_committed.is_some() || outcome.dispatched_plan_summary.is_some() || outcome.fast_path_summary.is_some() { Some("Got it — builders are on it.".into()) }
                     else { None };
-                if let Some(r) = &reply { self.transcript.extend_assistant_output(vec![ResponseItem::assistant(r)], "companion", &eff_model)?; }
+                if let Some(r) = &reply {
+                    self.transcript.extend_assistant_output(vec![ResponseItem::assistant(r)], "companion", &eff_model)?;
+                    self.transcript.sync_meter(&mut self.meter);
+                }
                 outcome.reply = reply;
                 return Ok(outcome);
             }
+            parse_errs = 0;
 
-            let (ask_calls, non_ask): (Vec<_>, Vec<_>) = if self.headless {
+            let (ask_calls, mut non_ask): (Vec<_>, Vec<_>) = if self.headless {
                 (Vec::new(), calls)
             } else {
                 calls.into_iter().partition(|(_, n, _)| n == "ask_question")
             };
+            non_ask.sort_by_key(|(_, n, _)| if n == "mark_prunable" { 0u8 } else { 1u8 });
             let ask_call = ask_calls.first().cloned();
             let extra_asks: Vec<(String, String, String)> = ask_calls.into_iter().skip(1).collect();
 
             if non_ask.is_empty() && extra_asks.is_empty() && let Some((ask_cid, _, ask_raw)) = &ask_call {
                 let gctx = self.build_guard_ctx();
-                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(ask_raw).unwrap_or_else(|_| json!({}))).await;
-                if !gv.passed {
+                let (passed, feedback) = self.check_ask_question(&gctx, ask_raw).await;
+                if !passed {
                     self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
-                    self.transcript.push(ResponseItem::function_call_output(ask_cid, format!("{}\n{}", gv.feedback, self.meter.format())))?;
+                    self.transcript.sync_meter(&mut self.meter);
+                    self.transcript.push(ResponseItem::function_call_output(ask_cid, format!("{feedback}\n{}", self.meter.format())))?;
+                    let mut ask_redir = None;
+                    if let Some(msg) = breaker.track_rejection("ask_question", ask_raw, &mut ask_redir) {
+                        return Err(anyhow!("Companion {msg}"));
+                    }
+                    flush_breaker_redirect(ask_redir, &mut self.transcript, &mut self.meter)?;
                     continue;
                 }
+                breaker.record_progress();
                 if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
                 let even_idx = self.ask_call_index;
                 let (call_id1, parsed_draft, out_items1) = decode_ask_response(&resp).unwrap_or_else(|| (ask_cid.clone(), parse_ask_args(ask_raw), out_items));
@@ -627,11 +711,23 @@ impl Companion {
             }
 
             self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
+            self.transcript.sync_meter(&mut self.meter);
             close_skipped_calls(&extra_asks, "only one ask_question may be active at a time", &mut self.transcript)?;
             let close_pending = |rem_non_ask: &[(String, String, String)], ask: Option<&(String, String, String)>, reason: &str, tx: &mut Transcript| -> Result<()> {
                 close_skipped_calls(rem_non_ask, reason, tx)?;
                 if let Some(a) = ask { close_skipped_calls(std::slice::from_ref(a), reason, tx)?; }
                 Ok(())
+            };
+            let reject_call = |tx: &mut Transcript, meter: &mut ResourceMeter, brk: &mut RejectedCallBreaker,
+                               redir: &mut Option<String>, cid: &str, name: &str, raw_args: &str, msg: &str,
+                               rem_non_ask: &[(String, String, String)], ask: Option<&(String, String, String)>| -> Result<Option<String>> {
+                tx.sync_meter(meter);
+                tx.push(ResponseItem::function_call_output(cid, format!("{msg}\n{}", meter.format())))?;
+                if let Some(abort_msg) = brk.track_rejection(name, raw_args, redir) {
+                    close_pending(rem_non_ask, ask, &abort_msg, tx)?;
+                    return Ok(Some(abort_msg));
+                }
+                Ok(None)
             };
             let only_async = non_ask.iter().all(|(_, n, _)| is_web_research_tool(n) || is_schedule_tool(n));
             let (mut async_dispatched, mut idx, mut pending_redirect) = (false, 0usize, None::<String>);
@@ -639,14 +735,21 @@ impl Companion {
             while idx < non_ask.len() {
                 let gctx = self.build_guard_ctx();
                 if non_ask[idx].1 == "bash" {
-                    let col = collect_bash_batch(&non_ask, &mut idx, self.llm.as_ref(), None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget)?;
+                    let col = match collect_bash_batch(&non_ask, &mut idx, self.llm.as_ref(), None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget) {
+                        Ok(c) => c,
+                        Err(e) => { let _ = close_pending(&non_ask[idx..], ask_call.as_ref(), &format!("aborted on error: {e}"), &mut self.transcript); return Err(e); }
+                    };
                     if let Some(msg) = col.aborted { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
                     if !col.batch.is_empty() {
                         let res = drv.exec_guarded_bash_batch(GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, &mut self.receipt, &col.batch).await;
-                        if let Some(msg) = record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget, |_, r, o| {
+                        match record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget, |_, r, o| {
                             if let Some(rr) = r { on_event(PlanEvent::BashExecuted { command: rr.command.clone(), exit_code: rr.exit_code, timed_out: rr.timed_out }); }
                             o
-                        })? { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
+                        }) {
+                            Ok(Some(msg)) => { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
+                            Ok(None) => {}
+                            Err(e) => { let _ = close_pending(&non_ask[idx..], ask_call.as_ref(), &format!("aborted on error: {e}"), &mut self.transcript); return Err(e); }
+                        }
                     }
                     continue;
                 }
@@ -656,35 +759,63 @@ impl Companion {
                     GuardAgent::Companion, &self.config, self.llm.as_ref(), &gctx, cid, name, raw_args,
                     None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect,
                     Some(&mut self.web), Some(&mut self.sched), &mut self.transcript, &mut self.meter,
-                ).await? {
-                    CommonToolOutcome::Aborted(msg) => { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
-                    CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
-                    CommonToolOutcome::NotHandled => {}
+                ).await {
+                    Ok(CommonToolOutcome::Aborted(msg)) => { close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?; return Err(anyhow!("Companion {msg}")); }
+                    Ok(CommonToolOutcome::Handled { async_dispatched: d }) => { async_dispatched |= d; continue; }
+                    Ok(CommonToolOutcome::NotHandled) => {}
+                    Err(e) => { let _ = close_pending(&non_ask[idx..], ask_call.as_ref(), &format!("aborted on error: {e}"), &mut self.transcript); return Err(e); }
                 }
                 match name.as_str() {
                     "ask_project_fact" => {
                         let (ok, ans) = self.run_ask_project_fact(&gctx, raw_args).await;
-                        self.transcript.sync_meter(&mut self.meter);
-                        if ok { self.transcript.push_tagged_tool_output(cid, &ans, Some(&self.meter))?; }
-                        else { self.transcript.push(ResponseItem::function_call_output(cid, format!("{ans}\n{}", self.meter.format())))?; }
+                        if ok {
+                            breaker.record_progress();
+                            self.transcript.sync_meter(&mut self.meter);
+                            self.transcript.push_tagged_tool_output(cid, &ans, Some(&self.meter))?;
+                        } else if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &ans, &non_ask[idx..], ask_call.as_ref())? {
+                            return Err(anyhow!("Companion {msg}"));
+                        }
                     }
                     "manage_extension" => {
-                        let (_, out) = self.run_manage_extension(&gctx, raw_args, user_message).await;
-                        self.transcript.push(ResponseItem::function_call_output(cid, format!("{out}\n{}", self.meter.format())))?;
+                        let (ok, out) = self.run_manage_extension(&gctx, raw_args, user_message).await;
+                        if ok {
+                            breaker.record_progress();
+                            self.transcript.sync_meter(&mut self.meter);
+                            self.transcript.push(ResponseItem::function_call_output(cid, format!("{out}\n{}", self.meter.format())))?;
+                        } else if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &out, &non_ask[idx..], ask_call.as_ref())? {
+                            return Err(anyhow!("Companion {msg}"));
+                        }
                     }
                     "dispatch_direct_executor" => {
-                        let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
+                        let v = match parse_object_args(raw_args) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let fb = record_stage1_block(self.llm.as_ref(), GuardAgent::Companion, name, "invalid_json", format!("Blocked [invalid_json]: {e}"), "").feedback;
+                                if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &fb, &non_ask[idx..], ask_call.as_ref())? {
+                                    return Err(anyhow!("Companion {msg}"));
+                                }
+                                continue;
+                            }
+                        };
                         let existing_n = snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()).len();
                         let gv = guard_dispatch_direct_executor(&self.config, self.llm.as_ref(), &gctx, existing_n, &v).await;
-                        if !gv.passed { self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?; continue; }
+                        if !gv.passed {
+                            if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &gv.feedback, &non_ask[idx..], ask_call.as_ref())? {
+                                return Err(anyhow!("Companion {msg}"));
+                            }
+                            continue;
+                        }
                         let Ok(args) = DispatchDirectArgs::from_wire_value(&v) else {
-                            self.transcript.push(ResponseItem::function_call_output(cid, format!("Invalid tool args for dispatch_direct_executor.\n{}", self.meter.format())))?;
+                            if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, "Invalid tool args for dispatch_direct_executor.", &non_ask[idx..], ask_call.as_ref())? {
+                                return Err(anyhow!("Companion {msg}"));
+                            }
                             continue;
                         };
                         on_event(PlanEvent::FastPathStarted { summary: args.summary.clone() });
                         let user_req = self.latest_user_request_block();
                         match FastPathSession::start(self.config.clone(), Arc::clone(&self.llm), self.approver.clone(), &args.packet, user_req).await {
                             Ok((_s, FastPathOutcome::CleanPass { summary: es, probes })) => {
+                                breaker.record_progress();
                                 let msg = format!("FAST PATH COMPLETE (0 regressions): {} ({es})", args.summary);
                                 if self.record_fast_path_pass(cid, msg, probes, &mut outcome, on_event)? {
                                     close_pending(&non_ask[idx..], ask_call.as_ref(), "fast-path completed", &mut self.transcript)?;
@@ -692,60 +823,116 @@ impl Companion {
                                 }
                             }
                             Ok((s, FastPathOutcome::Regressions { blackbox_report, failing_probes })) => {
+                                breaker.record_progress();
                                 on_event(PlanEvent::FastPathReviewing { failing_count: failing_probes.len().max(1) });
                                 fast_sess = Some(s);
+                                self.transcript.sync_meter(&mut self.meter);
                                 self.transcript.push(ResponseItem::function_call_output(cid, format!("{blackbox_report}\n{}", self.meter.format())))?;
                             }
-                            Err(e) => self.transcript.push(ResponseItem::function_call_output(cid, format!("FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.\n{}", self.meter.format())))?,
+                            Err(e) => {
+                                let err_msg = format!("FAST PATH UNAVAILABLE: {e}\nUse `commit_probe_plan` instead.");
+                                if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &err_msg, &non_ask[idx..], ask_call.as_ref())? {
+                                    return Err(anyhow!("Companion {msg}"));
+                                }
+                            }
                         }
                     }
                     "review_direct_executor_failures" => {
-                        let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
+                        let v = match parse_object_args(raw_args) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let fb = record_stage1_block(self.llm.as_ref(), GuardAgent::Companion, name, "invalid_json", format!("Blocked [invalid_json]: {e}"), "").feedback;
+                                if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &fb, &non_ask[idx..], ask_call.as_ref())? {
+                                    return Err(anyhow!("Companion {msg}"));
+                                }
+                                continue;
+                            }
+                        };
                         let gv = guard_review_direct_failures(&self.config, self.llm.as_ref(), &gctx, &v).await;
-                        if !gv.passed { self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?; continue; }
+                        if !gv.passed {
+                            if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &gv.feedback, &non_ask[idx..], ask_call.as_ref())? {
+                                return Err(anyhow!("Companion {msg}"));
+                            }
+                            continue;
+                        }
                         let Ok(args) = ReviewDirectArgs::from_wire_value(&v) else {
-                            self.transcript.push(ResponseItem::function_call_output(cid, format!("Invalid tool args for review_direct_executor_failures.\n{}", self.meter.format())))?;
+                            if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, "Invalid tool args for review_direct_executor_failures.", &non_ask[idx..], ask_call.as_ref())? {
+                                return Err(anyhow!("Companion {msg}"));
+                            }
                             continue;
                         };
                         if args.abort_to_full_spec {
+                            breaker.record_progress();
                             fast_sess = None;
+                            self.transcript.sync_meter(&mut self.meter);
                             self.transcript.push(ResponseItem::function_call_output(cid, format!("Fast-path branch discarded. Call `commit_probe_plan`.\n{}", self.meter.format())))?;
                             continue;
                         }
                         let Some(fs_sess) = fast_sess.as_mut() else {
-                            self.transcript.push(ResponseItem::function_call_output(cid, format!("No active fast-path session; call `dispatch_direct_executor` or `commit_probe_plan`.\n{}", self.meter.format())))?;
+                            if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, "No active fast-path session; call `dispatch_direct_executor` or `commit_probe_plan`.", &non_ask[idx..], ask_call.as_ref())? {
+                                return Err(anyhow!("Companion {msg}"));
+                            }
                             continue;
                         };
                         match fs_sess.apply_review(args.accept_update_probes, args.reject_feedback.as_deref()).await {
                             Ok(FastPathOutcome::CleanPass { summary: es, probes }) => {
+                                breaker.record_progress();
                                 drop(fast_sess.take());
                                 if self.record_fast_path_pass(cid, format!("FAST PATH COMPLETE after review (0 regressions): {es}"), probes, &mut outcome, on_event)? {
                                     close_pending(&non_ask[idx..], ask_call.as_ref(), "fast-path review completed", &mut self.transcript)?;
                                     return Ok(outcome);
                                 }
                             }
-                            Ok(FastPathOutcome::Regressions { blackbox_report, .. }) => self.transcript.push(ResponseItem::function_call_output(cid, format!("{blackbox_report}\n{}", self.meter.format())))?,
+                            Ok(FastPathOutcome::Regressions { blackbox_report, .. }) => {
+                                breaker.record_progress();
+                                self.transcript.sync_meter(&mut self.meter);
+                                self.transcript.push(ResponseItem::function_call_output(cid, format!("{blackbox_report}\n{}", self.meter.format())))?;
+                            }
                             Err(e) => {
                                 fast_sess = None;
-                                self.transcript.push(ResponseItem::function_call_output(cid, format!("FAST PATH REVIEW ERROR (branch discarded): {e}\nFall back to `commit_probe_plan`.\n{}", self.meter.format())))?;
+                                let err_msg = format!("FAST PATH REVIEW ERROR (branch discarded): {e}\nFall back to `commit_probe_plan`.");
+                                if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &err_msg, &non_ask[idx..], ask_call.as_ref())? {
+                                    return Err(anyhow!("Companion {msg}"));
+                                }
                             }
                         }
                     }
                     "commit_probe_plan" => {
-                        let v = extract_json_value(raw_args).unwrap_or_else(|_| json!({}));
+                        let v = match parse_object_args(raw_args) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let fb = record_stage1_block(self.llm.as_ref(), GuardAgent::Companion, name, "invalid_json", format!("Blocked [invalid_json]: {e}"), "").feedback;
+                                if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &fb, &non_ask[idx..], ask_call.as_ref())? {
+                                    return Err(anyhow!("Companion {msg}"));
+                                }
+                                continue;
+                            }
+                        };
                         let gv = guard_commit_probe_plan(&self.config, self.llm.as_ref(), &gctx, &v).await;
-                        if !gv.passed { self.transcript.push(ResponseItem::function_call_output(cid, format!("{}\n{}", gv.feedback, self.meter.format())))?; continue; }
+                        if !gv.passed {
+                            if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &gv.feedback, &non_ask[idx..], ask_call.as_ref())? {
+                                return Err(anyhow!("Companion {msg}"));
+                            }
+                            continue;
+                        }
                         let Ok(args) = CommitProbePlanArgs::from_wire_value(&v) else {
-                            self.transcript.push(ResponseItem::function_call_output(cid, format!("Invalid tool args for commit_probe_plan.\n{}", self.meter.format())))?;
+                            if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, "Invalid tool args for commit_probe_plan.", &non_ask[idx..], ask_call.as_ref())? {
+                                return Err(anyhow!("Companion {msg}"));
+                            }
                             continue;
                         };
                         fast_sess = None;
                         let user_req = self.latest_user_request_block();
                         if args.upsert_probes.is_empty() {
                             let _ = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), Vec::new(), &args.remove_probes, user_req);
-                            let (fb, ok, existing) = validate_probes_dir(&self.config, step == max_steps, on_event).await?;
-                            self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} {fb}\n{}", self.meter.format())))?;
+                            let (fb, ok, existing) = match validate_probes_dir(&self.config, step == max_steps, on_event).await {
+                                Ok(r) => r,
+                                Err(e) => { let _ = close_pending(&non_ask[idx..], ask_call.as_ref(), &format!("aborted on error: {e}"), &mut self.transcript); return Err(e); }
+                            };
                             if ok {
+                                breaker.record_progress();
+                                self.transcript.sync_meter(&mut self.meter);
+                                self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} {fb}\n{}", self.meter.format())))?;
                                 let probes = existing.unwrap_or_default();
                                 let count = probes.len();
                                 outcome.plan_committed = Some(PlanCommitOutcome { summary: args.summary.clone(), probes });
@@ -754,6 +941,11 @@ impl Companion {
                                     close_pending(&non_ask[idx..], ask_call.as_ref(), "probe plan committed", &mut self.transcript)?;
                                     return Ok(outcome);
                                 }
+                            } else {
+                                let out_msg = format!("{PLAN_TOOL_PREFIX} {fb}");
+                                if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &out_msg, &non_ask[idx..], ask_call.as_ref())? {
+                                    return Err(anyhow!("Companion {msg}"));
+                                }
                             }
                             continue;
                         }
@@ -761,19 +953,23 @@ impl Companion {
                         on_event(PlanEvent::HardeningStarted { probes: planned_names.clone() });
                         let waiters = self.active_hub.apply_plan(self.config.clone(), Arc::clone(&self.llm), args.upsert_probes, &args.remove_probes, user_req);
                         if let Some(cb) = &on_plan {
+                            breaker.record_progress();
                             let n = planned_names.len();
                             cb(DispatchedPlan { summary: args.summary.clone(), probe_names: planned_names, waiters, hub: Arc::clone(&self.active_hub) });
                             outcome.dispatched_plan_summary = Some(args.summary);
+                            self.transcript.sync_meter(&mut self.meter);
                             self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} ok ({n} Specifier-Exploiter loop(s) dispatched){}", gv.advisory_suffix())))?;
                             continue;
                         }
                         match ProbeHub::wait_ready(waiters).await {
                             Ok(authored) => {
+                                breaker.record_progress();
                                 reconcile_ledger_locked(&self.config);
                                 let (p2, c2, sandbox) = (self.config.probes_dir(), self.config.cache_dir.join("probe_bins"), self.config.sandbox_enabled);
                                 let all = tokio::task::spawn_blocking(move || discover_probes_in_dir_caged(&p2, &c2, sandbox)).await.ok().and_then(Result::ok).unwrap_or(authored);
                                 self.last_probe_snapshot = Some(snapshot_probes_compact(&self.config.probes_dir(), &self.config.ledger_path()));
                                 let count = all.len();
+                                self.transcript.sync_meter(&mut self.meter);
                                 self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} ok ({count} Probe(s) compiled; Specifier-Exploiter loop active)\n{}", self.meter.format())))?;
                                 outcome.plan_committed = Some(PlanCommitOutcome { summary: args.summary.clone(), probes: all });
                                 if self.headless {
@@ -787,27 +983,42 @@ impl Companion {
                                 on_event(PlanEvent::ValidationFailed { errors: vec![e.to_string()] });
                                 if author_failures >= MAX_PROBE_AUTHOR_RETRIES {
                                     let msg = format!("PROBE AUTHORING FAILED after {author_failures} attempts: {e}");
+                                    self.transcript.sync_meter(&mut self.meter);
                                     self.transcript.push(ResponseItem::function_call_output(cid, format!("{msg}\n{}", self.meter.format())))?;
                                     close_pending(&non_ask[idx..], ask_call.as_ref(), &msg, &mut self.transcript)?;
                                     return Err(anyhow!(msg));
                                 }
-                                self.transcript.push(ResponseItem::function_call_output(cid, format!("PROBE AUTHORING FAILED (attempt {author_failures}/{MAX_PROBE_AUTHOR_RETRIES}): {e}\nFix the plan and call `commit_probe_plan` again.\n{}", self.meter.format())))?;
+                                let err_msg = format!("PROBE AUTHORING FAILED (attempt {author_failures}/{MAX_PROBE_AUTHOR_RETRIES}): {e}\nFix the plan and call `commit_probe_plan` again.");
+                                if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, name, raw_args, &err_msg, &non_ask[idx..], ask_call.as_ref())? {
+                                    return Err(anyhow!("Companion {msg}"));
+                                }
                             }
                         }
                     }
-                    other => self.transcript.push(ResponseItem::function_call_output(cid, format!("Unknown tool `{other}`.\n{}", self.meter.format())))?,
+                    other => {
+                        let unknown_msg = format!("Unknown tool `{other}`.");
+                        if let Some(msg) = reject_call(&mut self.transcript, &mut self.meter, &mut breaker, &mut pending_redirect, cid, other, raw_args, &unknown_msg, &non_ask[idx..], ask_call.as_ref())? {
+                            return Err(anyhow!("Companion {msg}"));
+                        }
+                    }
                 }
             }
             flush_breaker_redirect(pending_redirect, &mut self.transcript, &mut self.meter)?;
 
             if let Some((ask_cid, _, ask_raw)) = ask_call {
                 let gctx = self.build_guard_ctx();
-                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(&ask_raw).unwrap_or_else(|_| json!({}))).await;
-                if !gv.passed {
+                let (passed, feedback) = self.check_ask_question(&gctx, &ask_raw).await;
+                if !passed {
                     self.transcript.sync_meter(&mut self.meter);
-                    self.transcript.push(ResponseItem::function_call_output(ask_cid, format!("{}\n{}", gv.feedback, self.meter.format())))?;
+                    self.transcript.push(ResponseItem::function_call_output(ask_cid, format!("{feedback}\n{}", self.meter.format())))?;
+                    let mut ask_redir = None;
+                    if let Some(msg) = breaker.track_rejection("ask_question", &ask_raw, &mut ask_redir) {
+                        return Err(anyhow!("Companion {msg}"));
+                    }
+                    flush_breaker_redirect(ask_redir, &mut self.transcript, &mut self.meter)?;
                     continue;
                 }
+                breaker.record_progress();
                 if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
                 let even_idx = self.ask_call_index;
                 outcome.question = Some(self.complete_ask_question_two_beat(ask_cid, parse_ask_args(&ask_raw), Vec::new(), even_idx, &instructions, &tools, self.context_limit, &sid).await?);
@@ -826,6 +1037,7 @@ impl Companion {
                 "I finished checking that—let me know what you'd like to do next.".to_string()
             };
             self.transcript.extend_assistant_output(vec![ResponseItem::assistant(&fallback)], "companion", &model)?;
+            self.transcript.sync_meter(&mut self.meter);
             outcome.reply = Some(fallback);
         }
         Ok(outcome)
@@ -837,6 +1049,7 @@ impl Companion {
     ) -> Result<bool> {
         let count = probes.len();
         self.fast_path_done = Some(msg.clone());
+        self.transcript.sync_meter(&mut self.meter);
         self.transcript.push(ResponseItem::function_call_output(cid, format!("{PLAN_TOOL_PREFIX} {msg}\n{}", self.meter.format())))?;
         outcome.fast_path_summary = Some(msg.clone());
         outcome.plan_committed = Some(PlanCommitOutcome { summary: msg.clone(), probes });
@@ -855,23 +1068,35 @@ impl Companion {
         } else { None };
         let comp_model = self.config.companion_model.clone();
         let final_reply = if let Some(pred) = &clone_prediction {
-            self.transcript.extend_assistant_output(out_items1, "companion", &comp_model)?;
+            self.transcript.extend_assistant_output(out_items1.clone(), "companion", &comp_model)?;
+            close_other_function_calls(&out_items1, &call_id1, "deferred while refining clarifying question", &mut self.transcript)?;
             self.transcript.push(ResponseItem::function_call_output(&call_id1, format!("{CLONE_TOOL_PREFIX}{even_idx}]: {pred}")))?;
+            self.transcript.sync_meter(&mut self.meter);
             self.ask_call_index += 1;
             let odd_idx = self.ask_call_index;
             let input2 = self.build_input_window(instructions, budget);
+            let pre_raw_est2 = self.sent_window_raw_tokens(&input2);
             let refined = match self.llm.respond(
                 ResponseRequest::new(&self.config.companion_model, &input2).with_instructions(instructions).with_tools(tools, ToolChoice::Auto).with_session_id(sid),
             ).await {
                 Ok(r2) => {
+                    self.meter.record_api_usage(pre_raw_est2, r2.input_tokens);
+                    self.meter.add_cost(r2.cost_usd);
+                    self.meter.add_cached_tokens(r2.cached_tokens);
                     let eff2 = r2.effective_model(&comp_model);
-                    if let Some((cid2, args2, out2)) = decode_ask_response(&r2) {
-                        self.transcript.extend_assistant_output(out2, "companion", &eff2)?;
+                    let (_, calls2) = normalize_tool_calls(&r2);
+                    let r2_truncated = r2.incomplete_reason.is_some()
+                        && (calls2.is_empty() || calls2.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
+                    if !r2_truncated && let Some((cid2, args2, out2)) = decode_ask_response(&r2) {
+                        self.transcript.extend_assistant_output(out2.clone(), "companion", &eff2)?;
+                        close_other_function_calls(&out2, &cid2, "only one ask_question may be active at a time", &mut self.transcript)?;
+                        self.transcript.sync_meter(&mut self.meter);
                         self.pending_call_id = Some(cid2);
                         args2
                     } else {
                         let fid = format!("ask_{odd_idx}");
                         self.transcript.extend_assistant_output(vec![ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default())], "companion", &comp_model)?;
+                        self.transcript.sync_meter(&mut self.meter);
                         self.pending_call_id = Some(fid);
                         parsed_draft
                     }
@@ -879,6 +1104,7 @@ impl Companion {
                 Err(_) => {
                     let fid = format!("ask_{odd_idx}");
                     self.transcript.extend_assistant_output(vec![ResponseItem::function_call(&fid, "ask_question", serde_json::to_string(&parsed_draft).unwrap_or_default())], "companion", &comp_model)?;
+                    self.transcript.sync_meter(&mut self.meter);
                     self.pending_call_id = Some(fid);
                     parsed_draft
                 }
@@ -886,7 +1112,9 @@ impl Companion {
             self.ask_call_index += 1;
             refined
         } else {
-            self.transcript.extend_assistant_output(out_items1, "companion", &comp_model)?;
+            self.transcript.extend_assistant_output(out_items1.clone(), "companion", &comp_model)?;
+            close_other_function_calls(&out_items1, &call_id1, "only one ask_question may be active at a time", &mut self.transcript)?;
+            self.transcript.sync_meter(&mut self.meter);
             self.pending_call_id = Some(call_id1);
             self.ask_call_index += 2;
             parsed_draft
@@ -903,44 +1131,93 @@ impl Companion {
         if !self.ask_call_index.is_multiple_of(2) { self.ask_call_index += 1; }
         let even_idx = self.ask_call_index;
         let max_rounds = effective_step_limit(self.config.max_specifier_turns);
+        let (mut breaker, mut parse_errs) = (RejectedCallBreaker::default(), 0usize);
         for round in 0..max_rounds {
             let input = self.build_input_window(&instructions, self.context_limit);
+            let pre_raw_est = self.sent_window_raw_tokens(&input);
             let resp = self.llm.respond(ResponseRequest::new(&self.config.companion_model, &input).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&sid)).await?;
-            let side_calls: Vec<(String, String, String)> = resp.function_calls().into_iter()
-                .filter(|(_, n, _)| matches!(*n, "ask_project_fact" | "manage_extension" | "schedule"))
-                .map(|(id, n, a)| (id.to_string(), n.to_string(), a.to_string())).collect();
-            if !side_calls.is_empty() && round + 1 < max_rounds {
-                let eff = resp.effective_model(&self.config.companion_model);
-                let out_items: Vec<ResponseItem> = resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned().collect();
-                self.transcript.extend_assistant_output(out_items, "companion", &eff)?;
-                for (cid, name, raw_args) in side_calls {
-                    let gctx = self.build_guard_ctx();
-                    let out = if is_schedule_tool(&name) {
-                        let v = extract_json_value(&raw_args).unwrap_or_else(|_| json!({}));
-                        let gv = guard_schedule(GuardAgent::Companion, self.llm.as_ref(), &v);
-                        if gv.passed { self.sched.handle_tool_call(&raw_args) } else { gv.feedback }
-                    } else if name == "manage_extension" {
-                        self.run_manage_extension(&gctx, &raw_args, &raw_args).await.1
-                    } else {
-                        self.run_ask_project_fact(&gctx, &raw_args).await.1
-                    };
-                    self.transcript.push_tagged_tool_output(&cid, &out, Some(&self.meter))?;
+            self.meter.record_api_usage(pre_raw_est, resp.input_tokens);
+            self.meter.add_cost(resp.cost_usd);
+            self.meter.add_cached_tokens(resp.cached_tokens);
+            let eff = resp.effective_model(&self.config.companion_model);
+            let (norm_items, calls) = normalize_tool_calls(&resp);
+            let truncated_calls = resp.incomplete_reason.is_some()
+                && (calls.is_empty() || calls.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
+            if truncated_calls {
+                parse_errs += 1;
+                if parse_errs > 5 {
+                    return Err(anyhow!("Companion exceeded truncated/empty response retry limit in draft_next_question"));
                 }
+                self.transcript.sync_meter(&mut self.meter);
+                self.transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Previous response was truncated mid-output; keep reasoning concise and call `ask_question` now.", Some(self.meter.format()))?;
+                continue;
+            }
+            let (side_calls, other_calls): (Vec<_>, Vec<_>) = calls.iter().cloned()
+                .partition(|(_, n, _)| matches!(n.as_str(), "ask_project_fact" | "manage_extension" | "schedule"));
+            if !side_calls.is_empty() && round + 1 < max_rounds {
+                parse_errs = 0;
+                let out_items: Vec<ResponseItem> = norm_items.into_iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).collect();
+                self.transcript.extend_assistant_output(out_items, "companion", &eff)?;
+                self.transcript.sync_meter(&mut self.meter);
+                let mut pending_redirect = None;
+                for (i, (cid, name, raw_args)) in side_calls.iter().enumerate() {
+                    let gctx = self.build_guard_ctx();
+                    let (ok, out) = if is_schedule_tool(name) {
+                        match parse_object_args(raw_args) {
+                            Ok(v) => {
+                                let gv = guard_schedule(GuardAgent::Companion, self.llm.as_ref(), &v);
+                                if gv.passed { (true, self.sched.handle_tool_call(raw_args)) } else { (false, gv.feedback) }
+                            }
+                            Err(e) => (false, record_stage1_block(self.llm.as_ref(), GuardAgent::Companion, name, "invalid_json", format!("Blocked [invalid_json]: {e}"), "").feedback),
+                        }
+                    } else if name == "manage_extension" {
+                        self.run_manage_extension(&gctx, raw_args, raw_args).await
+                    } else {
+                        self.run_ask_project_fact(&gctx, raw_args).await
+                    };
+                    self.transcript.sync_meter(&mut self.meter);
+                    self.transcript.push_tagged_tool_output(cid, &out, Some(&self.meter))?;
+                    if ok {
+                        breaker.record_progress();
+                    } else if let Some(msg) = breaker.track_rejection(name, raw_args, &mut pending_redirect) {
+                        close_skipped_calls(&side_calls[(i + 1)..], &msg, &mut self.transcript)?;
+                        close_skipped_calls(&other_calls, &msg, &mut self.transcript)?;
+                        return Err(anyhow!("Companion {msg}"));
+                    }
+                }
+                close_skipped_calls(&other_calls, "deferred while resolving side lookup; re-issue `ask_question` after reading results", &mut self.transcript)?;
+                flush_breaker_redirect(pending_redirect, &mut self.transcript, &mut self.meter)?;
                 continue;
             }
             if let Some((qcid, parsed_draft, out_items1)) = decode_ask_response(&resp) {
-                let raw_q = resp.function_calls().into_iter().find(|(id, n, _)| *id == qcid && *n == "ask_question").map(|(_, _, a)| a).unwrap_or("{}");
+                parse_errs = 0;
+                let raw_q = calls.iter().find(|(id, n, _)| id == &qcid && n == "ask_question").map(|(_, _, a)| a.as_str()).unwrap_or("{}");
                 let gctx = self.build_guard_ctx();
-                let gv = guard_ask_question(&self.config, self.llm.as_ref(), &gctx, &extract_json_value(raw_q).unwrap_or_else(|_| json!({}))).await;
-                if !gv.passed && round + 1 < max_rounds {
-                    let eff = resp.effective_model(&self.config.companion_model);
-                    self.transcript.extend_assistant_output(out_items1, "companion", &eff)?;
-                    self.transcript.push_tagged_tool_output(&qcid, &gv.feedback, Some(&self.meter))?;
+                let (passed, feedback) = self.check_ask_question(&gctx, raw_q).await;
+                if !passed {
+                    self.transcript.extend_assistant_output(out_items1.clone(), "companion", &eff)?;
+                    self.transcript.sync_meter(&mut self.meter);
+                    self.transcript.push_tagged_tool_output(&qcid, &feedback, Some(&self.meter))?;
+                    close_other_function_calls(&out_items1, &qcid, "ask_question was blocked by guard", &mut self.transcript)?;
+                    let mut pending_redirect = None;
+                    if let Some(msg) = breaker.track_rejection("ask_question", raw_q, &mut pending_redirect) {
+                        return Err(anyhow!("Companion {msg}"));
+                    }
+                    flush_breaker_redirect(pending_redirect, &mut self.transcript, &mut self.meter)?;
+                    if round + 1 >= max_rounds {
+                        return Err(anyhow!("Companion `ask_question` was blocked by guard on final round: {feedback}"));
+                    }
                     continue;
                 }
+                breaker.record_progress();
                 return self.complete_ask_question_two_beat(qcid, parsed_draft, out_items1, even_idx, &instructions, &tools, self.context_limit, &sid).await;
             }
+            parse_errs += 1;
+            if parse_errs > 5 {
+                return Err(anyhow!("Companion did not emit an `ask_question` tool call after {parse_errs} empty/invalid rounds"));
+            }
             if round + 1 < max_rounds {
+                self.transcript.sync_meter(&mut self.meter);
                 self.transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Call `ask_question` with a concrete question, options, note_prompt, and reason.", Some(self.meter.format()))?;
             }
         }
@@ -967,7 +1244,11 @@ impl Companion {
         let user_turn_msg = format!("{USER_ANSWER_PREFIX}{response}{think_part}");
         let ans_now = now_unix_ms();
         if let Some(call_id) = self.pending_call_id.take() {
-            if matches!(self.transcript.items.last(), Some(ResponseItem::FunctionCall { call_id: l, .. }) if l == &call_id) {
+            let has_output = self.transcript.items.iter().any(|it| matches!(it, ResponseItem::FunctionCallOutput { call_id: c, .. } if c == &call_id));
+            let trailing_tool_turn = self.transcript.items.iter().rev()
+                .take_while(|it| matches!(it, ResponseItem::FunctionCall { .. } | ResponseItem::FunctionCallOutput { .. }))
+                .any(|it| matches!(it, ResponseItem::FunctionCall { call_id: c, .. } if c == &call_id));
+            if !has_output && trailing_tool_turn {
                 let env_str = render_envelope(Entity::User, EnvelopeEvent::UserAnswer, self.transcript.reply_channel(), &user_turn_msg, &EnvelopeMeta::default(), ans_now, ans_now);
                 self.transcript.push_with_meta(ResponseItem::function_call_output(call_id, env_str), Some(ItemMeta::message(Entity::User.meta_key(), ans_now, ans_now)))?;
             } else {
@@ -1017,9 +1298,10 @@ fn parse_ask_args(args_str: &str) -> AskQuestionArgs {
 }
 
 fn decode_ask_response(resp: &ModelResponse) -> Option<(String, AskQuestionArgs, Vec<ResponseItem>)> {
-    let (cid, _, args_str) = resp.function_calls().into_iter().find(|(_, n, _)| *n == "ask_question")?;
-    let preserved = resp.output.iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).cloned().collect();
-    Some((cid.to_string(), parse_ask_args(args_str), preserved))
+    let (norm_items, calls) = normalize_tool_calls(resp);
+    let (cid, _, args_str) = calls.into_iter().find(|(_, n, _)| n == "ask_question")?;
+    let preserved = norm_items.into_iter().filter(|it| matches!(it, ResponseItem::Reasoning { .. } | ResponseItem::FunctionCall { .. })).collect();
+    Some((cid, parse_ask_args(&args_str), preserved))
 }
 
 pub const MAX_HISTORY_RECORDS: usize = 500;

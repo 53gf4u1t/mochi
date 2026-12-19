@@ -240,7 +240,6 @@ async fn full_transcript_survives_prune_and_compaction_and_is_kernel_readonly() 
         let cfg = MochiConfig::for_workspace(&ws);
         let pol = SandboxPolicy::from_config(&cfg)
             .with_workspace_readonly(true)
-            .with_scratchpad_only_writes(true)
             .with_readonly_paths(vec![full_path.clone()]);
         let read_res = run_caged_command(
             &ws,

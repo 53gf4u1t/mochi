@@ -24,7 +24,7 @@ const PROVIDER_SPECS: [ProviderSpec; 3] = [
     ProviderSpec { id: "openrouter", prefix: "openrouter:", label: "OpenRouter", env_var: "OPENROUTER_API_KEY", models: [DEFAULT_COMPANION_MODEL, DEFAULT_SPECIFIER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_RESEARCH_MODEL] },
     ProviderSpec { id: "freellmapi", prefix: "freellmapi:", label: "FreeLLMApi", env_var: "FREELLMAPI_API_KEY", models: [FREELLMAPI_MODEL; 5] },
 ];
-fn provider_spec(provider: &str) -> &'static ProviderSpec { PROVIDER_SPECS.iter().find(|s| provider.eq_ignore_ascii_case(s.id)).unwrap_or(&PROVIDER_SPECS[1]) }
+fn provider_spec(provider: &str) -> &'static ProviderSpec { let p = provider.trim(); PROVIDER_SPECS.iter().find(|s| p.eq_ignore_ascii_case(s.id)).unwrap_or(&PROVIDER_SPECS[1]) }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,7 +77,6 @@ pub fn bare_model_id(raw: &str) -> &str { let t = raw.trim(); PROVIDER_SPECS.ite
 pub fn parse_model_ref<'a>(raw: &'a str, fallback_provider: &'a str) -> (&'a str, &'a str) {
     let t = raw.trim();
     if let Some(pair) = PROVIDER_SPECS.iter().find_map(|s| t.strip_prefix(s.prefix).map(|r| (s.id, r))) { return pair; }
-    if t.contains('/') && !t.starts_with("opencode/") { return ("openrouter", t); }
     (normalize_provider(fallback_provider), t)
 }
 pub fn normalize_profile_name(raw: &str) -> Result<String, ConfigError> {
@@ -216,7 +215,11 @@ impl UserSettings {
     pub fn freellmapi_base_url(&self) -> String {
         let owned = trimmed_or_env(self.freellmapi_url.as_deref(), "FREELLMAPI_URL");
         let raw = owned.as_deref().unwrap_or(DEFAULT_FREELLMAPI_URL).trim_end_matches('/');
-        raw.strip_suffix("/v1").unwrap_or(raw).to_string()
+        let base = ["/v1/responses", "/v1/chat/completions", "/v1/decisions", "/v1"]
+            .iter()
+            .find_map(|suf| raw.strip_suffix(suf))
+            .unwrap_or(raw);
+        base.trim_end_matches('/').to_string()
     }
     pub fn freellmapi_responses_endpoint(&self) -> String { format!("{}/v1/responses", self.freellmapi_base_url()) } pub fn freellmapi_search_endpoint(&self) -> String { format!("{}/v1/search", self.freellmapi_base_url()) }
     pub fn responses_endpoint_for(&self, p: &str) -> String {
@@ -232,7 +235,19 @@ impl UserSettings {
         match role { ModelRole::Companion => self.companion_model = model_ref, ModelRole::Specifier => self.specifier_model = model_ref, ModelRole::Executor => self.executor_model = model_ref, ModelRole::Decider => self.decider_model = model_ref, ModelRole::Research => self.research_model = model_ref, ModelRole::SystemEnhancer => self.enhancer_model = model_ref }
     }
     pub fn current_as_profile(&self) -> ModelProfile {
-        ModelProfile { companion_model: self.companion_model.clone(), specifier_model: self.specifier_model.clone(), executor_model: self.executor_model.clone(), decider_model: self.decider_model.clone(), decider_kind: self.decider_kind, research_model: self.research_model.clone(), enhancer_model: self.effective_enhancer_model().to_string() }
+        let norm = |m: &str| {
+            let (p, bare) = parse_model_ref(m, &self.provider);
+            format_model_ref(p, bare)
+        };
+        ModelProfile {
+            companion_model: norm(&self.companion_model),
+            specifier_model: norm(&self.specifier_model),
+            executor_model: norm(&self.executor_model),
+            decider_model: norm(&self.decider_model),
+            decider_kind: self.decider_kind,
+            research_model: norm(&self.research_model),
+            enhancer_model: norm(self.effective_enhancer_model()),
+        }
     }
     fn is_active_profile(&self, canon: &str) -> bool { self.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(canon)) }
     fn require_profile(&self, name: &str) -> Result<(String, ModelProfile), ConfigError> { self.resolve_profile(name).ok_or_else(|| ConfigError::Invalid(format!("unknown profile '{name}'"))) }

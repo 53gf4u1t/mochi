@@ -823,16 +823,18 @@ async fn pillar3_wait_ready_fail_fast_aborts_slow_sibling_immediately() -> Resul
         fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
     }
 
-    struct FailFastMock { slow_dropped: Arc<AtomicBool> }
+    struct FailFastMock { slow_started: Arc<tokio::sync::Notify>, slow_dropped: Arc<AtomicBool> }
     #[async_trait]
     impl LlmClient for FailFastMock {
         async fn respond(&self, req: ResponseRequest<'_>) -> Result<ModelResponse> {
             let sid = req.session_id.unwrap_or("");
             if sid.contains("slow_probe") {
                 let _flag = DropFlag(Arc::clone(&self.slow_dropped));
+                self.slow_started.notify_waiters();
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 anyhow::bail!("should have been aborted");
             }
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.slow_started.notified()).await;
             anyhow::bail!("immediate failure for fail_probe")
         }
     }
@@ -844,8 +846,9 @@ async fn pillar3_wait_ready_fail_fast_aborts_slow_sibling_immediately() -> Resul
     cfg.sandbox_enabled = false;
     cfg.max_hardening_rounds = 0;
 
+    let slow_started = Arc::new(tokio::sync::Notify::new());
     let slow_dropped = Arc::new(AtomicBool::new(false));
-    let llm: Arc<dyn LlmClient> = Arc::new(FailFastMock { slow_dropped: Arc::clone(&slow_dropped) });
+    let llm: Arc<dyn LlmClient> = Arc::new(FailFastMock { slow_started, slow_dropped: Arc::clone(&slow_dropped) });
     let hub = ProbeHub::new();
     let mk_item = |name: &str, obj: &str| ProbePlanItem {
         probe_name: name.into(),
@@ -1193,7 +1196,7 @@ async fn baseline_falsification_gate_rejects_missing_broken_and_simulator_adapte
     assert!(capture_baseline_rev(&ws).is_none(), "dirty git repo must return None so uncommitted files are preserved");
     let dirty_scratch = tmp.path().join("dirty_scratch");
     {
-        let guard = ExploitWorkspaceGuard::create_at_rev(&ws, &dirty_scratch, None)?;
+        let guard = ExploitWorkspaceGuard::create_from_baseline(&ws, &dirty_scratch, None, None)?;
         assert_eq!(fs::read_to_string(guard.workspace_dir().join("uncommitted.txt"))?.trim(), "local_wip");
     }
     fs::remove_file(ws.join("uncommitted.txt"))?;
@@ -1280,7 +1283,115 @@ async fn baseline_falsification_gate_rejects_missing_broken_and_simulator_adapte
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; fs::set_permissions(subj_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
     let subj_spec = load_rust_probe_caged(&subj_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
-    let subj_ver = verify_probe_baseline(&cfg, &subj_spec, &tmp.path().join("subj_base"), None).await?;
+    let subj_ver = verify_probe_baseline(&cfg, &subj_spec, &tmp.path().join("subj_base"), None, None).await?;
     assert!(subj_ver.protocol_ok && subj_ver.cleanup_ok && subj_ver.deterministic_total == 0 && !subj_ver.all_deterministic_passed, "pure subjective probe baseline must pass protocol check cleanly: {subj_ver:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn exploiter_runs_final_verification_pass_on_last_hardening_patch() -> Result<()> {
+    // B4: With max_hardening_rounds = 1, after Exploiter finds an exploit on v1 and Specifier
+    // patches to v2 (repairs == 1), Exploiter MUST still run its final read-only audit/finalize pass on v2!
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("answer.txt"), "0\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_id = Some("p_b4".into());
+    cfg.conversation_id = Some("c_b4".into());
+    cfg.max_hardening_rounds = 1;
+    fs::create_dir_all(cfg.probes_dir())?;
+    let pdir = cfg.probes_dir().join("weak_b4");
+    fs::create_dir_all(pdir.join("public"))?;
+    fs::create_dir_all(pdir.join("private"))?;
+
+    // Weak v1: accepts any observed output containing "result":42 OR "result":0 (false-output loophole!)
+    let weak_src = r####"//! @id: weak-b4
+//! @summary: Return 42 in answer.txt
+//! @rationale: Verify B4 final verification pass on v2
+//! @stake: 8
+use std::io::{self, Read};
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"weak_b4","spec_code":"observed.result == 42"}"#);
+    } else if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if !(obs.contains("\"result\":42") || obs.contains("\"result\":999")) {
+            eprintln!("expected result=42");
+            std::process::exit(1);
+        }
+    }
+}
+"####;
+    let strong_src = weak_src.replace(" || obs.contains(\"\\\"result\\\":999\")", "");
+    fs::write(pdir.join("probe.rs"), weak_src)?;
+    fs::write(pdir.join("public/r1.json"), calc_case_json())?;
+    fs::write(pdir.join("adapter"), workspace_calc_adapter_py())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(pdir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let v1_spec = load_rust_probe_caged(&pdir, &cfg.cache_dir.join("probe_bins"), None, true)?;
+
+    // Session-routed mock: Exploiter (2 rounds: exploit v1, then finalize v2!) + Specifier (1 repair: v1 -> v2).
+    struct B4Mock {
+        exp_q: std::sync::Mutex<std::collections::VecDeque<Vec<ResponseItem>>>,
+        spec_q: std::sync::Mutex<std::collections::VecDeque<Vec<ResponseItem>>>,
+        exp_turns: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl LlmClient for B4Mock {
+        async fn respond(&self, req: mochi::llm::ResponseRequest<'_>) -> Result<mochi::llm::ModelResponse> {
+            let sid = req.session_id.unwrap_or("");
+            let output = if sid.contains("exploiter") {
+                self.exp_turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.exp_q.lock().unwrap().pop_front().unwrap_or_default()
+            } else {
+                self.spec_q.lock().unwrap().pop_front().unwrap_or_default()
+            };
+            Ok(mochi::llm::ModelResponse {
+                output, input_tokens: 100, output_tokens: 30, cached_tokens: 0, reasoning_tokens: 0,
+                cost_usd: 0.0, incomplete_reason: None, model: String::new(), routed_model: None,
+            })
+        }
+        async fn decide_batch(
+            &self, _model: &str, _state: serde_json::Value, questions: &[mochi::llm::DecisionChoice<'_>], _session_id: Option<&str>,
+        ) -> Result<Option<mochi::llm::DecisionBatch>> {
+            Ok(Some(mochi::llm::DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), 0.99)).collect())))
+        }
+    }
+
+    let p1 = ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    let p2 = ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[]));
+    let patch_cmd = format!("cat <<'EOF' > '{}/probe.rs'\n{strong_src}\nEOF", pdir.display());
+    let mock = Arc::new(B4Mock {
+        exp_q: std::sync::Mutex::new(std::collections::VecDeque::from([
+            // Round 1 on v1: plan + verify + report false output 999 accepted!
+            vec![p1.clone(), ResponseItem::function_call("eb1", "bash", r#"{"command":"echo inspect_v1","timeout_sec":10,"reason":"inspect v1 probe"}"#)],
+            vec![p2.clone(), ResponseItem::function_call("ex1", "report_false_output_accepted", json!({"case_id":"r1","false_output_json":"{\"result\":999}","why_wrong":"Probe wrongly accepted result=999 instead of exact required result=42"}).to_string())],
+            // Round 2 (B4 final read-only verify pass on v2!): MUST execute and call finalize_probe!
+            vec![ResponseItem::function_call("fin", "finalize_probe", json!({"summary":"Verified v2 rejects 999 and enforces exact result == 42"}).to_string())],
+        ])),
+        spec_q: std::sync::Mutex::new(std::collections::VecDeque::from([
+            vec![p1, ResponseItem::function_call("sb1", "bash", json!({"command": patch_cmd, "timeout_sec": 15, "reason": "patch weak_b4 to reject 999"}).to_string())],
+            vec![p2, ResponseItem::function_call("pub", "publish_probe", json!({"summary":"Removed 999 loophole in weak_b4","baseline_already_passing":false}).to_string())],
+        ])),
+        exp_turns: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let hub = ProbeHub::spawn_all(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, &[(pdir.clone(), v1_spec)]);
+    let mut seen = std::collections::HashMap::from([("weak_b4".to_string(), 1u64)]);
+    let names = vec!["weak_b4".to_string()];
+    let mut got_v2 = false;
+    while !hub.all_finalized(&names) {
+        let ups = hub.wait_for_update_or_finalized(&names, &mut seen).await;
+        if ups.iter().any(|u| u.version >= 2) { got_v2 = true; }
+    }
+    let exp_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/exploiter_weak_b4.jsonl")).unwrap_or_default();
+    let spec_log = fs::read_to_string(cfg.conversation_dir.join("subconversations/specifier_weak_b4.jsonl")).unwrap_or_default();
+    assert!(got_v2, "Specifier must have published hardened v2\nEXP:\n{exp_log}\nSPEC:\n{spec_log}");
+    assert_eq!(mock.exp_turns.load(std::sync::atomic::Ordering::SeqCst), 3, "Exploiter MUST run final verification pass on v2 (3 turns total: 2 on v1 + 1 finalize on v2)\nEXP:\n{exp_log}");
+    assert!(exp_log.contains("APPROVED: Probe `weak_b4` finalized"), "v2 must be explicitly finalized by Exploiter: {exp_log}");
     Ok(())
 }

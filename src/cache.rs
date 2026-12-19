@@ -39,10 +39,20 @@ impl SpecCache {
         if let Some(hit) = self.mem.lock().get(hash).cloned() { return Ok(Some(hit)); }
         let path = self.path_for(hash);
         let raw = match fs::read(&path) {
-            Ok(b) => b, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("read cache entry {}", path.display())),
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                return Ok(None);
+            }
         };
-        let mut entry: CacheEntry = serde_json::from_slice(&raw).with_context(|| format!("parse cache entry {}", path.display()))?;
+        let mut entry: CacheEntry = match serde_json::from_slice(&raw) {
+            Ok(e) => e,
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                return Ok(None);
+            }
+        };
         entry.key_hash = hash.to_string(); self.mem.lock().insert(hash.to_string(), entry.clone()); Ok(Some(entry))
     }
     pub fn put(&self, entry: &CacheEntry) -> Result<()> {

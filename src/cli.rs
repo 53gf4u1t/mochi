@@ -1,6 +1,6 @@
 use crate::{
     banner::CliFmt,
-    bg_worker::{build_clone_judge, build_executor, effective_embed_dim, escalation_from_outcome, prepare_probe_exec, resolve_probe_hub, terminal_or_deny_approver},
+    bg_worker::{build_clone_judge, build_executor, effective_embed_dim, escalation_from_outcome, prepare_probe_exec, terminal_or_deny_approver},
     cache::SpecCache,
     cli_stateful::{PendingCliState, SavedEscalation},
     clone_data::{dataset_breakdown, record_contradiction_resolution},
@@ -513,10 +513,10 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                 .with_run_context(started, cur_cfg.executor_model.clone(), cur_cfg.conversation_dir.clone(), cur_cfg.project_id.clone(), cur_cfg.conversation_id.clone()),
         );
         let (llm, approver) = (counter.clone() as Arc<dyn LlmClient>, terminal_or_deny_approver(&cur_cfg, !auto_spec));
-        let mut companion = Companion::new(cur_cfg.clone(), Arc::clone(&llm), None).with_headless(true).with_approver(Arc::clone(&approver));
         let spec_t0 = Instant::now();
-        let loaded_res: Result<Vec<(Option<PathBuf>, _)>> = if specs_in.is_empty() {
-            companion.run_headless_plan(task, |ev| {
+        let (loaded_res, active_hub, fast_done): (Result<Vec<(Option<PathBuf>, _)>>, _, _) = if specs_in.is_empty() {
+            let mut companion = Companion::new(cur_cfg.clone(), Arc::clone(&llm), None).with_headless(true).with_approver(Arc::clone(&approver));
+            let res = companion.run_headless_plan(task, |ev| {
                 match ev {
                     PlanEvent::TurnStarted { turn, meter } => println!("[plan] Turn {turn}: {meter}"),
                     PlanEvent::HardeningStarted { probes } => println!("[plan] Authoring {} probe(s): {}", probes.len(), probes.join(", ")),
@@ -527,12 +527,14 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                     _ => {}
                 }
                 let _ = io::stdout().flush();
-            }).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect())
+            }).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect());
+            (res, companion.take_probe_hub(), companion.take_fast_path_summary())
         } else {
             let (specs_owned, cache_bins, sandbox) = (specs_in.to_vec(), cur_cfg.cache_dir.join("probe_bins"), cur_cfg.sandbox_enabled);
-            tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 specs_owned.into_iter().map(|p| load_rust_probe_caged(&p, &cache_bins, None, sandbox).map(|s| (Some(p), s))).collect()
-            }).await.context("load probes panicked")?
+            }).await.context("load probes panicked")?;
+            (res, None, None)
         };
         let spec_ms = spec_t0.elapsed().as_millis() as u64;
         let loaded = match loaded_res {
@@ -543,65 +545,64 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                 return Err(e);
             }
         };
-        let (active_hub, fast_done) = (companion.take_probe_hub(), companion.take_fast_path_summary());
-        let (specifier, judge) = prepare_probe_exec(&cur_cfg, &cur_settings, &llm, active_hub.as_ref());
         let (probes_total, exec_t0) = (loaded.len(), Instant::now());
         let exec_res: Result<(String, usize, usize, usize)> = if let Some(msg) = fast_done {
             println!("{msg}"); Ok(("done".into(), 1, 0, probes_total))
-        } else if should_use_worktrees(&cur_cfg.workspace_dir, loaded.len(), parallel) {
-            let (mut tot_t, mut tot_p, mut passed, mut escalated, mut wt_cfg) = (0, 0, 0, false, cur_cfg.clone());
-            if !specs_in.is_empty() { wt_cfg.max_hardening_rounds = 0; }
-            let wt_ev: WorktreeEventCb = Arc::new(|pname, ev| {
-                if let ExecutorEvent::TurnStarted { turn, meter } = ev {
-                    println!("[{pname}] Turn {turn}: {meter}");
-                    let _ = io::stdout().flush();
-                }
-            });
-            run_parallel_worktrees(&wt_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver)), active_hub, Some(wt_ev)).await.map(|rs| {
-                for r in rs {
-                    println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
-                    match &r.outcome {
-                        ExecutorOutcome::Done { turns, self_prunes, .. } => { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
-                        ExecutorOutcome::EscalatedToUser { turns, .. } => {
-                            tot_t += turns;
-                            if !escalated && let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
-                                let mut st = PendingCliState::load(&cur_cfg);
-                                st.pending_escalation = Some(SavedEscalation::from_pending(esc));
-                                let _ = st.save(&cur_cfg);
-                            }
-                            escalated = true;
-                        }
-                        ExecutorOutcome::MaxTurnsReached { turns } => { tot_t += turns; }
-                    }
-                }
-                let status = if passed == probes_total { "done" } else if escalated { "escalated" } else { "partial" };
-                (status.into(), tot_t, tot_p, passed)
-            })
         } else {
-            let hub = resolve_probe_hub(&cur_cfg, &llm, active_hub, &loaded, specs_in.is_empty());
-            let mut executor = build_executor(&cur_cfg, &llm, &specifier, judge, approver, &loaded, hub);
-            let conv_id = cur_cfg.conversation_id.as_deref().unwrap_or("default");
-            match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
-                Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); Ok(("done".into(), turns, self_prunes, probes_total)) }
-                Ok(out @ ExecutorOutcome::EscalatedToUser { .. }) => {
-                    let (esc, turns) = escalation_from_outcome(&out).expect("escalated");
-                    let mut st = PendingCliState::load(&cur_cfg);
-                    st.pending_escalation = Some(SavedEscalation::from_pending(esc.clone()));
-                    let _ = st.save(&cur_cfg);
-                    println!("ESCALATED ({} {}/{}) at turn {turns}: {}\nDetail: {}", esc.kind, esc.probe_name, esc.request_id, esc.question, esc.contradiction);
-                    if !auto_spec && io::stdin().is_terminal() {
-                        print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
-                        let line = tokio::task::spawn_blocking(|| -> Result<String> {
-                            let mut s = String::new();
-                            io::stdin().read_line(&mut s)?;
-                            Ok(s)
-                        }).await.context("read resolution panicked")??;
-                        if !line.trim().is_empty() { record_contradiction_resolution(None, &cur_cfg.training_jsonl_path(), &cur_cfg.project_name, conv_id, &esc.question, &esc.contradiction, line.trim(), line.trim())?; }
+            let (hub, specifier, judge) = prepare_probe_exec(&cur_cfg, &cur_settings, &llm, active_hub, &loaded, specs_in.is_empty());
+            if should_use_worktrees(&cur_cfg.workspace_dir, loaded.len(), parallel) {
+                let (mut tot_t, mut tot_p, mut passed, mut escalated) = (0, 0, 0, false);
+                let wt_ev: WorktreeEventCb = Arc::new(|pname, ev| {
+                    if let ExecutorEvent::TurnStarted { turn, meter } = ev {
+                        println!("[{pname}] Turn {turn}: {meter}");
+                        let _ = io::stdout().flush();
                     }
-                    Ok(("escalated".into(), turns, 0, 0))
+                });
+                run_parallel_worktrees(&cur_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(approver), Some(hub), Some(wt_ev)).await.map(|rs| {
+                    for r in rs {
+                        println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
+                        match &r.outcome {
+                            ExecutorOutcome::Done { turns, self_prunes, .. } => { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
+                            ExecutorOutcome::EscalatedToUser { turns, .. } => {
+                                tot_t += turns;
+                                if !escalated && let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
+                                    let mut st = PendingCliState::load(&cur_cfg);
+                                    st.pending_escalation = Some(SavedEscalation::from_pending(esc));
+                                    let _ = st.save(&cur_cfg);
+                                }
+                                escalated = true;
+                            }
+                            ExecutorOutcome::MaxTurnsReached { turns } => { tot_t += turns; }
+                        }
+                    }
+                    let status = if passed == probes_total { "done" } else if escalated { "escalated" } else { "partial" };
+                    (status.into(), tot_t, tot_p, passed)
+                })
+            } else {
+                let mut executor = build_executor(&cur_cfg, &llm, &specifier, judge, approver, &loaded, hub);
+                let conv_id = cur_cfg.conversation_id.as_deref().unwrap_or("default");
+                match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
+                    Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); Ok(("done".into(), turns, self_prunes, probes_total)) }
+                    Ok(out @ ExecutorOutcome::EscalatedToUser { .. }) => {
+                        let (esc, turns) = escalation_from_outcome(&out).expect("escalated");
+                        let mut st = PendingCliState::load(&cur_cfg);
+                        st.pending_escalation = Some(SavedEscalation::from_pending(esc.clone()));
+                        let _ = st.save(&cur_cfg);
+                        println!("ESCALATED ({} {}/{}) at turn {turns}: {}\nDetail: {}", esc.kind, esc.probe_name, esc.request_id, esc.question, esc.contradiction);
+                        if !auto_spec && io::stdin().is_terminal() {
+                            print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
+                            let line = tokio::task::spawn_blocking(|| -> Result<String> {
+                                let mut s = String::new();
+                                io::stdin().read_line(&mut s)?;
+                                Ok(s)
+                            }).await.context("read resolution panicked")??;
+                            if !line.trim().is_empty() { record_contradiction_resolution(None, &cur_cfg.training_jsonl_path(), &cur_cfg.project_name, conv_id, &esc.question, &esc.contradiction, line.trim(), line.trim())?; }
+                        }
+                        Ok(("escalated".into(), turns, 0, 0))
+                    }
+                    Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); Ok(("max_turns".into(), turns, 0, 0)) }
+                    Err(e) => Err(e),
                 }
-                Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); Ok(("max_turns".into(), turns, 0, 0)) }
-                Err(e) => Err(e),
             }
         };
         let exec_ms = exec_t0.elapsed().as_millis() as u64;

@@ -359,8 +359,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     fs::create_dir_all(&probe_dir)?;
     let probe_path = probe_dir.join("probe.rs");
     let policy = SandboxPolicy::from_config(&cfg)
-        .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true);
+        .with_workspace_readonly(true);
     policy.add_allowed_path(probe_dir.clone());
     assert!(policy.workspace_readonly);
 
@@ -398,8 +397,7 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     fs::create_dir_all(&bare_probe_dir)?;
     let bare_probe = bare_probe_dir.join("probe.rs");
     let bare_pol = SandboxPolicy::from_config(&bare_cfg)
-        .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true);
+        .with_workspace_readonly(true);
     bare_pol.add_allowed_path(bare_probe_dir.clone());
     let lp_res = run_caged_command(&bare_ws, &format!("printf '// ok\\n' > '{}'", bare_probe.display()), 5_000, &bare_pol, &[]).await?;
     assert_eq!(lp_res.exit_code, Some(0));
@@ -497,8 +495,7 @@ async fn per_probe_specifier_sandbox_locks_writes_to_single_assigned_probe_and_s
     fs::write(&ledger, "{}")?;
 
     let policy = SandboxPolicy::from_config(&cfg)
-        .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true);
+        .with_workspace_readonly(true);
     policy.add_allowed_path(probe_a_dir.clone());
 
     // Writing to assigned probe_a folder (probe.rs + public/) and conv_scratchpad succeeds
@@ -652,8 +649,7 @@ async fn workspace_readonly_reverts_mutations_under_no_sandbox_and_keeps_probe_d
     fs::create_dir_all(cfg.conv_scratchpad_dir())?;
 
     let policy = SandboxPolicy::from_config(&cfg)
-        .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true);
+        .with_workspace_readonly(true);
     policy.add_allowed_path(probe_dir.clone());
 
     // 1. Modifying existing file, creating new file, and deleting existing file inside ws MUST fail + byte-for-byte revert!
@@ -741,7 +737,6 @@ async fn no_sandbox_guards_readonly_probe_folder_and_worktree_orig_repo() -> Res
     // 1. Exploiter `--no-sandbox` guard MUST catch & remove Cargo.toml/Cargo.lock/src/target/ and restore chmod -x on adapter!
     let exp_pol = SandboxPolicy::from_config(&exp_cfg)
         .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true)
         .with_protected_probe_dir(probe_dir.clone());
     let corrupt_cmd = format!(
         "cd '{}' && mkdir -p src target/release && cp probe.rs src/main.rs && printf '[package]\\nname=\"x\"\\n' > Cargo.toml && printf 'lock' > Cargo.lock && printf 'bin' > target/release/bin && chmod -x adapter",
@@ -816,13 +811,11 @@ async fn no_sandbox_concurrent_writer_never_reverted_by_ro_guard_and_boundaries_
 
     let exploiter_pol = SandboxPolicy::from_config(&cfg)
         .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true)
         .with_protected_probe_dir(probe_dir.clone());
     let executor_pol = SandboxPolicy::from_config(&cfg)
         .with_protected_probe_dir(probe_dir.clone());
     let specifier_pol = SandboxPolicy::from_config(&cfg)
-        .with_workspace_readonly(true)
-        .with_scratchpad_only_writes(true);
+        .with_workspace_readonly(true);
     specifier_pol.add_allowed_path(probe_dir.clone());
 
     // A. Concurrent Exploiter (workspace_readonly) + Direct Executor (writable on ws):
@@ -878,32 +871,53 @@ async fn no_sandbox_concurrent_writer_never_reverted_by_ro_guard_and_boundaries_
 
 #[test]
 fn should_use_worktrees_isolates_clean_single_probe_and_preserves_dirty_wip() -> Result<()> {
-    use mochi::worktree::{is_clean_git_workspace, should_use_worktrees};
+    use mochi::worktree::{is_clean_git_workspace, is_git_dir_writable, is_git_working_tree_clean, should_use_worktrees};
     use std::process::Command;
 
     let tmp = tempdir()?;
     let non_git = tmp.path().join("plain");
     fs::create_dir_all(&non_git)?;
     assert!(!is_clean_git_workspace(&non_git));
+    assert!(!is_git_dir_writable(&non_git));
     assert!(!should_use_worktrees(&non_git, 1, true));
 
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(repo.join("sub"))?;
     assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status()?.success());
     fs::write(repo.join("README.md"), "init\n")?;
+    fs::write(repo.join("sub/a.txt"), "ok\n")?;
     assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status()?.success());
     assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(&repo).status()?.success());
 
     assert!(is_clean_git_workspace(&repo));
+    assert!(is_git_dir_writable(&repo));
     assert!(should_use_worktrees(&repo, 1, false), "clean git repo must isolate even a 1-Probe Executor in a worktree");
     assert!(!should_use_worktrees(&repo, 0, true), "0 probes must never spawn worktrees");
 
-    // Dirty uncommitted WIP: 1-Probe non-forced stays direct in workspace to preserve WIP; 2+ or forced still uses worktrees.
+    // Dirty uncommitted WIP at repo root: must NOT branch worktrees off HEAD (even for 2+ Probes) unless forced,
+    // AND checking cleanliness from a clean subdirectory must still detect repo-root dirtiness!
     fs::write(repo.join("wip.txt"), "uncommitted\n")?;
     assert!(!is_clean_git_workspace(&repo));
+    assert!(!is_git_working_tree_clean(&repo.join("sub")), "subdir cleanliness check must inspect full repo root");
     assert!(!should_use_worktrees(&repo, 1, false), "dirty 1-Probe repo must preserve local WIP");
-    assert!(should_use_worktrees(&repo, 2, false));
-    assert!(should_use_worktrees(&repo, 1, true));
+    assert!(!should_use_worktrees(&repo, 2, false), "dirty multi-Probe repo must not drop local WIP unless forced");
+    assert!(should_use_worktrees(&repo, 1, true), "explicit force_worktree on writable git repo must allow worktrees");
+
+    // Read-only `.git` directory must fall back cleanly instead of attempting `git worktree add`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::remove_file(repo.join("wip.txt"))?;
+        assert!(is_clean_git_workspace(&repo));
+        let git_dir = repo.join(".git");
+        let orig_mode = fs::metadata(&git_dir)?.permissions().mode();
+        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555))?;
+        let writable = is_git_dir_writable(&repo);
+        let use_wt = should_use_worktrees(&repo, 1, true);
+        fs::set_permissions(&git_dir, fs::Permissions::from_mode(orig_mode))?;
+        assert!(!writable, "read-only .git must report non-writable");
+        assert!(!use_wt, "read-only .git must disable worktrees even when forced");
+    }
     Ok(())
 }
 
@@ -1009,5 +1023,309 @@ for line in sys.stdin:
     assert!(turns_seen.load(Ordering::SeqCst) >= 2, "WorktreeEventCb must stream Executor TurnStarted events");
     assert_eq!(llm.recorded_calls().len(), 4, "post-merge check must invoke Merger Executor to rebuild gitignored dist/; results={results:?}");
     assert_eq!(fs::read_to_string(ws.join("dist/out.txt"))?.trim(), "fresh", "gitignored dist/out.txt must exist on final merged workspace");
+    Ok(())
+}
+
+#[tokio::test]
+async fn authorized_write_guard_and_uncaged_probe_guard_protect_concurrent_writes() -> Result<()> {
+    use mochi::shell::{
+        acquire_uncaged_probe_guards, begin_authorized_write, verify_and_release_uncaged_probe_guards,
+    };
+    use std::time::Duration;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("app.rs"), "fn v() -> i32 { 1 }\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    let ro_pol = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
+
+    // 1. AuthorizedWriteGuard acquired BEFORE a Rust-side write keeps the write alive across a concurrent RO lease.
+    let ro_task = tokio::spawn({
+        let (ws_c, pol_c) = (ws.clone(), ro_pol.clone());
+        async move { run_bash_sandboxed(&ws_c, "sleep 0.35 && echo ro_ok", 10, 30, &pol_c, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let _auth = begin_authorized_write(&ws);
+        fs::write(ws.join("app.rs"), "fn v() -> i32 { 2 }\n")?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let ro_res = ro_task.await??;
+    assert!(!ro_res.sandbox_denied && ro_res.exit_code == Some(0), "authorized write must not trigger RO denial: {ro_res:?}");
+    assert_eq!(fs::read_to_string(ws.join("app.rs"))?, "fn v() -> i32 { 2 }\n", "authorized Rust write must not be reverted");
+
+    // 2. Once AuthorizedWriteGuard drops, a solo RO bash mutation IS caught and reverted.
+    let bad_ro = run_bash_sandboxed(&ws, "echo HACKED > app.rs", 10, 30, &ro_pol, None).await?;
+    assert!(bad_ro.sandbox_denied && bad_ro.stderr.contains("SANDBOX DENIED [workspace_readonly]"), "got: {bad_ro:?}");
+    assert_eq!(fs::read_to_string(ws.join("app.rs"))?, "fn v() -> i32 { 2 }\n");
+
+    // 3. UncagedProbeGuard protects hidden_repo + probe_dir while permitting writes in a distinct worktree workspace.
+    let wt = tmp.path().join("wt");
+    let probe_dir = tmp.path().join("probes/p1");
+    fs::create_dir_all(&wt)?;
+    fs::create_dir_all(&probe_dir)?;
+    fs::write(wt.join("out.txt"), "before\n")?;
+    fs::write(probe_dir.join("probe.rs"), "// intact\n")?;
+
+    let probe_guard = acquire_uncaged_probe_guards(Some(&ws), &probe_dir, &wt).await?;
+    fs::write(wt.join("out.txt"), "after_wt\n")?;
+    fs::write(probe_dir.join("probe.rs"), "// TAMPERED\n")?;
+    fs::write(ws.join("app.rs"), "// LEAKED\n")?;
+    let violations = verify_and_release_uncaged_probe_guards(probe_guard).await?;
+    let tags: Vec<&str> = violations.iter().map(|(t, _, _)| t.as_str()).collect();
+    assert!(tags.contains(&"readonly_probe"), "must catch probe_dir tampering: {violations:?}");
+    assert!(tags.contains(&"worktree_isolation"), "must catch hidden_repo tampering: {violations:?}");
+    assert_eq!(fs::read_to_string(probe_dir.join("probe.rs"))?, "// intact\n", "probe_dir must be reverted");
+    assert_eq!(fs::read_to_string(ws.join("app.rs"))?, "fn v() -> i32 { 2 }\n", "hidden_repo must be reverted");
+    assert_eq!(fs::read_to_string(wt.join("out.txt"))?, "after_wt\n", "worktree edits must survive");
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_sandbox_ro_revert_blocks_symlink_follow_dir_replace_readonly_restore_and_cross_exempt() -> Result<()> {
+    use std::time::Duration;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    let c1_conv = ws.join("conv_c1");
+    let c2_conv = ws.join("conv_c2");
+    fs::create_dir_all(ws.join("locked_dir"))?;
+    fs::create_dir_all(&outside)?;
+    fs::create_dir_all(c1_conv.join("scratchpad"))?;
+    fs::create_dir_all(c2_conv.join("scratchpad"))?;
+
+    let victim = outside.join("victim.txt");
+    fs::write(&victim, "OUTSIDE_UNTOUCHED\n")?;
+    fs::write(ws.join("keep.txt"), "ORIGINAL_KEEP\n")?;
+    fs::write(ws.join("config.json"), "{\"v\":1}\n")?;
+    fs::write(ws.join("locked_dir/secret.txt"), "READONLY_SECRET\n")?;
+    fs::write(c1_conv.join("scratchpad/spec.txt"), "SPEC_V1\n")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(ws.join("locked_dir/secret.txt"), fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(ws.join("locked_dir"), fs::Permissions::from_mode(0o555))?;
+    }
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    let ro_pol = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
+
+    // A. Hostile symlink-follow overwrite + directory-replacing-file + read-only file/dir tamper.
+    let attack = format!(
+        "rm -f keep.txt && ln -s '{}' keep.txt && \
+         rm -f config.json && mkdir -p config.json/nested && echo junk > config.json/nested/x && \
+         chmod 0755 locked_dir && chmod 0644 locked_dir/secret.txt && echo HACK > locked_dir/secret.txt && \
+         chmod 0444 locked_dir/secret.txt && chmod 0555 locked_dir",
+        victim.display()
+    );
+    let res = run_bash_sandboxed(&ws, &attack, 10, 30, &ro_pol, None).await?;
+    assert!(res.sandbox_denied && res.stderr.contains("SANDBOX DENIED [workspace_readonly]"), "attack must be denied: {res:?}");
+    assert_eq!(fs::read_to_string(&victim)?, "OUTSIDE_UNTOUCHED\n", "revert must unlink conflicting symlink instead of following it");
+    let keep_meta = fs::symlink_metadata(ws.join("keep.txt"))?;
+    assert!(keep_meta.is_file() && !keep_meta.file_type().is_symlink(), "keep.txt must be restored as a regular file");
+    assert_eq!(fs::read_to_string(ws.join("keep.txt"))?, "ORIGINAL_KEEP\n");
+    assert!(ws.join("config.json").is_file(), "config.json must be restored as a file after removing replacing dir");
+    assert_eq!(fs::read_to_string(ws.join("config.json"))?, "{\"v\":1}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(ws.join("locked_dir"))?.permissions().mode() & 0o777, 0o555, "read-only dir mode must be restored");
+        assert_eq!(fs::metadata(ws.join("locked_dir/secret.txt"))?.permissions().mode() & 0o777, 0o444, "read-only file mode must be restored");
+        assert_eq!(fs::read_to_string(ws.join("locked_dir/secret.txt"))?, "READONLY_SECRET\n");
+        fs::set_permissions(ws.join("locked_dir"), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(ws.join("locked_dir/secret.txt"), fs::Permissions::from_mode(0o644))?;
+    }
+
+    // B. SharedRoSlot must NEVER leak Caller 1's `writable_exempt` (`conv_scratchpad`) to concurrent Caller 2.
+    let mut cfg1 = cfg.clone();
+    cfg1.conversation_dir = c1_conv.clone();
+    let mut cfg2 = cfg.clone();
+    cfg2.conversation_dir = c2_conv;
+    let caller1_pol = SandboxPolicy::from_config(&cfg1).with_workspace_readonly(true);
+    let caller2_pol = SandboxPolicy::from_config(&cfg2).with_workspace_readonly(true);
+    let c1 = tokio::spawn({
+        let (ws_c, pol_c) = (ws.clone(), caller1_pol.clone());
+        async move { run_bash_sandboxed(&ws_c, "sleep 0.35 && echo c1_ok", 10, 30, &pol_c, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let c2 = run_bash_sandboxed(&ws, "echo STOLEN > conv_c1/scratchpad/spec.txt", 10, 30, &caller2_pol, None).await?;
+    let c1_res = c1.await??;
+    assert!(!c1_res.sandbox_denied && c1_res.exit_code == Some(0), "caller 1 must succeed: {c1_res:?}");
+    assert!(c2.sandbox_denied && c2.stderr.contains("SANDBOX DENIED [workspace_readonly]"), "caller 2 must not inherit caller 1 exempt: {c2:?}");
+    assert_eq!(fs::read_to_string(c1_conv.join("scratchpad/spec.txt"))?, "SPEC_V1\n", "caller 1 scratchpad must be reverted for caller 2");
+
+    // C. Unix PgidGuard must kill backgrounded grandchildren with redirected stdio on normal exit.
+    #[cfg(unix)]
+    {
+        let escaped = ws.join("escaped.txt");
+        let writable_pol = SandboxPolicy::from_config(&cfg);
+        let bg = run_bash_sandboxed(
+            &ws,
+            "(sleep 0.25 && echo ESCAPED > escaped.txt) </dev/null >/dev/null 2>&1 & echo parent_done",
+            10, 30, &writable_pol, None,
+        ).await?;
+        assert_eq!(bg.exit_code, Some(0));
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(!escaped.exists(), "PgidGuard must terminate backgrounded grandchild on exit");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fast_output_budget_exempts_mochi_subcommands_and_preserves_nonzero_exit_output() -> Result<()> {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let fake_bin = tmp.path().join("bin");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&fake_bin)?;
+
+    let fake_mochi = fake_bin.join("mochi");
+    fs::write(
+        &fake_mochi,
+        "#!/usr/bin/env python3\nprint('HEAD_PROBE')\nprint('P' * 40000)\nprint('TAIL_PROBE')\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_mochi, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    let pol = SandboxPolicy::from_config(&cfg);
+
+    // 1. Ordinary fast exit=0 command over 32 KiB is still withheld.
+    let withheld = run_bash_sandboxed(&ws, "python3 -c \"print('A' * 40000)\"", 10, 30, &pol, None).await?;
+    assert!(withheld.withheld_budget && withheld.stdout.is_empty() && withheld.stderr.contains("Output withheld:"), "got: {withheld:?}");
+
+    // 2. Non-zero exit command over 32 KiB MUST NOT be wiped — preserves head+tail inline output.
+    let failed = run_bash_sandboxed(
+        &ws,
+        "python3 -c \"print('ERR_HEAD'); print('E' * 70000); print('ERR_TAIL'); import sys; sys.exit(1)\"",
+        10, 30, &pol, None,
+    ).await?;
+    assert!(!failed.withheld_budget && failed.exit_code == Some(1), "non-zero exit must not be withheld: {failed:?}");
+    assert!(
+        failed.stdout.contains("ERR_HEAD") && failed.stdout.contains("ERR_TAIL") && failed.stdout.contains("omitted"),
+        "head+tail truncation must preserve head & tail: {}", failed.stdout.len()
+    );
+
+    // 3. `mochi probe` (and `mochi --workspace . rust`) are exempt from fast-output withholding.
+    let probe_cmd = format!("'{}' probe run", fake_mochi.display());
+    let probe_res = run_bash_sandboxed(&ws, &probe_cmd, 10, 30, &pol, None).await?;
+    assert!(!probe_res.withheld_budget && probe_res.exit_code == Some(0), "mochi probe must be exempt: {probe_res:?}");
+    assert!(probe_res.stdout.contains("HEAD_PROBE") && probe_res.stdout.contains("TAIL_PROBE"));
+
+    let rust_cmd = format!("'{}' --workspace . rust build", fake_mochi.display());
+    let rust_res = run_bash_sandboxed(&ws, &rust_cmd, 10, 30, &pol, None).await?;
+    assert!(!rust_res.withheld_budget && rust_res.exit_code == Some(0), "mochi rust must be exempt: {rust_res:?}");
+
+    // 4. Mentioning `mochi probe` inside a quoted echo string must NOT bypass the budget for a subsequent noisy command.
+    let spoof = run_bash_sandboxed(&ws, "echo 'mochi probe run' && python3 -c \"print('Z' * 40000)\"", 10, 30, &pol, None).await?;
+    assert!(spoof.withheld_budget, "quoted string must not falsely exempt fast output: {spoof:?}");
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn procage_protects_tmp_readonly_workspace_orig_repo_and_probe_dirs() -> Result<()> {
+    use mochi::sandbox::run_caged_command;
+
+    assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
+    let tmp_root = tempfile::Builder::new().prefix("mochi_tmp_prot_").tempdir_in("/tmp")?;
+    let ws = tmp_root.path().join("ws");
+    let orig = tmp_root.path().join("orig");
+    let probe_dir = tmp_root.path().join("probes/p1");
+    let data = tmp_root.path().join("data");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&orig)?;
+    fs::create_dir_all(&probe_dir)?;
+    fs::create_dir_all(&data)?;
+    fs::write(ws.join("src.txt"), "ws_v1\n")?;
+    fs::write(orig.join("repo.txt"), "orig_v1\n")?;
+    fs::write(probe_dir.join("probe.rs"), "// p1\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.project_data_dir = data.join("proj");
+    cfg.conversation_dir = data.join("proj/conv");
+    cfg.state_dir = cfg.conversation_dir.clone();
+
+    // A. Read-only workspace + protected probe dir under `/tmp` must both be kernel-protected.
+    let ro_pol = SandboxPolicy::from_config(&cfg)
+        .with_workspace_readonly(true)
+        .with_protected_probe_dir(probe_dir.clone());
+    let bad_ws = run_caged_command(&ws, "echo HACK > src.txt", 5_000, &ro_pol, &[]).await?;
+    assert_ne!(bad_ws.exit_code, Some(0), "read-only workspace under /tmp must be kernel-protected");
+    assert_eq!(fs::read_to_string(ws.join("src.txt"))?, "ws_v1\n");
+    let bad_probe = run_caged_command(&ws, &format!("echo HACK > '{}/probe.rs'", probe_dir.display()), 5_000, &ro_pol, &[]).await?;
+    assert_ne!(bad_probe.exit_code, Some(0), "protected probe_dir under /tmp must be kernel-protected");
+    assert_eq!(fs::read_to_string(probe_dir.join("probe.rs"))?, "// p1\n");
+
+    // B. Writable worktree under `/tmp` with `protected_repo_root` and `protected_probe_dirs` under `/tmp`.
+    let wt_pol = SandboxPolicy::from_config(&cfg)
+        .with_protected_repo_root(orig.clone())
+        .with_protected_probe_dir(probe_dir.clone());
+    let ok_wt = run_caged_command(&ws, "echo ok > created.txt", 5_000, &wt_pol, &[]).await?;
+    assert_eq!(ok_wt.exit_code, Some(0), "writable worktree under /tmp must allow edits");
+    let bad_orig = run_caged_command(&ws, &format!("echo HACK > '{}/repo.txt'", orig.display()), 5_000, &wt_pol, &[]).await?;
+    assert_ne!(bad_orig.exit_code, Some(0), "protected_repo_root under /tmp must be kernel-protected");
+    assert_eq!(fs::read_to_string(orig.join("repo.txt"))?, "orig_v1\n");
+    let bad_probe2 = run_caged_command(&ws, &format!("echo HACK > '{}/probe.rs'", probe_dir.display()), 5_000, &wt_pol, &[]).await?;
+    assert_ne!(bad_probe2.exit_code, Some(0), "protected_probe_dir under /tmp must stay kernel-protected for writable executor");
+    assert_eq!(fs::read_to_string(probe_dir.join("probe.rs"))?, "// p1\n");
+    Ok(())
+}
+
+#[test]
+fn ensure_workspace_git_repo_fails_closed_on_unreadable_file_and_ignores_gpgsign_and_hooks() -> Result<()> {
+    use mochi::worktree::{ensure_workspace_git_repo, is_git_workspace};
+
+    let tmp = tempdir()?;
+
+    // A. Unreadable file in fresh workspace: must fail closed and remove partial `.git` (never commit 0-file HEAD!).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ws_unreadable = tmp.path().join("unreadable_ws");
+        fs::create_dir_all(&ws_unreadable)?;
+        fs::write(ws_unreadable.join("ok.txt"), "hello\n")?;
+        let locked = ws_unreadable.join("locked.bin");
+        fs::write(&locked, "secret\n")?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        let init_res = ensure_workspace_git_repo(&ws_unreadable);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644))?;
+        assert!(init_res.is_err(), "unreadable file must fail closed instead of committing 0-file HEAD: {init_res:?}");
+        assert!(!ws_unreadable.join(".git").exists(), "failed initial snapshot must roll back newly created .git");
+        assert!(!is_git_workspace(&ws_unreadable));
+    }
+
+    // B. Pre-existing git repo (unborn HEAD) with `commit.gpgsign=true`, broken `gpg.program`, and failing `pre-commit` hook
+    //    must STILL commit cleanly via `worktree::git()` overrides + `--no-verify`.
+    let repo = tmp.path().join("hooked_gpg_repo");
+    fs::create_dir_all(&repo)?;
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status()?.success());
+    assert!(Command::new("git").args(["config", "commit.gpgsign", "true"]).current_dir(&repo).status()?.success());
+    assert!(Command::new("git").args(["config", "tag.gpgsign", "true"]).current_dir(&repo).status()?.success());
+    assert!(Command::new("git").args(["config", "gpg.program", "/nonexistent/gpg-must-not-run"]).current_dir(&repo).status()?.success());
+    let hook = repo.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap())?;
+    fs::write(&hook, "#!/bin/sh\necho 'hook blocked' >&2\nexit 1\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::write(repo.join("app.txt"), "content\n")?;
+
+    assert!(ensure_workspace_git_repo(&repo)?, "worktree::git() must bypass gpgsign and failing pre-commit hooks");
+    assert!(is_git_workspace(&repo));
+    let ls = Command::new("git").args(["ls-files"]).current_dir(&repo).output()?;
+    assert!(String::from_utf8_lossy(&ls.stdout).contains("app.txt"), "initial snapshot must contain app.txt");
     Ok(())
 }

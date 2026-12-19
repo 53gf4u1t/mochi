@@ -1,6 +1,6 @@
 use crate::{
     cache::SpecCache, circuit::SpecifierAdjudicator, config::MochiConfig, executor::{ExecutorLoop, ExecutorOutcome},
-    llm::LlmClient, probe::{ProbeSpec, SubjectiveEvaluator}, probe_runner::ProbeRunner,
+    llm::LlmClient, probe::{ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner,
     sandbox::PermissionApprover, session::SessionStore, worktree::{ProbeWorktreeResult, run_git, stage_and_commit_if_dirty},
 };
 use anyhow::Result;
@@ -10,7 +10,7 @@ use std::{fmt::Write as _, path::{Path, PathBuf}, sync::Arc};
 pub async fn reconcile_merged_worktrees(
     base_config: &MochiConfig, repo_root: &Path, llm: Arc<dyn LlmClient>, all_specs: Vec<ProbeSpec>, all_ro_paths: Vec<PathBuf>,
     evaluator: Option<Arc<dyn SubjectiveEvaluator>>, specifier: Arc<dyn SpecifierAdjudicator>,
-    approver: Option<Arc<dyn PermissionApprover>>, goal: &str, results: &mut [ProbeWorktreeResult],
+    approver: Option<Arc<dyn PermissionApprover>>, probe_hub: Option<Arc<ProbeHub>>, goal: &str, results: &mut [ProbeWorktreeResult],
 ) -> Result<()> {
     let conflicted: Vec<(usize, String, String)> = results.iter().enumerate()
         .filter(|(_, r)| !r.merged && matches!(r.outcome, ExecutorOutcome::Done { .. }) && r.merge_conflict.is_some())
@@ -45,12 +45,13 @@ pub async fn reconcile_merged_worktrees(
     let mut exec = ExecutorLoop::new(&merger_cfg, llm.as_ref(), all_specs, evaluator, specifier.as_ref())
         .with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(all_ro_paths);
     if let Some(app) = approver { exec = exec.with_approver(app); }
+    if let Some(h) = probe_hub { exec = exec.with_probe_hub(h); }
     match exec.run(&prompt, &mut |_| {}).await? {
         ExecutorOutcome::Done { .. } => {
             let (rr, branches) = (repo_root.to_path_buf(), conflicted.iter().map(|(_, br, _)| br.clone()).collect::<Vec<_>>());
             tokio::task::spawn_blocking(move || -> Result<()> {
+                let _auth = crate::shell::begin_authorized_write(&rr);
                 stage_and_commit_if_dirty(&rr, "mochi: reconcile merged probe branches")?;
-                crate::shell::note_authorized_write(&rr);
                 for br in branches { let _ = run_git(&rr, &["branch", "-D", &br]); }
                 Ok(())
             }).await.map_err(|e| anyhow::anyhow!("merge reconcile task panicked: {e}"))??;

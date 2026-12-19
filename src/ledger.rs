@@ -7,6 +7,7 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, fs, path::{Path, PathBuf}};
 pub const PROBE_META_FILE: &str = "meta.json";
 
 fn default_meta_stake() -> u8 { DEFAULT_STAKE }
+fn is_false(b: &bool) -> bool { !*b }
 
 /// Runtime-managed Probe folder metadata (`probes/<slug>/meta.json`), auto-populated from
 /// Companion's plan so Specifier never copy-pastes `@id`/`@stake`/`@constraints` comments.
@@ -18,6 +19,12 @@ pub struct ProbeMeta {
     #[serde(default, skip_serializing_if = "String::is_empty")] pub context: String,
     #[serde(default = "default_meta_stake")] pub stake: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")] pub baseline_already_passing: bool,
+}
+impl Default for ProbeMeta {
+    fn default() -> Self {
+        Self { id: String::new(), summary: String::new(), rationale: String::new(), context: String::new(), stake: DEFAULT_STAKE, constraints: Vec::new(), baseline_already_passing: false }
+    }
 }
 
 pub fn probe_meta_path(probe_dir: &Path) -> PathBuf { probe_dir.join(PROBE_META_FILE) }

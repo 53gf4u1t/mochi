@@ -253,10 +253,28 @@ impl ResourceMeter {
     pub fn record_api_usage(&mut self, pre_call_raw_est: usize, actual_input_tokens: u32) {
         let actual = actual_input_tokens as usize;
         if actual == 0 { return; }
+        self.context_tokens = actual;
+        let prev_anchor = self.api_anchor;
         self.api_anchor = Some((pre_call_raw_est, actual));
-        if pre_call_raw_est >= 4_000 {
-            let ratio = (actual as f64 / pre_call_raw_est as f64).clamp(0.6, 2.2);
-            self.token_scale = if self.has_scale_sample { (0.7 * self.token_scale + 0.3 * ratio).clamp(0.6, 2.2) } else { ratio };
+        if let Some((prev_raw, prev_actual)) = prev_anchor {
+            let same_dir = (pre_call_raw_est > prev_raw && actual > prev_actual)
+                || (prev_raw > pre_call_raw_est && prev_actual > actual);
+            let delta_raw = pre_call_raw_est.abs_diff(prev_raw);
+            let delta_actual = actual.abs_diff(prev_actual);
+            if same_dir && delta_raw >= 1_000 {
+                let ratio = (delta_actual as f64 / delta_raw as f64).clamp(0.5, 2.2);
+                self.token_scale = if self.has_scale_sample {
+                    (0.7 * self.token_scale + 0.3 * ratio).clamp(0.5, 2.2)
+                } else {
+                    ratio
+                };
+                self.has_scale_sample = true;
+                return;
+            }
+        }
+        if !self.has_scale_sample && pre_call_raw_est >= 4_000 {
+            let ratio = (actual as f64 / pre_call_raw_est as f64).clamp(0.5, 2.2);
+            self.token_scale = ratio;
             self.has_scale_sample = true;
         }
     }
@@ -265,10 +283,10 @@ impl ResourceMeter {
             Some((anchor_raw, anchor_api)) if raw_total >= anchor_raw => {
                 anchor_api.saturating_add(self.scale_tokens(raw_total - anchor_raw))
             }
-            _ => {
-                self.api_anchor = None;
-                self.scale_tokens(raw_total)
+            Some((anchor_raw, anchor_api)) => {
+                anchor_api.saturating_sub(self.scale_tokens(anchor_raw - raw_total)).max(raw_total / 2)
             }
+            None => self.scale_tokens(raw_total),
         };
         self.live_outputs = live_outputs;
         self.live_output_tokens = self.scale_tokens(raw_live_tokens);

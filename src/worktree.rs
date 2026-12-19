@@ -1,6 +1,6 @@
 use crate::{circuit::SpecifierAdjudicator, config::MochiConfig, executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::LlmClient, probe::{ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, sandbox::PermissionApprover, session::{SessionStore, sanitize_slug}};
 use anyhow::{Context, Result, anyhow};
-use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex, OnceLock}};
 use tokio::{sync::Semaphore, task::JoinSet};
 
 const GIT_ID: [&str; 4] = ["-c", "user.name=Mochi", "-c", "user.email=mochi@local"];
@@ -20,14 +20,44 @@ impl WorktreeGuard {
 }
 impl Drop for WorktreeGuard { fn drop(&mut self) { self.remove_now(); } }
 
-fn git(repo: &Path) -> Command { let mut c = Command::new("git"); c.arg("-C").arg(repo); c }
+fn repo_worktree_mutex(repo_root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = crate::sandbox::canonicalize_best_effort(repo_root);
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 256 {
+        g.retain(|_, mu| Arc::strong_count(mu) > 1);
+    }
+    Arc::clone(g.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+/// Serializes git worktree metadata operations (`add`/`remove`/`prune`) per canonical `repo_root`
+/// so concurrent Specifiers, Exploiters, FastPath, and parallel Executors never race on `.git/worktrees/` or `.git/*.lock`.
+pub(crate) fn with_repo_worktree_lock<T>(repo_root: &Path, f: impl FnOnce() -> T) -> T {
+    let mu = repo_worktree_mutex(repo_root);
+    let _guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+pub(crate) fn git(repo: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(repo).args([
+        "-c", "safe.directory=*",
+        "-c", "commit.gpgsign=false",
+        "-c", "tag.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null",
+    ]);
+    c
+}
 fn git_ok(repo: &Path, args: &[&str]) -> bool { git(repo).args(args).output().is_ok_and(|o| o.status.success()) }
 fn git_cached_clean(repo: &Path) -> std::io::Result<bool> { Ok(git(repo).args(["diff", "--cached", "--quiet"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success()) }
 async fn git_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> { tokio::task::spawn_blocking(f).await.with_context(|| format!("{label} panicked"))? }
 fn cleanup_worktree_sync(repo_root: &Path, path: &Path, keep_branch: bool, branch: Option<&str>) {
-    let _ = git(repo_root).args(["worktree", "remove", "--force"]).arg(path).output();
-    let _ = git(repo_root).args(["worktree", "prune"]).output();
-    if !keep_branch && let Some(br) = branch { let _ = git(repo_root).args(["branch", "-D", br]).output(); }
+    with_repo_worktree_lock(repo_root, || {
+        let _ = git(repo_root).args(["worktree", "remove", "--force"]).arg(path).output();
+        let _ = git(repo_root).args(["worktree", "prune"]).output();
+        if !keep_branch && let Some(br) = branch { let _ = git(repo_root).args(["branch", "-D", br]).output(); }
+    });
 }
 
 pub(crate) fn resolve_repo_root(workspace: &Path) -> (PathBuf, PathBuf) {
@@ -39,8 +69,27 @@ pub(crate) fn resolve_repo_root(workspace: &Path) -> (PathBuf, PathBuf) {
 pub type WorktreeEventCb = Arc<dyn Fn(&str, ExecutorEvent) + Send + Sync>;
 
 pub fn is_git_workspace(workspace: &Path) -> bool { git_ok(workspace, &["rev-parse", "--verify", "HEAD"]) }
+/// Probes whether the repository's `.git` common directory (and `worktrees/` + `refs/heads/` if present)
+/// is writable by the current user so read-only / root-owned `.git` dirs fall back cleanly instead of
+/// failing mid-run on `git worktree add`.
+pub fn is_git_dir_writable(workspace: &Path) -> bool {
+    let Ok(raw) = run_git(workspace, &["rev-parse", "--git-common-dir"]) else { return false; };
+    let p = PathBuf::from(raw);
+    let git_dir = if p.is_absolute() { p } else { workspace.join(p) };
+    if !git_dir.is_dir() || tempfile::NamedTempFile::new_in(&git_dir).is_err() {
+        return false;
+    }
+    for sub in ["worktrees", "refs/heads"] {
+        let d = git_dir.join(sub);
+        if d.exists() && tempfile::NamedTempFile::new_in(&d).is_err() {
+            return false;
+        }
+    }
+    true
+}
 pub fn is_git_working_tree_clean(workspace: &Path) -> bool {
-    let Ok(out) = git(workspace)
+    let (repo_root, _) = resolve_repo_root(workspace);
+    let Ok(out) = git(&repo_root)
         .args(["status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"])
         .output()
     else {
@@ -51,29 +100,57 @@ pub fn is_git_working_tree_clean(workspace: &Path) -> bool {
 pub fn is_clean_git_workspace(workspace: &Path) -> bool {
     is_git_workspace(workspace) && is_git_working_tree_clean(workspace)
 }
-/// Unified worktree policy: isolate Executor in git worktree(s) for 1+ Probes whenever the workspace is a clean git repo,
-/// or when parallel/multi-Probe/resume explicitly requires worktrees in a git repo (falling back to direct workspace only for dirty single-Probe WIP or non-git dirs).
+/// Unified worktree policy: isolate Executor in git worktree(s) for 1+ Probes whenever the workspace
+/// is a clean, writable git repo, or when `force_worktree` is explicitly requested on a writable git repo.
+/// Dirty git repos stay direct-workspace (even for 2+ Probes) unless `force_worktree` is true so uncommitted
+/// user WIP is never dropped by branching off `HEAD` or committed by Merger.
 pub fn should_use_worktrees(workspace: &Path, probe_count: usize, force_worktree: bool) -> bool {
-    probe_count > 0 && (is_clean_git_workspace(workspace) || ((force_worktree || probe_count > 1) && is_git_workspace(workspace)))
+    probe_count > 0
+        && is_git_workspace(workspace)
+        && is_git_dir_writable(workspace)
+        && (force_worktree || is_git_working_tree_clean(workspace))
 }
 pub fn ensure_workspace_git_repo(workspace: &Path) -> Result<bool> {
     if !workspace.is_dir() || is_git_workspace(workspace) { return Ok(false); }
-    if !git_ok(workspace, &["rev-parse", "--is-inside-work-tree"]) { run_git(workspace, &["init", "-q"])?; }
-    let _ = run_git(workspace, &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"]);
-    let mut args = GIT_ID.to_vec(); args.extend(["commit", "-q"]);
+    let git_dir_existed = workspace.join(".git").exists();
+    let created_git = !git_ok(workspace, &["rev-parse", "--is-inside-work-tree"]);
+    if created_git {
+        run_git(workspace, &["init", "-q"])?;
+    }
+    let rollback = || {
+        if created_git && !git_dir_existed {
+            let _ = fs::remove_dir_all(workspace.join(".git"));
+        }
+    };
+    if let Err(e) = run_git(workspace, &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"]) {
+        rollback();
+        return Err(e.context("git add failed while initializing workspace snapshot"));
+    }
+    let mut args = GIT_ID.to_vec();
+    args.extend(["commit", "--no-verify", "-q"]);
     if git_cached_clean(workspace).unwrap_or(false) { args.push("--allow-empty"); }
     args.extend(["-m", "mochi: initial workspace snapshot"]);
-    run_git(workspace, &args)?;
+    if let Err(e) = run_git(workspace, &args) {
+        rollback();
+        return Err(e.context("git commit failed while initializing workspace snapshot"));
+    }
     Ok(true)
 }
-pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
+fn run_git_unlocked(repo: &Path, args: &[&str]) -> Result<String> {
     let out = git(repo).args(args).output().with_context(|| format!("git {args:?}"))?;
     if !out.status.success() { return Err(anyhow!("git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr).trim())); }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
+pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
+    if args.first() == Some(&"worktree") {
+        with_repo_worktree_lock(repo, || run_git_unlocked(repo, args))
+    } else {
+        run_git_unlocked(repo, args)
+    }
+}
 pub(crate) fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
     run_git(wt, &["add", "-A", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"])?;
-    if !git_cached_clean(wt)? { let mut args = GIT_ID.to_vec(); args.extend(["commit", "-m", msg]); run_git(wt, &args)?; }
+    if !git_cached_clean(wt)? { let mut args = GIT_ID.to_vec(); args.extend(["commit", "--no-verify", "-m", msg]); run_git(wt, &args)?; }
     Ok(())
 }
 
@@ -84,8 +161,16 @@ pub async fn run_parallel_worktrees(
     on_event: Option<WorktreeEventCb>,
 ) -> Result<Vec<ProbeWorktreeResult>> {
     let ws = base_config.workspace_dir.clone();
-    let (repo_root, rel_subdir, is_git) = git_blocking("git repo check", move || { let _ = ensure_workspace_git_repo(&ws); let (r, rel) = resolve_repo_root(&ws); let ok = is_git_workspace(&r); Ok((r, rel, ok)) }).await?;
-    if !is_git { return Err(anyhow!("{} is not a git repository with a valid HEAD commit", repo_root.display())); }
+    let (repo_root, rel_subdir, is_git, init_err) = git_blocking("git repo check", move || {
+        let init_err = ensure_workspace_git_repo(&ws).err().map(|e| format!("{e:#}"));
+        let (r, rel) = resolve_repo_root(&ws);
+        let ok = is_git_workspace(&r);
+        Ok((r, rel, ok, init_err))
+    }).await?;
+    if !is_git {
+        let detail = init_err.map(|e| format!(" ({e})")).unwrap_or_default();
+        return Err(anyhow!("{} is not a git repository with a valid HEAD commit{detail}", repo_root.display()));
+    }
     fs::create_dir_all(base_config.worktrees_dir())?;
     let (sem, pid) = (Arc::new(Semaphore::new(max_parallel.max(1))), std::process::id());
     let conv_tag = sanitize_slug(base_config.conversation_id.as_deref().unwrap_or("local"));
@@ -101,7 +186,13 @@ pub async fn run_parallel_worktrees(
         let (branch, wt_path) = (format!("mochi/wip-{conv_short}-{slug}"), base_config.worktrees_dir().join(format!("{slug}-{pid}-{idx}")));
         let (rr, br, wt_str) = (repo_root.clone(), branch.clone(), wt_path.to_string_lossy().to_string());
         git_blocking("git worktree add", move || {
-            if git_ok(&rr, &["rev-parse", "--verify", &format!("refs/heads/{br}")]) { run_git(&rr, &["worktree", "add", &wt_str, &br]) } else { run_git(&rr, &["worktree", "add", "-b", &br, &wt_str, "HEAD"]) }
+            with_repo_worktree_lock(&rr, || {
+                if git_ok(&rr, &["rev-parse", "--verify", &format!("refs/heads/{br}")]) {
+                    run_git_unlocked(&rr, &["worktree", "add", &wt_str, &br])
+                } else {
+                    run_git_unlocked(&rr, &["worktree", "add", "-b", &br, &wt_str, "HEAD"])
+                }
+            })
         }).await?;
         let guard = WorktreeGuard::new(repo_root.clone(), wt_path.clone(), Some(branch));
         let mut wt_cfg = base_config.clone();
@@ -147,9 +238,9 @@ pub async fn run_parallel_worktrees(
             ExecutorOutcome::Done { .. } => {
                 let (rr, br_c) = (repo_root.clone(), br.clone());
                 let merge_out = git_blocking("git merge", move || {
-                    let out = git(&rr).args(GIT_ID).args(["merge", "--no-ff", "--no-edit", &br_c]).output()?;
+                    let _auth = crate::shell::begin_authorized_write(&rr);
+                    let out = git(&rr).args(GIT_ID).args(["merge", "--no-verify", "--no-ff", "--no-edit", &br_c]).output()?;
                     if !out.status.success() { let _ = run_git(&rr, &["merge", "--abort"]); }
-                    crate::shell::note_authorized_write(&rr);
                     Ok(out)
                 }).await?;
                 if merge_out.status.success() { merged = true; } else {
@@ -157,13 +248,12 @@ pub async fn run_parallel_worktrees(
                     merge_conflict = Some(format!("branch '{br}' preserved; {}", format!("{}\n{}", String::from_utf8_lossy(&merge_out.stdout), String::from_utf8_lossy(&merge_out.stderr)).trim()));
                 }
             }
-            ExecutorOutcome::EscalatedToUser { .. } => guard.keep_branch = true,
-            ExecutorOutcome::MaxTurnsReached { .. } => {}
+            ExecutorOutcome::EscalatedToUser { .. } | ExecutorOutcome::MaxTurnsReached { .. } => guard.keep_branch = true,
         }
         guard.remove_now_async().await;
         results.push(ProbeWorktreeResult { probe_name: probe.name, branch: br, outcome, merged, merge_conflict });
     }
     if let Some(hub) = &probe_hub { for s in &mut all_specs { if let Some(latest) = hub.latest_spec(&s.name) { *s = latest; } } }
-    crate::worktree_merge::reconcile_merged_worktrees(base_config, &repo_root, llm, all_specs, all_ro_paths, evaluator, specifier, approver, goal, &mut results).await?;
+    crate::worktree_merge::reconcile_merged_worktrees(base_config, &repo_root, llm, all_specs, all_ro_paths, evaluator, specifier, approver, probe_hub, goal, &mut results).await?;
     Ok(results)
 }

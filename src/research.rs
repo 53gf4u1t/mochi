@@ -25,7 +25,7 @@ use crate::transcript::Transcript;
 use crate::web_research::{
     WebResearchManager, WebToolkit, is_web_research_tool, parent_web_research_tools,
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use std::{fs, path::PathBuf, sync::Arc};
 
 pub const FACT_TOOL_PREFIX: &str = "[ProjectFact]: ";
@@ -102,7 +102,7 @@ impl ProjectFactAgent {
             .with_reply_channel(reply_ch);
         let mut policy = SandboxPolicy::from_config(config)
             .with_workspace_readonly(true)
-            .with_scratchpad_only_writes(true)
+            .with_protected_probe_dir(config.probes_dir())
             .with_extensions_from_config(config, false);
         policy.set_allow_network(config.web_research_enabled);
         let mut ro_paths = vec![config.probes_dir(), config.ledger_path()];
@@ -137,10 +137,20 @@ impl ProjectFactAgent {
     pub fn transcript_len(&self) -> usize { self.transcript.input_items().len() }
     pub async fn ask(&mut self, question: &str) -> Result<String> { self.ask_at(question, Entity::Companion, now_unix_ms()).await }
     pub async fn ask_packet(&mut self, packet: &DelegationPacket, from: Entity, sent_ms: u64) -> Result<String> {
-        self.ask_at(&format!("DELEGATION PACKET (TOML):\n```toml\n{}```", packet.to_toml_string()?), from, sent_ms).await
+        let raw_toml = packet.to_toml_string()?;
+        let body = format!("DELEGATION PACKET (TOML):\n```toml\n{raw_toml}```");
+        self.ask_internal(&body, raw_toml, packet.boundaries.prohibitions.clone(), from, sent_ms).await
     }
 
     pub async fn ask_at(&mut self, question: &str, from: Entity, sent_ms: u64) -> Result<String> {
+        let raw_toml = extract_raw_toml(question);
+        let prohibitions = DelegationPacket::from_toml_str(&raw_toml)
+            .map(|p| p.boundaries.prohibitions)
+            .unwrap_or_default();
+        self.ask_internal(question, raw_toml, prohibitions, from, sent_ms).await
+    }
+
+    async fn ask_internal(&mut self, question: &str, contract_toml: String, prohibitions: Vec<String>, from: Entity, sent_ms: u64) -> Result<String> {
         let bridge = crate::agent_bridge::AgentBridge::start(&self.config, crate::agent_bridge::BridgeRole::Helper { workspace_writable: false }, Some(self.ext.clone()), None).await.ok();
         let mut policy = self.policy.clone();
         if let Some(b) = &bridge { policy = policy.with_bridge(b.addr_string(), b.port(), b.token().to_string()); }
@@ -149,6 +159,13 @@ impl ProjectFactAgent {
         self.context_limit = drv.context_limit;
         self.meter.max_turns = self.config.max_specifier_turns;
         self.meter.turn = 0;
+
+        let active_prohibs = GuardContext {
+            contract_toml: contract_toml.clone(),
+            prohibitions,
+            ..Default::default()
+        }.active_prohibitions();
+        self.web.set_prohibitions(active_prohibs.clone());
 
         let mut tools = research_tools();
         if self.config.web_research_enabled { tools.extend(parent_web_research_tools(false)); }
@@ -175,6 +192,7 @@ impl ProjectFactAgent {
         let max_steps = crate::config::effective_step_limit(self.config.max_specifier_turns);
         let mut receipt = AgentReceipt::default();
         let mut breaker = RejectedCallBreaker::default();
+        let mut parse_errs = 0usize;
         let full_tx_str = self.transcript.full_log_path().map(|p| p.display().to_string()).unwrap_or_default();
 
         let spill_dir = self.config.tool_outputs_dir();
@@ -193,6 +211,19 @@ impl ProjectFactAgent {
             });
             let (resp, mut calls) = (turn.resp, turn.calls);
             if calls.is_empty() {
+                if resp.incomplete_reason.is_some() {
+                    parse_errs += 1;
+                    if parse_errs > 5 {
+                        return Err(anyhow!("ProjectFactAgent exceeded truncated/empty response retry limit"));
+                    }
+                    self.transcript.sync_meter(&mut self.meter);
+                    self.transcript.push_runtime_notice(
+                        EnvelopeEvent::RuntimeNotice,
+                        "Previous response was truncated mid-output; keep reasoning concise and emit a tool call or your concise factual answer now.",
+                        Some(self.meter.format()),
+                    )?;
+                    continue;
+                }
                 if (self.web.active_count() > 0 || self.sched.active_count() > 0)
                     && let Some(ev) = sleep_until_async_event(Some(&mut self.web), &mut self.sched).await
                 {
@@ -200,8 +231,22 @@ impl ProjectFactAgent {
                     continue;
                 }
                 let ans = resp.output_text().trim().to_string();
-                return Ok(if ans.is_empty() { "No matching facts found in the project yet.".into() } else { ans });
+                if ans.is_empty() {
+                    parse_errs += 1;
+                    if parse_errs > 5 {
+                        return Err(anyhow!("ProjectFactAgent exceeded empty response retry limit"));
+                    }
+                    self.transcript.sync_meter(&mut self.meter);
+                    self.transcript.push_runtime_notice(
+                        EnvelopeEvent::RuntimeNotice,
+                        "Empty response received; run `bash` to inspect facts or reply directly with your concise plain-language answer.",
+                        Some(self.meter.format()),
+                    )?;
+                    continue;
+                }
+                return Ok(ans);
             }
+            parse_errs = 0;
             calls.sort_by_key(|(_, n, _)| if n == "mark_prunable" { 0u8 } else { 1u8 });
 
             let only_async = calls.iter().all(|(_, n, _)| is_web_research_tool(n) || is_schedule_tool(n));
@@ -211,19 +256,30 @@ impl ProjectFactAgent {
             let mut idx = 0usize;
             while idx < calls.len() {
                 let gctx = GuardContext {
-                    contract_toml: question.to_string(),
+                    contract_toml: contract_toml.clone(),
+                    prohibitions: active_prohibs.clone(),
                     full_transcript_path: full_tx_str.clone(),
                     receipt: Some(receipt.clone()),
                     ..Default::default()
                 };
                 if calls[idx].1 == "bash" {
-                    let col = collect_bash_batch(&calls, &mut idx, self.llm.as_ref(), None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget)?;
+                    let col = match collect_bash_batch(&calls, &mut idx, self.llm.as_ref(), None, Some(&self.context_gate), &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget) {
+                        Ok(c) => c,
+                        Err(e) => { let _ = close_skipped_calls(&calls[idx..], &format!("aborted on error: {e}"), &mut self.transcript); return Err(e); }
+                    };
                     if let Some(msg) = col.aborted { close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?; return Ok(format!("ProjectFactAgent {msg}")); }
                     if !col.batch.is_empty() {
                         let res = drv.exec_guarded_bash_batch(GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, &mut receipt, &col.batch).await;
-                        if let Some(msg) = record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget, |_, _, o| o)? {
-                            close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?;
-                            return Ok(format!("ProjectFactAgent {msg}"));
+                        match record_bash_batch_results(col.batch, col.raw_args, res, None, &mut breaker, &mut pending_redirect, &mut self.transcript, &mut self.meter, &budget, |_, _, o| o) {
+                            Ok(Some(msg)) => {
+                                close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?;
+                                return Ok(format!("ProjectFactAgent {msg}"));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = close_skipped_calls(&calls[idx..], &format!("aborted on error: {e}"), &mut self.transcript);
+                                return Err(e);
+                            }
                         }
                     }
                     continue;
@@ -234,10 +290,10 @@ impl ProjectFactAgent {
                     GuardAgent::ProjectFactAgent, &self.config, self.llm.as_ref(), &gctx, cid, name, args,
                     None, Some(&mut self.context_gate), &mut breaker, &mut pending_redirect,
                     Some(&mut self.web), Some(&mut self.sched), &mut self.transcript, &mut self.meter,
-                ).await? {
-                    CommonToolOutcome::Aborted(msg) => { close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?; return Ok(format!("ProjectFactAgent {msg}")); }
-                    CommonToolOutcome::Handled { async_dispatched: d } => { async_dispatched |= d; continue; }
-                    CommonToolOutcome::NotHandled => {
+                ).await {
+                    Ok(CommonToolOutcome::Aborted(msg)) => { close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?; return Ok(format!("ProjectFactAgent {msg}")); }
+                    Ok(CommonToolOutcome::Handled { async_dispatched: d }) => { async_dispatched |= d; continue; }
+                    Ok(CommonToolOutcome::NotHandled) => {
                         self.transcript.sync_meter(&mut self.meter);
                         let hint = if self.config.web_research_enabled {
                             format!("Unknown tool '{name}'. Use `bash`, `mark_prunable`, `schedule`, or `web_research_*`.\n{}", self.meter.format())
@@ -245,6 +301,14 @@ impl ProjectFactAgent {
                             format!("Unknown tool '{name}'. Use `bash`, `mark_prunable`, or `schedule`.\n{}", self.meter.format())
                         };
                         self.transcript.push(ResponseItem::function_call_output(cid, hint))?;
+                        if let Some(msg) = breaker.track_rejection(name, args, &mut pending_redirect) {
+                            close_skipped_calls(&calls[idx..], &msg, &mut self.transcript)?;
+                            return Ok(format!("ProjectFactAgent {msg}"));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = close_skipped_calls(&calls[idx..], &format!("aborted on error: {e}"), &mut self.transcript);
+                        return Err(e);
                     }
                 }
             }
@@ -255,4 +319,16 @@ impl ProjectFactAgent {
         }
         Ok("Reached inspection step limit; summarize what is known so far.".into())
     }
+}
+
+fn extract_raw_toml(text: &str) -> String {
+    if let Some(start) = text.find("```toml") {
+        let rest = &text[start + "```toml".len()..];
+        let rest = rest.strip_prefix('\r').unwrap_or(rest);
+        let rest = rest.strip_prefix('\n').unwrap_or(rest);
+        if let Some(end) = rest.find("```") {
+            return rest[..end].trim().to_string();
+        }
+    }
+    text.to_string()
 }

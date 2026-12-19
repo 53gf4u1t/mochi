@@ -3,6 +3,7 @@ use crate::{
     config::MochiConfig,
     envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel, render_envelope},
     exa::ALL_SEARCH_CATEGORIES,
+    freehand::normalize_tool_calls,
     llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice, now_unix_ms},
     openai_types::ToolDefinition,
     prompts::{envelope_protocol_rule, extract_json_value, peers_legend, reactive_tool_execution_rule, ste100_style_rule},
@@ -54,9 +55,21 @@ pub struct ResearchNotification { pub research_id: String, pub ok: bool, pub rep
 struct WorkerGuardState { prohibitions: Vec<String>, queries_run: Vec<String>, urls_fetched: Vec<String> }
 struct WorkerSlot { handle: Option<JoinHandle<()>>, history: Arc<Mutex<Vec<ResponseItem>>>, guard_state: Arc<Mutex<WorkerGuardState>>, running: Arc<AtomicBool>, plan_norm: String }
 
+fn merge_prohibitions(dst: &mut Vec<String>, src: &[String]) {
+    for p in src {
+        let t = p.trim();
+        if !t.is_empty()
+            && !is_placeholder_sentinel(t)
+            && !dst.iter().any(|x| x.eq_ignore_ascii_case(t))
+        {
+            dst.push(t.to_string());
+        }
+    }
+}
+
 pub struct WebResearchManager {
     config: MochiConfig, llm: Arc<dyn LlmClient>, model: String, toolkit: WebToolkit, spill_dir: Option<PathBuf>,
-    session_prefix: String, max_steps: usize, sem: Arc<Semaphore>, next_id: AtomicUsize,
+    session_prefix: String, max_steps: usize, prohibitions: Vec<String>, sem: Arc<Semaphore>, next_id: AtomicUsize,
     slots: HashMap<String, WorkerSlot>, lru_order: VecDeque<String>,
     tx: mpsc::UnboundedSender<ResearchNotification>, rx: mpsc::UnboundedReceiver<ResearchNotification>,
 }
@@ -67,6 +80,7 @@ impl WebResearchManager {
         Self {
             config: MochiConfig::for_workspace("."), llm, model, toolkit, spill_dir,
             session_prefix: "mochi:global:default:web_research:worker".into(), max_steps: 0,
+            prohibitions: Vec::new(),
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WORKERS)), next_id: AtomicUsize::new(1),
             slots: HashMap::new(), lru_order: VecDeque::new(), tx, rx,
         }
@@ -74,6 +88,11 @@ impl WebResearchManager {
     pub fn with_config(mut self, config: MochiConfig) -> Self { self.config = config; self }
     pub fn with_session_prefix(mut self, prefix: impl Into<String>) -> Self { self.session_prefix = prefix.into(); self }
     pub fn with_max_steps(mut self, max_steps: usize) -> Self { self.max_steps = max_steps; self }
+    pub fn with_prohibitions(mut self, prohibitions: Vec<String>) -> Self { self.set_prohibitions(prohibitions); self }
+    pub fn set_prohibitions(&mut self, prohibitions: Vec<String>) {
+        self.prohibitions.clear();
+        merge_prohibitions(&mut self.prohibitions, &prohibitions);
+    }
     pub fn active_count(&self) -> usize { self.slots.values().filter(|s| s.running.load(Ordering::Relaxed)).count() }
     pub fn has_slot(&self, research_id: &str) -> bool { self.slots.contains_key(research_id) }
 
@@ -109,9 +128,11 @@ impl WebResearchManager {
     }
 
     pub fn spawn_packet(&mut self, pkt: &DelegationPacket, caller: Entity) -> Result<String> {
-        let toml_text = pkt.to_toml_string()?;
-        if let Some(dup_msg) = self.check_duplicate_objective(&pkt.mission.objective) { return Err(anyhow!("{dup_msg}")); }
-        let plan_norm = Self::normalize_objective(&pkt.mission.objective);
+        let mut merged_pkt = pkt.clone();
+        merge_prohibitions(&mut merged_pkt.boundaries.prohibitions, &self.prohibitions);
+        let toml_text = merged_pkt.to_toml_string()?;
+        if let Some(dup_msg) = self.check_duplicate_objective(&merged_pkt.mission.objective) { return Err(anyhow!("{dup_msg}")); }
+        let plan_norm = Self::normalize_objective(&merged_pkt.mission.objective);
         let id = format!("wr-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let now = now_unix_ms();
         let env = render_envelope(
@@ -119,7 +140,7 @@ impl WebResearchManager {
             &toml_text, &EnvelopeMeta::default(), now, now,
         );
         let history = Arc::new(Mutex::new(vec![ResponseItem::user(env)]));
-        let guard_state = Arc::new(Mutex::new(WorkerGuardState { prohibitions: pkt.boundaries.prohibitions.clone(), ..Default::default() }));
+        let guard_state = Arc::new(Mutex::new(WorkerGuardState { prohibitions: merged_pkt.boundaries.prohibitions, ..Default::default() }));
         let running = Arc::new(AtomicBool::new(true));
         let ctx = self.build_worker_ctx(id.clone(), Arc::clone(&history), Arc::clone(&guard_state), Arc::clone(&running));
         let handle = tokio::spawn(async move { run_worker_task(ctx).await });
@@ -129,15 +150,25 @@ impl WebResearchManager {
     }
 
     pub fn send_packet(&mut self, research_id: &str, pkt: &FollowUpPacket, caller: Entity) -> Result<String> {
+        self.send_packet_with_extra_prohibitions(research_id, pkt, caller, &[])
+    }
+
+    fn send_packet_with_extra_prohibitions(&mut self, research_id: &str, pkt: &FollowUpPacket, caller: Entity, extra_prohibs: &[String]) -> Result<String> {
         self.check_send_target(research_id)?;
         let delta_toml = pkt.to_toml_string()?;
         let (history, guard_state, running) = {
             let slot = self.slots.get(research_id).ok_or_else(|| anyhow!("unknown research_id '{research_id}'"))?;
             (Arc::clone(&slot.history), Arc::clone(&slot.guard_state), Arc::clone(&slot.running))
         };
+        let mut merged_extra = self.prohibitions.clone();
+        merge_prohibitions(&mut merged_extra, extra_prohibs);
         let ctx = self.build_worker_ctx(research_id.to_string(), history, guard_state, running);
         ctx.running.store(true, Ordering::Relaxed);
         let handle = tokio::spawn(async move {
+            if !merged_extra.is_empty() {
+                let mut gs = ctx.guard_state.lock().await;
+                merge_prohibitions(&mut gs.prohibitions, &merged_extra);
+            }
             let now = now_unix_ms();
             let env = render_envelope(
                 caller, EnvelopeEvent::FollowUpDelta, ReplyChannel::ReportToSender { recipient: Entity::WebResearchAgent },
@@ -238,15 +269,51 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
     );
     let step_limit = crate::config::effective_step_limit(ctx.max_steps);
     let mut breaker = RejectedCallBreaker::default();
+    let mut parse_errs = 0usize;
+    let push_notice = |hist: &mut Vec<ResponseItem>, msg: &str| {
+        let now = now_unix_ms();
+        hist.push(ResponseItem::user(render_envelope(
+            Entity::MochiRuntime, EnvelopeEvent::RuntimeNotice,
+            ReplyChannel::ReportToSender { recipient: Entity::WebResearchAgent },
+            msg, &EnvelopeMeta::default(), now, now,
+        )));
+    };
     for _ in 0..step_limit {
         let snap = ctx.history.lock().await.clone();
         let resp = ctx.llm.respond(ResponseRequest::new(&ctx.model, &snap).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&ctx.session_id)).await?;
-        ctx.history.lock().await.extend(resp.output.clone());
-        let calls: Vec<(String, String, String)> = resp.function_calls().into_iter().map(|(c, n, a)| (c.to_string(), n.to_string(), a.to_string())).collect();
+        let (out_items, calls) = normalize_tool_calls(&resp);
+        let truncated_calls = resp.incomplete_reason.is_some()
+            && (calls.is_empty() || calls.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
+        if truncated_calls {
+            parse_errs += 1;
+            if parse_errs > 5 {
+                return Err(anyhow!("WebResearchAgent exceeded truncated/empty response retry limit"));
+            }
+            let mut h = ctx.history.lock().await;
+            push_notice(
+                &mut h,
+                "Previous response was truncated mid-output; keep reasoning concise and emit valid `web_search`/`web_fetch` calls or deliver your concise cited report.",
+            );
+            continue;
+        }
+        ctx.history.lock().await.extend(out_items);
         if calls.is_empty() {
             let txt = resp.output_text().trim().to_string();
-            return Ok(if txt.is_empty() { "No facts extracted.".into() } else { txt });
+            if txt.is_empty() {
+                parse_errs += 1;
+                if parse_errs > 5 {
+                    return Err(anyhow!("WebResearchAgent exceeded empty response retry limit"));
+                }
+                let mut h = ctx.history.lock().await;
+                push_notice(
+                    &mut h,
+                    "Empty response received; emit `web_search`/`web_fetch` tool calls or deliver your concise cited report.",
+                );
+                continue;
+            }
+            return Ok(txt);
         }
+        parse_errs = 0;
         let (prohibitions, already_q, already_u) = {
             let gs = ctx.guard_state.lock().await;
             (gs.prohibitions.clone(), gs.queries_run.clone(), gs.urls_fetched.clone())
@@ -260,25 +327,28 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
             }
         })).await;
         let (mut h_guard, mut gs_guard, mut pending_redirect) = (ctx.history.lock().await, ctx.guard_state.lock().await, None::<String>);
+        let mut abort_msg: Option<String> = None;
         for (cid, name, args, res) in results {
+            if let Some(ref msg) = abort_msg {
+                h_guard.push(ResponseItem::function_call_output(cid, format!("Skipped `{name}`: {msg}")));
+                continue;
+            }
             if let Some(q) = res.ran_query { gs_guard.queries_run.push(q); }
             gs_guard.urls_fetched.extend(res.ran_urls);
             if res.blocked {
                 if let Some(msg) = breaker.track_rejection(&name, &args, &mut pending_redirect) {
-                    return Err(anyhow!("WebResearchAgent {msg}"));
+                    abort_msg = Some(msg);
                 }
-            } else {
+            } else if res.ok {
                 breaker.record_progress();
             }
             h_guard.push(ResponseItem::function_call_output(cid, res.output));
         }
+        if let Some(msg) = abort_msg {
+            return Err(anyhow!("WebResearchAgent {msg}"));
+        }
         if let Some(r) = pending_redirect {
-            let now = now_unix_ms();
-            h_guard.push(ResponseItem::user(render_envelope(
-                Entity::MochiRuntime, EnvelopeEvent::RuntimeNotice,
-                ReplyChannel::ReportToSender { recipient: Entity::WebResearchAgent },
-                &r, &EnvelopeMeta::default(), now, now,
-            )));
+            push_notice(&mut h_guard, &r);
         }
     }
     let mut snap = ctx.history.lock().await.clone();
@@ -293,7 +363,7 @@ async fn execute_worker_loop(ctx: &WorkerCtx) -> Result<String> {
     Ok(final_resp.output_text().trim().to_string())
 }
 
-struct WorkerToolOutcome { output: String, blocked: bool, ran_query: Option<String>, ran_urls: Vec<String> }
+struct WorkerToolOutcome { output: String, ok: bool, blocked: bool, ran_query: Option<String>, ran_urls: Vec<String> }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_tool_guarded(
@@ -301,14 +371,17 @@ async fn run_worker_tool_guarded(
     call_id: &str, name: &str, args: &str, already_q: &[String], already_u: &[String],
 ) -> WorkerToolOutcome {
     let Ok(v) = extract_json_value(args) else {
-        return WorkerToolOutcome { output: format!("Invalid JSON args for {name}"), blocked: true, ran_query: None, ran_urls: Vec::new() };
+        return WorkerToolOutcome { output: format!("Invalid JSON args for {name}"), ok: false, blocked: true, ran_query: None, ran_urls: Vec::new() };
     };
+    if !v.is_object() || v.get("_truncated_invalid_json").and_then(Value::as_bool) == Some(true) {
+        return WorkerToolOutcome { output: format!("Invalid JSON args for {name}"), ok: false, blocked: true, ran_query: None, ran_urls: Vec::new() };
+    }
     let t0 = Instant::now();
     match name {
         "web_search" => {
             let q = v.get("query").and_then(Value::as_str).unwrap_or("");
             let verdict = guard_web_search(config, llm, gctx, q, already_q).await;
-            if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
+            if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, ok: false, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
             let opts = SearchOptions {
                 category: v.get("category").and_then(Value::as_str),
                 limit: v.get("limit").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(8),
@@ -322,13 +395,13 @@ async fn run_worker_tool_guarded(
                 Err(e) => (false, format!("web_search error: {e}")),
             };
             emit_web_exec(config, "web_search", call_id, ok, t0.elapsed().as_millis() as u64, out.len());
-            WorkerToolOutcome { output: out, blocked: false, ran_query: ok.then(|| q.trim().to_string()), ran_urls: Vec::new() }
+            WorkerToolOutcome { output: out, ok, blocked: false, ran_query: ok.then(|| q.trim().to_string()), ran_urls: Vec::new() }
         }
         "web_fetch" => {
             let urls: Vec<String> = v.get("urls").and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).take(10).collect()).unwrap_or_default();
+                .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let verdict = guard_web_fetch(config, llm, gctx, &urls, already_u).await;
-            if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
+            if !verdict.passed { return WorkerToolOutcome { output: verdict.feedback, ok: false, blocked: true, ran_query: None, ran_urls: Vec::new() }; }
             let opts = FetchOptions {
                 format: TinyFetchFormat::parse(v.get("format").and_then(Value::as_str)),
                 render: v.get("render").and_then(Value::as_bool).unwrap_or(false),
@@ -348,9 +421,9 @@ async fn run_worker_tool_guarded(
                 }
             };
             emit_web_exec(config, "web_fetch", call_id, ok, t0.elapsed().as_millis() as u64, out.len());
-            WorkerToolOutcome { output: out, blocked: false, ran_query: None, ran_urls: succeeded_urls }
+            WorkerToolOutcome { output: out, ok, blocked: false, ran_query: None, ran_urls: succeeded_urls }
         }
-        other => WorkerToolOutcome { output: format!("Unknown tool '{other}'"), blocked: true, ran_query: None, ran_urls: Vec::new() },
+        other => WorkerToolOutcome { output: format!("Unknown tool '{other}'"), ok: false, blocked: true, ran_query: None, ran_urls: Vec::new() },
     }
 }
 
@@ -416,6 +489,9 @@ pub async fn handle_web_research_call_guarded(
     let Ok(v) = extract_json_value(args) else {
         return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: format!("Invalid JSON args for {name}") });
     };
+    if !v.is_object() || v.get("_truncated_invalid_json").and_then(Value::as_bool) == Some(true) {
+        return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: format!("Invalid JSON args for {name}") });
+    }
     let caller = agent.entity();
     Some(match name {
         "web_research_spawn" => {
@@ -432,14 +508,10 @@ pub async fn handle_web_research_call_guarded(
                 return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: "Invalid web_research_spawn packet".into() });
             };
             // Deterministically inherit active task prohibitions so downstream workers never need to copy-paste them.
-            for p in gctx.active_prohibitions() {
-                if !pkt.boundaries.prohibitions.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                    pkt.boundaries.prohibitions.push(p);
-                }
-            }
+            merge_prohibitions(&mut pkt.boundaries.prohibitions, &gctx.active_prohibitions());
             match mgr.spawn_packet(&pkt, caller) {
                 Ok(id) => WebResearchCallOutcome { dispatched: true, blocked: false, output: format!("ok ({id})") },
-                Err(e) => WebResearchCallOutcome { dispatched: false, blocked: false, output: format!("web_research_spawn error: {e}") },
+                Err(e) => WebResearchCallOutcome { dispatched: false, blocked: true, output: format!("web_research_spawn error: {e}") },
             }
         }
         "web_research_send" => {
@@ -453,9 +525,9 @@ pub async fn handle_web_research_call_guarded(
             let Ok(pkt) = FollowUpPacket::parse_and_validate_stage1(&v) else {
                 return Some(WebResearchCallOutcome { dispatched: false, blocked: true, output: "Invalid FollowUpPacket".into() });
             };
-            match mgr.send_packet(rid, &pkt, caller) {
+            match mgr.send_packet_with_extra_prohibitions(rid, &pkt, caller, &gctx.active_prohibitions()) {
                 Ok(out) => WebResearchCallOutcome { dispatched: true, blocked: false, output: out },
-                Err(e) => WebResearchCallOutcome { dispatched: false, blocked: false, output: format!("web_research_send error: {e}") },
+                Err(e) => WebResearchCallOutcome { dispatched: false, blocked: true, output: format!("web_research_send error: {e}") },
             }
         }
         _ => {

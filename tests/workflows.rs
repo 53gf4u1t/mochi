@@ -421,15 +421,41 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
         (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
     ];
 
-    // Queue 2 turns each for 2 concurrent ExecutorLoops running in isolated worktrees
+    // Per-session deterministic mock queues so both parallel worktree Executors run concurrently with zero FIFO race!
+    struct KeyedParallelMock {
+        queues: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<Vec<ResponseItem>>>>,
+    }
+    #[async_trait]
+    impl mochi::llm::LlmClient for KeyedParallelMock {
+        async fn respond(&self, req: mochi::llm::ResponseRequest<'_>) -> Result<mochi::llm::ModelResponse> {
+            let sid = req.session_id.unwrap_or("");
+            let key = if sid.contains("probe_alpha") { "alpha" } else { "beta" };
+            let mut g = self.queues.lock().unwrap();
+            let output = g.get_mut(key).and_then(|q| q.pop_front()).unwrap_or_default();
+            Ok(mochi::llm::ModelResponse {
+                output,
+                input_tokens: 100, output_tokens: 20, cached_tokens: 0, reasoning_tokens: 0,
+                cost_usd: 0.0, incomplete_reason: None, model: String::new(), routed_model: None,
+            })
+        }
+        async fn decide_batch(
+            &self, _model: &str, _state: serde_json::Value, questions: &[mochi::llm::DecisionChoice<'_>], _session_id: Option<&str>,
+        ) -> Result<Option<mochi::llm::DecisionBatch>> {
+            Ok(Some(mochi::llm::DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), 0.99)).collect())))
+        }
+    }
     let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
     let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
-    let llm = Arc::new(MockLlmClient::new([
+    let mut qs = std::collections::HashMap::new();
+    qs.insert("alpha".to_string(), std::collections::VecDeque::from([
         vec![p1.clone(), ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha deliverable"}"#)],
-        vec![p1, ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta deliverable"}"#)],
         vec![p2.clone(), ResponseItem::function_call("d1", "done", r#"{"summary":"alpha done cleanly","reason":"alpha.txt created and verified in worktree"}"#)],
+    ]));
+    qs.insert("beta".to_string(), std::collections::VecDeque::from([
+        vec![p1, ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta deliverable"}"#)],
         vec![p2, ResponseItem::function_call("d2", "done", r#"{"summary":"beta done cleanly","reason":"beta.txt created and verified in worktree"}"#)],
     ]));
+    let llm: Arc<dyn mochi::llm::LlmClient> = Arc::new(KeyedParallelMock { queues: std::sync::Mutex::new(qs) });
 
     let results = run_parallel_worktrees(
         &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None, None, None,
@@ -493,5 +519,129 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
     assert!(format!("{:?}", calls[4].input).contains("probe_two"), "Merger Executor must receive conflicting branch name");
     let branches = String::from_utf8_lossy(&Command::new("git").args(["-C", &ws.display().to_string(), "branch"]).output()?.stdout).to_string();
     assert!(!branches.contains("mochi/wip-"), "merged wip branches must be cleaned up, got: {branches}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_anti_spin_gate_json_notice_and_probe_tamper_fail_closed() -> Result<()> {
+    // Part A (B2 Option 1): `--json` emits RuntimeNotice on CircuitBreaker trip, anti-spin gate blocks
+    // 5th identical unchanged `mochi probe run --json` at `threshold * 2 = 4`, and a real workspace edit unlocks it!
+    let dir = tempdir()?;
+    let ws = dir.path();
+    fs::write(ws.join("answer.txt"), "0\n")?;
+    let mut cfg = MochiConfig::for_workspace(ws);
+    cfg.circuit_breaker_threshold = 2;
+    fs::create_dir_all(cfg.probes_dir())?;
+    let probe_dir = cfg.probes_dir().join("ans_probe");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    let bin_dir = cfg.cache_dir.join("probe_bins");
+    fs::write(
+        probe_dir.join("probe.rs"),
+        r####"//! @id: ans-probe
+//! @summary: Verify answer.txt holds 42
+//! @rationale: Anti-spin gate integration test
+//! @stake: 5
+use std::io::{self, Read};
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"ans_probe","spec_code":"observed.val == 42"}"#);
+    } else if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if !obs.contains("\"val\":42") { eprintln!("expected val=42, got {obs}"); std::process::exit(1); }
+    }
+}"####,
+    )?;
+    fs::write(probe_dir.join("public/c1.json"), r#"{"action":"read","payload":{},"expected":{"val":42}}"#)?;
+    fs::write(
+        probe_dir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, os, sys\nws = os.environ.get('MOCHI_WORKSPACE', os.getcwd())\nfor l in sys.stdin:\n r = json.loads(l)\n if r.get('op') == 'finalize': print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True); break\n v = int(open(os.path.join(ws, 'answer.txt')).read().strip())\n print(json.dumps({'id': r['id'], 'ok': True, 'output': {'val': v}}), flush=True)\n",
+    )?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let probe = load_rust_probe_caged(&probe_dir, &bin_dir, None, true)?;
+
+    let llm = MockLlmClient::new([
+        mochi::llm::MockReply(vec![
+            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("b1", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"baseline check 1"}"#),
+        ]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 2 trips breaker"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b3", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 3"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b4", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 4 hits anti-spin threshold"}"#)]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("b5", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 5 must hit anti-spin gate"}"#)]),
+        mochi::llm::MockReply(vec![
+            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+            ResponseItem::function_call("b6", "bash", r#"{"command":"printf '42\n' > answer.txt && mochi probe run","timeout_sec":30,"reason":"fix workspace and verify probe unlocks"}"#),
+        ]),
+        mochi::llm::MockReply(vec![ResponseItem::function_call("d1", "done", r#"{"summary":"Updated answer.txt to 42 and verified ans_probe passes"}"#)]),
+    ]);
+    let mut events = Vec::new();
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe.clone()], None, &NoopSpec).with_readonly_probe_paths(vec![probe_dir.clone()]);
+    let outcome = exec.run("Make answer.txt contain 42", &mut |ev| events.push(ev)).await?;
+    assert!(matches!(outcome, ExecutorOutcome::Done { .. }), "expected Done after edit unlocked anti-spin gate, got {outcome:?}");
+
+    let all_inputs: String = llm.recorded_calls().iter().flat_map(|c| c.input.iter()).map(|it| it.text()).collect::<Vec<_>>().join("\n");
+    assert!(all_inputs.contains("CIRCUIT_BREAKER_TRIPPED") && all_inputs.contains("Event: Runtime Notice"), "--json trip must inject RuntimeNotice envelope");
+    assert!(all_inputs.contains("ANTI-SPIN GATE"), "5th unchanged failing probe run must be structurally blocked by ANTI-SPIN GATE");
+
+    // Part B (A2.1): ProbeTamperError must fail closed inside ExecutorLoop (never swallowed into bash output or soft done rejection)!
+    let dir2 = tempdir()?;
+    let ws2 = dir2.path();
+    fs::write(ws2.join("answer.txt"), "42\n")?;
+    let mut cfg2 = MochiConfig::for_workspace(ws2);
+    cfg2.sandbox_enabled = false;
+    fs::create_dir_all(cfg2.probes_dir())?;
+    let pdir2 = cfg2.probes_dir().join("ans_probe");
+    fs::create_dir_all(pdir2.join("public"))?;
+    fs::copy(probe_dir.join("probe.rs"), pdir2.join("probe.rs"))?;
+    fs::copy(probe_dir.join("public/c1.json"), pdir2.join("public/c1.json"))?;
+    fs::copy(probe_dir.join("adapter"), pdir2.join("adapter"))?;
+    let probe2 = load_rust_probe_caged(&pdir2, &cfg2.cache_dir.join("probe_bins"), None, false)?;
+
+    // Tamper probe.rs right before `done` (simulating out-of-band tamper): `try_finalize_done` MUST propagate `ProbeTamperError` as `Err`!
+    let pdir2_hook = pdir2.clone();
+    struct TamperingMock {
+        calls: std::sync::atomic::AtomicUsize,
+        pdir: PathBuf,
+    }
+    #[async_trait]
+    impl mochi::llm::LlmClient for TamperingMock {
+        async fn respond(&self, _req: mochi::llm::ResponseRequest<'_>) -> Result<mochi::llm::ModelResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let output = match n {
+                0 => vec![
+                    ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+                    ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok","timeout_sec":5,"reason":"recon"}"#),
+                ],
+                _ => {
+                    // Unauthorized modification to probe.rs outside ProbeWriteGuard
+                    let _ = fs::write(self.pdir.join("probe.rs"), "// TAMPERED\nfn main() {}\n");
+                    vec![
+                        ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
+                        ResponseItem::function_call("d1", "done", r#"{"summary":"Attempting done after unauthorized probe tamper"}"#),
+                    ]
+                }
+            };
+            Ok(mochi::llm::ModelResponse {
+                output, input_tokens: 50, output_tokens: 20, cached_tokens: 0, reasoning_tokens: 0,
+                cost_usd: 0.0, incomplete_reason: None, model: String::new(), routed_model: None,
+            })
+        }
+        async fn decide_batch(
+            &self, _model: &str, _state: serde_json::Value, questions: &[mochi::llm::DecisionChoice<'_>], _session_id: Option<&str>,
+        ) -> Result<Option<mochi::llm::DecisionBatch>> {
+            Ok(Some(mochi::llm::DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), 0.99)).collect())))
+        }
+    }
+    let t_llm = TamperingMock { calls: AtomicUsize::new(0), pdir: pdir2_hook };
+    let mut exec2 = ExecutorLoop::new(&cfg2, &t_llm, vec![probe2], None, &NoopSpec).with_readonly_probe_paths(vec![pdir2]);
+    let tamper_err = exec2.run("Verify tamper fail-closed", &mut |_| {}).await.expect_err("unauthorized probe tamper MUST fail closed");
+    assert!(
+        tamper_err.downcast_ref::<mochi::freehand::ProbeTamperError>().is_some()
+            || tamper_err.to_string().contains("PROBE INTEGRITY VIOLATION"),
+        "expected ProbeTamperError, got: {tamper_err:#}"
+    );
     Ok(())
 }

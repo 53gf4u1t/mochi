@@ -25,9 +25,16 @@ fn webpki_rustls_client_config() -> rustls::ClientConfig {
 /// Builds a `reqwest::Client` using OS platform CA certs first, falling back to bundled Mozilla
 /// `webpki-roots` when running inside minimal containers that ship without `/etc/ssl/certs`.
 pub fn build_http_client(configure: impl Fn(ClientBuilder) -> ClientBuilder) -> Result<Client> {
-    match configure(Client::builder()).build() {
+    let with_defaults = |b: ClientBuilder| {
+        configure(
+            b.tcp_keepalive(Duration::from_secs(30))
+                .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+                .http2_keep_alive_while_idle(true),
+        )
+    };
+    match with_defaults(Client::builder()).build() {
         Ok(c) => Ok(c),
-        Err(native_err) => configure(Client::builder().tls_backend_preconfigured(webpki_rustls_client_config()))
+        Err(native_err) => with_defaults(Client::builder().tls_backend_preconfigured(webpki_rustls_client_config()))
             .build()
             .with_context(|| format!("initialize TLS HTTP client (system certs failed: {native_err})")),
     }
