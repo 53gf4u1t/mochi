@@ -18,7 +18,7 @@ use crate::{
     system_log::SystemLogLlmClient,
     theme::ThemePalette,
     tui_state::PendingEscalation,
-    worktree::{is_git_workspace, run_parallel_worktrees},
+    worktree::{WorktreeEventCb, run_parallel_worktrees, should_use_worktrees},
 };
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -287,9 +287,16 @@ async fn run_loaded_probes(
     let approver = terminal_or_deny_approver(cfg, true);
     let (specifier, judge) = prepare_probe_exec(cfg, settings, &llm, active_hub.as_ref());
     let wrapped: Vec<_> = specs.into_iter().map(|(p, s)| (Some(p), s)).collect();
-    if is_git_workspace(&cfg.workspace_dir) && wrapped.len() > 1 {
+    if should_use_worktrees(&cfg.workspace_dir, wrapped.len(), false) {
         let (mut lines, mut escalations) = (Vec::new(), Vec::new());
-        let results = run_parallel_worktrees(cfg, llm, wrapped, judge, specifier, task, 4, Some(approver), active_hub).await?;
+        let ledger_path = cfg.ledger_path();
+        let wt_ev: WorktreeEventCb = Arc::new(move |_, ev| {
+            if let ExecutorEvent::ProbeFinished { probe_name, passed, .. } = ev {
+                let st = if passed { RequirementStatus::Pass } else { RequirementStatus::Fail };
+                let _ = LivingLedger::update_locked(&ledger_path, |mut prev| { prev.set_probe_status(&probe_name, st); Ok(prev) });
+            }
+        });
+        let results = run_parallel_worktrees(cfg, llm, wrapped, judge, specifier, task, 4, Some(approver), active_hub, Some(wt_ev)).await?;
         let _ = LivingLedger::update_locked(&cfg.ledger_path(), |mut prev| {
             for r in &results {
                 let st = match &r.outcome {

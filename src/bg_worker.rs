@@ -19,7 +19,7 @@ use crate::{
     session::SessionStore,
     system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals},
     tui_state::{PendingEscalation, PendingProviderError, PipelinePhase, RetryableAction, UiUpdate},
-    worktree::{is_git_workspace, run_parallel_worktrees},
+    worktree::{WorktreeEventCb, run_parallel_worktrees, should_use_worktrees},
 };
 use std::{io::{self, IsTerminal}, path::PathBuf, sync::{Arc, Mutex}};
 use tokio::sync::mpsc;
@@ -295,8 +295,26 @@ pub fn spawn_background_pipeline_worker(
 
                 let (spec, judge) = prepare_probe_exec(&config, &settings, &llm, active_hub.as_ref());
                 let wrapped: Vec<_> = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
-                if (wrapped.len() > 1 || resume_probe.is_some()) && is_git_workspace(&config.workspace_dir) {
-                    match run_parallel_worktrees(&config, Arc::clone(&llm), wrapped, judge, spec, &kickoff_note, 4, Some(Arc::clone(&approver)), active_hub).await {
+                if should_use_worktrees(&config.workspace_dir, wrapped.len(), resume_probe.is_some()) {
+                    let (ui_ev, conv_ev, lpath_ev, appeals) = (ui_tx.clone(), scoped_conv.clone(), config.ledger_path(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+                    let appeals_ev = Arc::clone(&appeals);
+                    let wt_ev: WorktreeEventCb = Arc::new(move |_, ev| {
+                        let status = match &ev {
+                            ExecutorEvent::ProbeFinished { probe_name, passed, .. } => Some((probe_name.clone(), if *passed { RequirementStatus::Pass } else { RequirementStatus::Fail })),
+                            ExecutorEvent::CircuitTripped { probe_name, .. } => {
+                                appeals_ev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                Some((probe_name.clone(), RequirementStatus::Appeal))
+                            }
+                            _ => None,
+                        };
+                        if let Some((pname, st)) = status
+                            && let Ok(updated) = LivingLedger::update_locked(&lpath_ev, |mut prev| { prev.set_probe_status(&pname, st); Ok(prev) })
+                        {
+                            emit_scoped(&ui_ev, conv_ev.as_deref(), UiUpdate::LedgerUpdated(updated));
+                        }
+                        emit_scoped(&ui_ev, conv_ev.as_deref(), UiUpdate::ExecEvent(ev));
+                    });
+                    match run_parallel_worktrees(&config, Arc::clone(&llm), wrapped, judge, spec, &kickoff_note, 4, Some(Arc::clone(&approver)), active_hub, Some(wt_ev)).await {
                         Ok(rs) => {
                             for r in &rs {
                                 if let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
@@ -310,7 +328,7 @@ pub fn spawn_background_pipeline_worker(
                             emit(UiUpdate::LedgerUpdated(ledger));
                             emit(UiUpdate::ExecFinished(format!("Background worktrees done: {} probe(s)", rs.len())));
                             let all_passed = !rs.is_empty() && rs.iter().all(|r| r.merged && r.merge_conflict.is_none());
-                            spawn_post_task_evolution_if_needed(config.clone(), Arc::clone(&llm), ui_tx.clone(), scoped_conv.clone(), all_passed, format!("Parallel worktrees completed ({} probe(s))", rs.len()), 0);
+                            spawn_post_task_evolution_if_needed(config.clone(), Arc::clone(&llm), ui_tx.clone(), scoped_conv.clone(), all_passed, format!("Parallel worktrees completed ({} probe(s))", rs.len()), appeals.load(std::sync::atomic::Ordering::Relaxed));
                         }
                         Err(e) => emit(UiUpdate::ProviderError(role_error(&settings, ModelRole::Executor, format!("Worktree exec error: {e}"), None))),
                     }

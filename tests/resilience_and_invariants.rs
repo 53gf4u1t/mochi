@@ -465,7 +465,7 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
             ResponseItem::function_call("d1", "done", r#"{"summary":"sub done cleanly","reason":"created out.txt and where.txt inside monorepo subdir"}"#),
         ],
     ]));
-    let results = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None, None).await?;
+    let results = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None, None, None).await?;
     assert!(results[0].merged);
     assert!(sub.join("out.txt").exists(), "file must merge into packages/sub/out.txt, not repo root");
     assert!(!repo.join("out.txt").exists(), "must NOT write into repo root");

@@ -129,15 +129,159 @@ struct WorkspaceRoSnapshot {
 #[derive(Default)]
 struct SharedRoSlot {
     active: usize,
+    baseline_epoch: u64,
     baseline: Option<Arc<WorkspaceRoSnapshot>>,
 }
 
 struct RoActiveLease {
     kind: RoGuardKind,
     root: PathBuf,
+    skip_build_dirs: bool,
+    baseline_epoch: u64,
     slot: Option<Arc<tokio::sync::Mutex<SharedRoSlot>>>,
     snap: Arc<WorkspaceRoSnapshot>,
     exempt: Vec<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WritableGrantKey {
+    root: PathBuf,
+    excluded: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct WritableGrantState {
+    active: usize,
+    last_epoch: u64,
+}
+
+#[derive(Default)]
+struct WritableRegistry {
+    epoch: u64,
+    grants: HashMap<WritableGrantKey, WritableGrantState>,
+}
+
+fn writable_registry() -> &'static Mutex<WritableRegistry> {
+    static REG: OnceLock<Mutex<WritableRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(WritableRegistry::default()))
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn is_path_exempt(path: &Path, exempt: &[PathBuf]) -> bool {
+    exempt.iter().any(|ex| path == ex || path.starts_with(ex))
+}
+
+fn is_writer_ignored_by_ro(w_root: &Path, ro_root: &Path, skip_build_dirs: bool, ro_exempt: &[PathBuf]) -> bool {
+    if is_path_exempt(w_root, ro_exempt) { return true; }
+    if skip_build_dirs && let Ok(rel) = w_root.strip_prefix(ro_root)
+        && rel.components().any(|c| c.as_os_str().to_str().is_some_and(|s| RO_SKIP_DIRS.contains(&s)))
+    {
+        return true;
+    }
+    false
+}
+
+impl WritableRegistry {
+    fn current_epoch(&self) -> u64 { self.epoch }
+
+    fn prune_stale(&mut self) {
+        if self.grants.len() > 256 {
+            let cutoff = self.epoch.saturating_sub(1024);
+            self.grants.retain(|_, st| st.active > 0 || st.last_epoch >= cutoff);
+        }
+    }
+
+    fn acquire(&mut self, keys: &[WritableGrantKey]) {
+        if keys.is_empty() { return; }
+        self.epoch = self.epoch.wrapping_add(1);
+        let ep = self.epoch;
+        for k in keys {
+            let st = self.grants.entry(k.clone()).or_default();
+            st.active += 1;
+            st.last_epoch = ep;
+        }
+    }
+
+    fn release(&mut self, keys: &[WritableGrantKey]) {
+        if keys.is_empty() { return; }
+        self.epoch = self.epoch.wrapping_add(1);
+        let ep = self.epoch;
+        for k in keys {
+            if let Some(st) = self.grants.get_mut(k) {
+                st.active = st.active.saturating_sub(1);
+                st.last_epoch = ep;
+            }
+        }
+        self.prune_stale();
+    }
+
+    fn note_write(&mut self, root: PathBuf) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let st = self.grants.entry(WritableGrantKey { root, excluded: Vec::new() }).or_default();
+        st.last_epoch = self.epoch;
+        self.prune_stale();
+    }
+
+    fn had_concurrent_writer(&self, ro_root: &Path, skip_build_dirs: bool, ro_exempt: &[PathBuf], baseline_epoch: u64) -> bool {
+        self.grants.iter().any(|(k, st)| {
+            if st.active == 0 && st.last_epoch <= baseline_epoch { return false; }
+            if is_writer_ignored_by_ro(&k.root, ro_root, skip_build_dirs, ro_exempt) { return false; }
+            if k.excluded.iter().any(|ex| ro_root == ex || ro_root.starts_with(ex)) { return false; }
+            paths_overlap(ro_root, &k.root)
+        })
+    }
+}
+
+struct WritableActiveLease {
+    keys: Vec<WritableGrantKey>,
+}
+
+impl Drop for WritableActiveLease {
+    fn drop(&mut self) {
+        if !self.keys.is_empty() {
+            writable_registry().lock().unwrap_or_else(|e| e.into_inner()).release(&self.keys);
+        }
+    }
+}
+
+/// Records an authorized Rust-side write (e.g., git merge into repo root or Specifier writing `meta.toml`)
+/// so concurrent `--no-sandbox` read-only snapshot guards on that path never revert it.
+pub(crate) fn note_authorized_write(path: &Path) {
+    let canon = canonicalize_best_effort(path);
+    writable_registry().lock().unwrap_or_else(|e| e.into_inner()).note_write(canon);
+}
+
+fn collect_authorized_writable_grants(policy: &SandboxPolicy) -> Vec<WritableGrantKey> {
+    if policy.enabled { return Vec::new(); }
+    let mut grants = Vec::new();
+    if !policy.workspace_readonly && policy.project_root.is_dir() {
+        let mut excluded: Vec<PathBuf> = policy.protected_probe_dirs.iter().map(|p| canonicalize_best_effort(p)).collect();
+        if let Some(ref orig) = policy.protected_repo_root {
+            let canon_orig = canonicalize_best_effort(orig);
+            let canon_ws = canonicalize_best_effort(&policy.project_root);
+            if canon_orig != canon_ws { excluded.push(canon_orig); }
+        }
+        excluded.sort();
+        excluded.dedup();
+        grants.push(WritableGrantKey { root: canonicalize_best_effort(&policy.project_root), excluded });
+    }
+    if let Ok(g) = policy.extra_allowed.read() {
+        for p in g.iter() {
+            grants.push(WritableGrantKey { root: canonicalize_best_effort(p), excluded: Vec::new() });
+        }
+    }
+    grants
+}
+
+fn acquire_writable_lease(policy: &SandboxPolicy) -> WritableActiveLease {
+    let keys = collect_authorized_writable_grants(policy);
+    if !keys.is_empty() {
+        writable_registry().lock().unwrap_or_else(|e| e.into_inner()).acquire(&keys);
+    }
+    WritableActiveLease { keys }
 }
 
 impl Drop for RoActiveLease {
@@ -203,9 +347,10 @@ async fn acquire_ro_leases(policy: &SandboxPolicy) -> Result<Vec<RoActiveLease>>
     for (root, skip_build_dirs, kind, exempt) in targets {
         let slot = ws_ro_slot(&root, skip_build_dirs);
         let mut g = slot.lock().await;
-        let snap = match &g.baseline {
-            Some(existing) => Arc::clone(existing),
+        let (snap, baseline_epoch) = match &g.baseline {
+            Some(existing) => (Arc::clone(existing), g.baseline_epoch),
             None => {
+                let snap_epoch = writable_registry().lock().unwrap_or_else(|e| e.into_inner()).current_epoch();
                 let (r, ex) = (root.clone(), exempt.clone());
                 let captured = Arc::new(
                     tokio::task::spawn_blocking(move || capture_ro_snapshot(r, skip_build_dirs, ex))
@@ -213,12 +358,13 @@ async fn acquire_ro_leases(policy: &SandboxPolicy) -> Result<Vec<RoActiveLease>>
                         .context("readonly snapshot panicked")?,
                 );
                 g.baseline = Some(Arc::clone(&captured));
-                captured
+                g.baseline_epoch = snap_epoch;
+                (captured, snap_epoch)
             }
         };
         g.active += 1;
         drop(g);
-        leases.push(RoActiveLease { kind, root, slot: Some(slot), snap, exempt });
+        leases.push(RoActiveLease { kind, root, skip_build_dirs, baseline_epoch, slot: Some(slot), snap, exempt });
     }
     Ok(leases)
 }
@@ -228,10 +374,18 @@ async fn verify_and_release_ro_leases(leases: Vec<RoActiveLease>) -> Result<Vec<
     for mut lease in leases {
         let Some(slot) = lease.slot.take() else { continue; };
         let mut g = slot.lock().await;
-        let (snap, exempt) = (Arc::clone(&lease.snap), lease.exempt.clone());
-        let touched = tokio::task::spawn_blocking(move || verify_and_revert_ro_snapshot(&snap, &exempt))
-            .await
-            .context("readonly verify panicked")?;
+        let concurrent_writer = writable_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .had_concurrent_writer(&lease.root, lease.skip_build_dirs, &lease.exempt, lease.baseline_epoch);
+        let touched = if concurrent_writer {
+            Vec::new()
+        } else {
+            let (snap, exempt) = (Arc::clone(&lease.snap), lease.exempt.clone());
+            tokio::task::spawn_blocking(move || verify_and_revert_ro_snapshot(&snap, &exempt))
+                .await
+                .context("readonly verify panicked")?
+        };
         g.active = g.active.saturating_sub(1);
         if g.active == 0 { g.baseline = None; }
         drop(g);
@@ -407,7 +561,9 @@ pub async fn run_bash_sandboxed_ms(
     let clamped_ms = timeout_ms.clamp(50, max_timeout_sec.max(1).saturating_mul(1000));
     let (started, mut extra_once, mut allow_net) = (Instant::now(), Vec::new(), false);
     let ro_leases = acquire_ro_leases(policy).await?;
+    let writable_lease = acquire_writable_lease(policy);
     let mut out = run_caged_command_with_net(workspace.as_ref(), command, clamped_ms, policy, &extra_once, allow_net).await?;
+    drop(writable_lease);
     if !ro_leases.is_empty() {
         let violations = verify_and_release_ro_leases(ro_leases).await?;
         if let Some((kind, root, touched)) = violations.into_iter().next() {

@@ -120,7 +120,7 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
         vec![p2.clone(), mochi::llm::ResponseItem::function_call("d1", "done", r#"{"summary":"alpha deliverable written","reason":"alpha.txt created and verified in isolated worktree"}"#)],
         vec![p2, mochi::llm::ResponseItem::function_call("d2", "done", r#"{"summary":"beta deliverable written","reason":"beta.txt created and verified in isolated worktree"}"#)],
     ]));
-    let res = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None, None).await?;
+    let res = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None, None, None).await?;
     assert_eq!(res.len(), 2);
     assert!(res.iter().all(|r| r.merged));
     assert!(store.executor_transcript_path(&proj.id, &conv.id, "probe_alpha").exists());
@@ -792,5 +792,222 @@ async fn no_sandbox_guards_readonly_probe_folder_and_worktree_orig_repo() -> Res
     assert_ne!(hash_probe_tree(&probe_dir)?, orig_probe_hash, "stray target/ in probe_dir must change hash_probe_tree");
     fs::remove_dir_all(probe_dir.join("target"))?;
     assert_eq!(hash_probe_tree(&probe_dir)?, orig_probe_hash);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_sandbox_concurrent_writer_never_reverted_by_ro_guard_and_boundaries_hold() -> Result<()> {
+    use mochi::config::MochiConfig;
+    use mochi::sandbox::SandboxPolicy;
+    use mochi::shell::run_bash_sandboxed;
+    use std::time::Duration;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("app");
+    fs::create_dir_all(ws.join("scripts"))?;
+    fs::write(ws.join("scripts/release.ts"), "export const v = 1;\n")?;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    let probe_dir = cfg.probes_dir().join("fix-release");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    fs::create_dir_all(cfg.conv_scratchpad_dir())?;
+    fs::write(probe_dir.join("probe.rs"), "// v1\nfn main() {}\n")?;
+
+    let exploiter_pol = SandboxPolicy::from_config(&cfg)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true)
+        .with_protected_probe_dir(probe_dir.clone());
+    let executor_pol = SandboxPolicy::from_config(&cfg)
+        .with_protected_probe_dir(probe_dir.clone());
+    let specifier_pol = SandboxPolicy::from_config(&cfg)
+        .with_workspace_readonly(true)
+        .with_scratchpad_only_writes(true);
+    specifier_pol.add_allowed_path(probe_dir.clone());
+
+    // A. Concurrent Exploiter (workspace_readonly) + Direct Executor (writable on ws):
+    //    Exploiter's RO guard must NOT revert Executor's edits or falsely deny Exploiter.
+    let exp_task = tokio::spawn({
+        let (ws_c, pol_c) = (ws.clone(), exploiter_pol.clone());
+        async move { run_bash_sandboxed(&ws_c, "sleep 0.35 && echo exploiter_ok", 10, 30, &pol_c, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let exec_res = run_bash_sandboxed(
+        &ws,
+        "mkdir -p dist && printf 'export const v = 2;\\n' > scripts/release.ts && printf 'bundle' > dist/client-entry.js",
+        10, 30, &executor_pol, None,
+    ).await?;
+    let exp_res = exp_task.await??;
+    assert!(!exec_res.sandbox_denied && exec_res.exit_code == Some(0), "executor write must succeed: {exec_res:?}");
+    assert!(!exp_res.sandbox_denied && exp_res.exit_code == Some(0), "concurrent RO command must not be falsely denied: {exp_res:?}");
+    assert_eq!(fs::read_to_string(ws.join("scripts/release.ts"))?, "export const v = 2;\n", "executor edit must survive concurrent RO guard");
+    assert_eq!(fs::read_to_string(ws.join("dist/client-entry.js"))?, "bundle", "executor created artifact must survive concurrent RO guard");
+
+    // B. Nested `.mochi/probes/...` security boundary: Executor's own writable grant on `ws` must NOT weaken its ReadonlyProbe guard!
+    let tamper = run_bash_sandboxed(
+        &ws,
+        &format!("printf 'HACKED' > '{}/probe.rs'", probe_dir.display()),
+        10, 30, &executor_pol, None,
+    ).await?;
+    assert!(tamper.sandbox_denied && tamper.stderr.contains("SANDBOX DENIED [readonly_probe]"), "executor must still be blocked from editing probe_dir: {tamper:?}");
+    assert_eq!(fs::read_to_string(probe_dir.join("probe.rs"))?, "// v1\nfn main() {}\n");
+
+    // C. Concurrent Specifier (extra_allowed = probe_dir) + Executor (protected_probe_dirs = probe_dir):
+    //    Executor's ReadonlyProbe guard must NOT revert Specifier's legitimate hardening patch!
+    let exec_wait = tokio::spawn({
+        let (ws_c, pol_c) = (ws.clone(), executor_pol.clone());
+        async move { run_bash_sandboxed(&ws_c, "sleep 0.35 && echo exec_wait_ok", 10, 30, &pol_c, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let spec_res = run_bash_sandboxed(
+        &ws,
+        &format!("printf '// v2 hardened\\nfn main() {{}}\\n' > '{}/probe.rs'", probe_dir.display()),
+        10, 30, &specifier_pol, None,
+    ).await?;
+    let exec_wait_res = exec_wait.await??;
+    assert!(!spec_res.sandbox_denied && spec_res.exit_code == Some(0), "specifier patch must succeed: {spec_res:?}");
+    assert!(!exec_wait_res.sandbox_denied && exec_wait_res.exit_code == Some(0), "executor must not falsely trigger readonly_probe on specifier patch: {exec_wait_res:?}");
+    assert_eq!(fs::read_to_string(probe_dir.join("probe.rs"))?, "// v2 hardened\nfn main() {}\n");
+
+    // D. Sequential enforcement after writers finish: Exploiter trying to edit `ws` alone MUST still be caught & reverted!
+    let exp_bad = run_bash_sandboxed(&ws, "printf 'CLOBBERED' > scripts/release.ts", 10, 30, &exploiter_pol, None).await?;
+    assert!(exp_bad.sandbox_denied && exp_bad.stderr.contains("SANDBOX DENIED [workspace_readonly]"), "solo RO violation must still be reverted: {exp_bad:?}");
+    assert_eq!(fs::read_to_string(ws.join("scripts/release.ts"))?, "export const v = 2;\n");
+    Ok(())
+}
+
+#[test]
+fn should_use_worktrees_isolates_clean_single_probe_and_preserves_dirty_wip() -> Result<()> {
+    use mochi::worktree::{is_clean_git_workspace, should_use_worktrees};
+    use std::process::Command;
+
+    let tmp = tempdir()?;
+    let non_git = tmp.path().join("plain");
+    fs::create_dir_all(&non_git)?;
+    assert!(!is_clean_git_workspace(&non_git));
+    assert!(!should_use_worktrees(&non_git, 1, true));
+
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status()?.success());
+    fs::write(repo.join("README.md"), "init\n")?;
+    assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(&repo).status()?.success());
+
+    assert!(is_clean_git_workspace(&repo));
+    assert!(should_use_worktrees(&repo, 1, false), "clean git repo must isolate even a 1-Probe Executor in a worktree");
+    assert!(!should_use_worktrees(&repo, 0, true), "0 probes must never spawn worktrees");
+
+    // Dirty uncommitted WIP: 1-Probe non-forced stays direct in workspace to preserve WIP; 2+ or forced still uses worktrees.
+    fs::write(repo.join("wip.txt"), "uncommitted\n")?;
+    assert!(!is_clean_git_workspace(&repo));
+    assert!(!should_use_worktrees(&repo, 1, false), "dirty 1-Probe repo must preserve local WIP");
+    assert!(should_use_worktrees(&repo, 2, false));
+    assert!(should_use_worktrees(&repo, 1, true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_probe_worktree_reconciles_gitignored_artifact_after_merge_and_streams_events() -> Result<()> {
+    use mochi::executor::ExecutorEvent;
+    use mochi::llm::ResponseItem;
+    use mochi::rust_probe::load_rust_probe_caged;
+    use mochi::worktree::{WorktreeEventCb, run_parallel_worktrees};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempdir()?;
+    let ws = dir.path();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
+    fs::write(ws.join(".gitignore"), "dist/\n")?;
+    fs::write(ws.join("build.sh"), "#!/bin/sh\nmkdir -p dist && echo old > dist/out.txt\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(ws.join("build.sh"), fs::Permissions::from_mode(0o755))?;
+    }
+    assert!(Command::new("git").args(["add", ".gitignore", "build.sh"]).current_dir(ws).status()?.success());
+    assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(ws).status()?.success());
+
+    let mut cfg = MochiConfig::for_workspace(ws);
+    cfg.sandbox_enabled = false;
+    cfg.max_hardening_rounds = 0;
+    let probe_dir = cfg.probes_dir().join("emit-dist");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    fs::create_dir_all(probe_dir.join("private"))?;
+    fs::write(
+        probe_dir.join("probe.rs"),
+        r####"//! @id: emit-dist
+//! @summary: dist/out.txt contains fresh
+//! @rationale: Verify gitignored dist/ artifact exists in final workspace
+//! @context: Post-merge check for gitignored outputs
+//! @stake: 5
+use std::io::{self, Read};
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"emit-dist","spec_code":"observed.content == expected.content"}"#);
+    } else if args.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); io::stdin().read_to_string(&mut s).unwrap();
+        let obs = s.split("\"observed\"").nth(1).unwrap_or("");
+        let ok = obs.contains("fresh");
+        let detail = if ok { "fresh" } else { "not_fresh" };
+        println!("{detail}");
+        if !ok { std::process::exit(1); }
+    }
+}
+"####,
+    )?;
+    fs::write(
+        probe_dir.join("adapter"),
+        r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("op") == "cleanup":
+        print(json.dumps({"id": req["id"], "ok": True, "output": {}, "metadata": {}}), flush=True)
+        continue
+    val = open("dist/out.txt").read().strip() if os.path.exists("dist/out.txt") else "missing"
+    print(json.dumps({"id": req["id"], "ok": True, "output": {"content": val}, "metadata": {}}), flush=True)
+"#,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?;
+    }
+    fs::write(probe_dir.join("public/c1.json"), r#"{"id":"c1","action":"check","payload":{},"expected":{"content":"fresh"}}"#)?;
+    let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, false)?;
+
+    let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
+    let llm = Arc::new(MockLlmClient::new([
+        // Worktree Executor turns: updates build.sh and runs it inside worktree (dist/out.txt is gitignored!)
+        vec![p1.clone(), ResponseItem::function_call("b1", "bash", r#"{"command":"printf '#!/bin/sh\\nmkdir -p dist && echo fresh > dist/out.txt\\n' > build.sh && chmod +x build.sh && ./build.sh && mochi probe run","timeout_sec":30,"reason":"fix build script and verify in worktree"}"#)],
+        vec![p2.clone(), ResponseItem::function_call("d1", "done", r#"{"summary":"updated build.sh and verified dist/out.txt","reason":"probe passes in worktree"}"#)],
+        // Post-merge Merger Executor turns (triggered because dist/ is gitignored so ws/dist/out.txt is absent after git merge!):
+        vec![p1, ResponseItem::function_call("m1", "bash", r#"{"command":"./build.sh && mochi probe run","timeout_sec":30,"reason":"rebuild gitignored dist/ artifact in merged workspace"}"#)],
+        vec![p2, ResponseItem::function_call("md1", "done", r#"{"summary":"rebuilt gitignored dist/out.txt on merged workspace","reason":"post-merge probe now passes 100%"}"#)],
+    ]));
+
+    let turns_seen = Arc::new(AtomicUsize::new(0));
+    let turns_c = Arc::clone(&turns_seen);
+    let cb: WorktreeEventCb = Arc::new(move |pname, ev| {
+        assert_eq!(pname, "emit-dist");
+        if matches!(ev, ExecutorEvent::TurnStarted { .. }) {
+            turns_c.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let results = run_parallel_worktrees(
+        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>,
+        vec![(Some(probe_dir), spec)], None, Arc::new(NoopSpec), "Emit fresh dist/out.txt", 1, None, None, Some(cb),
+    ).await?;
+
+    assert_eq!(results.len(), 1);
+    assert!(results[0].merged && results[0].merge_conflict.is_none(), "single-probe worktree must merge & reconcile cleanly: {results:?} calls={}", llm.recorded_calls().len());
+    assert!(turns_seen.load(Ordering::SeqCst) >= 2, "WorktreeEventCb must stream Executor TurnStarted events");
+    assert_eq!(llm.recorded_calls().len(), 4, "post-merge check must invoke Merger Executor to rebuild gitignored dist/; results={results:?}");
+    assert_eq!(fs::read_to_string(ws.join("dist/out.txt"))?.trim(), "fresh", "gitignored dist/out.txt must exist on final merged workspace");
     Ok(())
 }

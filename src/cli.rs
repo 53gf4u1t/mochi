@@ -18,7 +18,7 @@ use crate::{
     rust_probe::{load_rust_probe_async_caged, load_rust_probe_caged},
     setup::{check_readiness, ensure_clone_runtime_dir},
     system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals, default_log_path, global_log, read_system_log_filtered, summarize_system_log_file},
-    worktree::{is_git_workspace, run_parallel_worktrees},
+    worktree::{WorktreeEventCb, run_parallel_worktrees, should_use_worktrees},
 };
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -548,15 +548,34 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
         let (probes_total, exec_t0) = (loaded.len(), Instant::now());
         let exec_res: Result<(String, usize, usize, usize)> = if let Some(msg) = fast_done {
             println!("{msg}"); Ok(("done".into(), 1, 0, probes_total))
-        } else if (parallel || loaded.len() > 1) && is_git_workspace(&cur_cfg.workspace_dir) {
-            let (mut tot_t, mut tot_p, mut passed, mut wt_cfg) = (0, 0, 0, cur_cfg.clone());
+        } else if should_use_worktrees(&cur_cfg.workspace_dir, loaded.len(), parallel) {
+            let (mut tot_t, mut tot_p, mut passed, mut escalated, mut wt_cfg) = (0, 0, 0, false, cur_cfg.clone());
             if !specs_in.is_empty() { wt_cfg.max_hardening_rounds = 0; }
-            run_parallel_worktrees(&wt_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver)), active_hub).await.map(|rs| {
+            let wt_ev: WorktreeEventCb = Arc::new(|pname, ev| {
+                if let ExecutorEvent::TurnStarted { turn, meter } = ev {
+                    println!("[{pname}] Turn {turn}: {meter}");
+                    let _ = io::stdout().flush();
+                }
+            });
+            run_parallel_worktrees(&wt_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(Arc::clone(&approver)), active_hub, Some(wt_ev)).await.map(|rs| {
                 for r in rs {
                     println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
-                    if let ExecutorOutcome::Done { turns, self_prunes, .. } = r.outcome { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
+                    match &r.outcome {
+                        ExecutorOutcome::Done { turns, self_prunes, .. } => { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
+                        ExecutorOutcome::EscalatedToUser { turns, .. } => {
+                            tot_t += turns;
+                            if !escalated && let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
+                                let mut st = PendingCliState::load(&cur_cfg);
+                                st.pending_escalation = Some(SavedEscalation::from_pending(esc));
+                                let _ = st.save(&cur_cfg);
+                            }
+                            escalated = true;
+                        }
+                        ExecutorOutcome::MaxTurnsReached { turns } => { tot_t += turns; }
+                    }
                 }
-                (if passed == probes_total { "done" } else { "partial" }.into(), tot_t, tot_p, passed)
+                let status = if passed == probes_total { "done" } else if escalated { "escalated" } else { "partial" };
+                (status.into(), tot_t, tot_p, passed)
             })
         } else {
             let hub = resolve_probe_hub(&cur_cfg, &llm, active_hub, &loaded, specs_in.is_empty());

@@ -1,4 +1,4 @@
-use crate::{circuit::SpecifierAdjudicator, config::MochiConfig, executor::{ExecutorLoop, ExecutorOutcome}, llm::LlmClient, probe::{ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, sandbox::PermissionApprover, session::{SessionStore, sanitize_slug}};
+use crate::{circuit::SpecifierAdjudicator, config::MochiConfig, executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome}, llm::LlmClient, probe::{ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, sandbox::PermissionApprover, session::{SessionStore, sanitize_slug}};
 use anyhow::{Context, Result, anyhow};
 use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -36,7 +36,26 @@ pub(crate) fn resolve_repo_root(workspace: &Path) -> (PathBuf, PathBuf) {
     let rel = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()).strip_prefix(&repo_root).unwrap_or(Path::new("")).to_path_buf();
     (repo_root, rel)
 }
+pub type WorktreeEventCb = Arc<dyn Fn(&str, ExecutorEvent) + Send + Sync>;
+
 pub fn is_git_workspace(workspace: &Path) -> bool { git_ok(workspace, &["rev-parse", "--verify", "HEAD"]) }
+pub fn is_git_working_tree_clean(workspace: &Path) -> bool {
+    let Ok(out) = git(workspace)
+        .args(["status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude).mochi", ":(exclude).spec_cache"])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace)
+}
+pub fn is_clean_git_workspace(workspace: &Path) -> bool {
+    is_git_workspace(workspace) && is_git_working_tree_clean(workspace)
+}
+/// Unified worktree policy: isolate Executor in git worktree(s) for 1+ Probes whenever the workspace is a clean git repo,
+/// or when parallel/multi-Probe/resume explicitly requires worktrees in a git repo (falling back to direct workspace only for dirty single-Probe WIP or non-git dirs).
+pub fn should_use_worktrees(workspace: &Path, probe_count: usize, force_worktree: bool) -> bool {
+    probe_count > 0 && (is_clean_git_workspace(workspace) || ((force_worktree || probe_count > 1) && is_git_workspace(workspace)))
+}
 pub fn ensure_workspace_git_repo(workspace: &Path) -> Result<bool> {
     if !workspace.is_dir() || is_git_workspace(workspace) { return Ok(false); }
     if !git_ok(workspace, &["rev-parse", "--is-inside-work-tree"]) { run_git(workspace, &["init", "-q"])?; }
@@ -62,6 +81,7 @@ pub(crate) fn stage_and_commit_if_dirty(wt: &Path, msg: &str) -> Result<()> {
 pub async fn run_parallel_worktrees(
     base_config: &MochiConfig, llm: Arc<dyn LlmClient>, probes: Vec<(Option<PathBuf>, ProbeSpec)>, evaluator: Option<Arc<dyn SubjectiveEvaluator>>,
     specifier: Arc<dyn SpecifierAdjudicator>, goal: &str, max_parallel: usize, approver: Option<Arc<dyn PermissionApprover>>, existing_hub: Option<Arc<ProbeHub>>,
+    on_event: Option<WorktreeEventCb>,
 ) -> Result<Vec<ProbeWorktreeResult>> {
     let ws = base_config.workspace_dir.clone();
     let (repo_root, rel_subdir, is_git) = git_blocking("git repo check", move || { let _ = ensure_workspace_git_repo(&ws); let (r, rel) = resolve_repo_root(&ws); let ok = is_git_workspace(&r); Ok((r, rel, ok)) }).await?;
@@ -90,7 +110,7 @@ pub async fn run_parallel_worktrees(
         if let Some(pid) = &base_config.project_id && let Some(cid) = &base_config.conversation_id && let Some(store) = SessionStore::from_project_data_dir(&base_config.project_data_dir) {
             let _ = store.register_subconversation(pid, cid, &format!("executor:{}", probe.name), "executor", &format!("subconversations/executors/{slug}.jsonl"));
         }
-        let (llm_c, eval_c, spec_c, app_c, goal_c, perm_sem, hub_c, orig_ws) = (Arc::clone(&llm), evaluator.clone(), Arc::clone(&specifier), approver.clone(), goal.to_string(), Arc::clone(&sem), probe_hub.clone(), base_config.workspace_dir.clone());
+        let (llm_c, eval_c, spec_c, app_c, goal_c, perm_sem, hub_c, orig_ws, ev_cb) = (Arc::clone(&llm), evaluator.clone(), Arc::clone(&specifier), approver.clone(), goal.to_string(), Arc::clone(&sem), probe_hub.clone(), base_config.workspace_dir.clone(), on_event.clone());
         set.spawn(async move {
             let _permit = perm_sem.acquire_owned().await.expect("semaphore open");
             let res = async {
@@ -100,7 +120,8 @@ pub async fn run_parallel_worktrees(
                 if let Some(app) = app_c { exec = exec.with_approver(app); }
                 if let Some(p) = ro_path { exec = exec.with_readonly_probe_paths(vec![p]); }
                 if let Some(h) = hub_c { exec = exec.with_probe_hub(h); }
-                let outcome = exec.run(&goal_c, &mut |_| {}).await?;
+                let pname_ev = probe.name.clone();
+                let outcome = exec.run(&goal_c, &mut |ev| if let Some(cb) = &ev_cb { cb(&pname_ev, ev); }).await?;
                 let msg = match &outcome {
                     ExecutorOutcome::Done { .. } => format!("mochi: complete probe {}", probe.name),
                     ExecutorOutcome::EscalatedToUser { .. } => format!("mochi: wip escalation pause on {}", probe.name),
@@ -128,6 +149,7 @@ pub async fn run_parallel_worktrees(
                 let merge_out = git_blocking("git merge", move || {
                     let out = git(&rr).args(GIT_ID).args(["merge", "--no-ff", "--no-edit", &br_c]).output()?;
                     if !out.status.success() { let _ = run_git(&rr, &["merge", "--abort"]); }
+                    crate::shell::note_authorized_write(&rr);
                     Ok(out)
                 }).await?;
                 if merge_out.status.success() { merged = true; } else {

@@ -274,7 +274,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
         ]),
         mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe to trigger subjective judge check"}"#)]),
     ]));
-    let r1 = run_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None, None).await?;
+    let r1 = run_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None, None, None).await?;
     let (esc_q, esc_c, esc_key) = match &r1[0].outcome {
         ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. } => {
             assert_eq!(kind, "judge"); assert_eq!(probe_name, "taste_probe"); assert_eq!(request_id, "hero_vibe");
@@ -296,7 +296,7 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
 
     // Run 2: Resumes the exact preserved WIP branch (partial_work.txt intact!), short-circuits in 0 LLM turns via SpecCache PASS, merges cleanly!
     let llm2 = Arc::new(MockLlmClient::new(Vec::<&str>::new()));
-    let r2 = run_parallel_worktrees(&cfg, Arc::clone(&llm2) as Arc<dyn mochi::llm::LlmClient>, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None, None).await?;
+    let r2 = run_parallel_worktrees(&cfg, Arc::clone(&llm2) as Arc<dyn mochi::llm::LlmClient>, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None, None, None).await?;
     assert!(r2[0].merged && r2[0].merge_conflict.is_none());
     assert!(matches!(r2[0].outcome, ExecutorOutcome::Done { turns: 0, .. }), "Judge PASS resume must finish in 0 extra LLM turns");
     assert_eq!(llm2.recorded_calls().len(), 0, "must not wake Executor LLM when SpecCache already makes all probes PASS");
@@ -432,7 +432,7 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
     ]));
 
     let results = run_parallel_worktrees(
-        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None, None,
+        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None, None, None,
     ).await?;
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()));
@@ -481,7 +481,7 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
     ]));
 
     let results = run_parallel_worktrees(
-        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>, probes, None, Arc::new(NoopSpec), "Combine alpha and beta into shared.txt", 1, None, None,
+        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>, probes, None, Arc::new(NoopSpec), "Combine alpha and beta into shared.txt", 1, None, None, None,
     ).await?;
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()), "Merger Executor must resolve conflict: {results:?}");

@@ -102,7 +102,10 @@ impl SpecifierWorker {
     fn current_baseline_rev(&self) -> Option<String> { self.baseline_rev.read().clone() }
 
     fn sync_meta_to_disk(&self) {
-        if let Some(m) = &self.meta { let _ = save_probe_meta(&self.probe_dir, m); }
+        if let Some(m) = &self.meta {
+            let _ = save_probe_meta(&self.probe_dir, m);
+            crate::shell::note_authorized_write(&self.probe_dir);
+        }
     }
 
     async fn prepare(config: &MochiConfig, probe_name: &str, probe_dir: PathBuf, meta: Option<ProbeMeta>, user_request: String, contract_toml: String, prohibitions: Vec<String>) -> Result<Self> {

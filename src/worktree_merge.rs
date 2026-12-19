@@ -17,7 +17,7 @@ pub async fn reconcile_merged_worktrees(
         .map(|(i, r)| (i, r.branch.clone(), r.merge_conflict.clone().unwrap_or_default())).collect();
     let mut post_merge_failures = Vec::new();
     if conflicted.is_empty() {
-        if results.iter().filter(|r| r.merged).count() <= 1 || all_specs.len() <= 1 || all_specs.iter().all(|s| s.requests.is_empty()) { return Ok(()); }
+        if results.iter().filter(|r| r.merged).count() == 0 || all_specs.iter().all(|s| s.requests.is_empty()) { return Ok(()); }
         let cache = SpecCache::open(&base_config.cache_dir)?;
         match ProbeRunner::new(cache, &base_config.workspace_dir).with_probes_dir(base_config.probes_dir()).with_tool_outputs_dir(base_config.tool_outputs_dir()).with_sandbox_enabled(base_config.sandbox_enabled).run_many(&all_specs, evaluator.clone(), 4).await {
             Ok(reps) => post_merge_failures.extend(reps.into_iter().filter(|r| !r.all_passed()).map(|r| r.format_summary())),
@@ -38,21 +38,32 @@ pub async fn reconcile_merged_worktrees(
         for (_, br, detail) in &conflicted { let _ = writeln!(prompt, "- branch `{br}`: {detail}"); }
     }
     if !post_merge_failures.is_empty() {
-        prompt.push_str("Post-merge integration failures across combined Probes:\n");
+        prompt.push_str("Post-merge verification failures on the merged workspace (e.g., cross-Probe interactions or gitignored build artifacts not committed by git merge):\n");
         for f in &post_merge_failures { let _ = writeln!(prompt, "{f}"); }
     }
     prompt.push_str("Ensure 100% of Probes pass together via `mochi probe run` in `bash`, then call `done`.");
     let mut exec = ExecutorLoop::new(&merger_cfg, llm.as_ref(), all_specs, evaluator, specifier.as_ref())
         .with_web_research(Arc::clone(&llm)).with_readonly_probe_paths(all_ro_paths);
     if let Some(app) = approver { exec = exec.with_approver(app); }
-    if let ExecutorOutcome::Done { .. } = exec.run(&prompt, &mut |_| {}).await? {
-        let (rr, branches) = (repo_root.to_path_buf(), conflicted.iter().map(|(_, br, _)| br.clone()).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            stage_and_commit_if_dirty(&rr, "mochi: reconcile merged probe branches")?;
-            for br in branches { let _ = run_git(&rr, &["branch", "-D", &br]); }
-            Ok(())
-        }).await.map_err(|e| anyhow::anyhow!("merge reconcile task panicked: {e}"))??;
-        for (idx, _, _) in conflicted { results[idx].merged = true; results[idx].merge_conflict = None; }
+    match exec.run(&prompt, &mut |_| {}).await? {
+        ExecutorOutcome::Done { .. } => {
+            let (rr, branches) = (repo_root.to_path_buf(), conflicted.iter().map(|(_, br, _)| br.clone()).collect::<Vec<_>>());
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                stage_and_commit_if_dirty(&rr, "mochi: reconcile merged probe branches")?;
+                crate::shell::note_authorized_write(&rr);
+                for br in branches { let _ = run_git(&rr, &["branch", "-D", &br]); }
+                Ok(())
+            }).await.map_err(|e| anyhow::anyhow!("merge reconcile task panicked: {e}"))??;
+            for (idx, _, _) in conflicted { results[idx].merged = true; results[idx].merge_conflict = None; }
+        }
+        other => {
+            if !post_merge_failures.is_empty() {
+                for r in results.iter_mut().filter(|r| r.merged) {
+                    r.merged = false;
+                    r.merge_conflict = Some(format!("post-merge probe verification unresolved ({other:?})"));
+                }
+            }
+        }
     }
     Ok(())
 }
