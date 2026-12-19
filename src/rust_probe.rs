@@ -216,12 +216,19 @@ pub fn load_probe_cases(probe_dir: &Path, probe_spec_code: &str, default_stake: 
         if !seen_ids.insert(r.id.clone()) { return Err(anyhow!("duplicate case id `{}` in `{}/public/`", r.id, probe_dir.display())); }
         pub_sigs.insert((r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected)));
     }
+    let mut dup_private = Vec::new();
     for r in &private_cases {
         if !seen_ids.insert(r.id.clone()) { return Err(anyhow!("duplicate case id `{}` across `public/` and `private/` in `{}`", r.id, probe_dir.display())); }
         let sig = (r.action.clone(), canonicalize_json(&r.payload), canonicalize_json(&r.expected));
         if pub_sigs.contains(&sig) {
-            return Err(anyhow!("private case `{}` in `{}/private/` is identical to a `public/` case — private cases must test distinct inputs or held-out edge cases.", r.id, probe_dir.display()));
+            dup_private.push(format!("`{}`", r.id));
         }
+    }
+    if !dup_private.is_empty() {
+        return Err(anyhow!(
+            "private case(s) {} in `{}/private/` are identical to a `public/` case — private cases must test distinct inputs or held-out edge cases.",
+            dup_private.join(", "), probe_dir.display()
+        ));
     }
     let mut all = public_cases;
     all.extend(private_cases);

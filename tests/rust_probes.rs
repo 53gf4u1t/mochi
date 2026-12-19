@@ -1304,14 +1304,16 @@ fn main() {
     fs::write(dup_id_dir.join("private/same.json"), r#"{"action":"add","payload":{"a":10,"b":20},"expected":{"sum":30}}"#)?;
     assert!(load_rust_probe_caged(&dup_id_dir, &bin_dir, None, true).unwrap_err().to_string().contains("duplicate case id"));
 
-    //    (c) copy-pasted identical private/ case matching public/
+    //    (c) copy-pasted identical private/ cases matching public/ — all reported together in one error!
     let copy_dir = probes_dir.join("copy_paste");
     fs::create_dir_all(copy_dir.join("public"))?;
     fs::create_dir_all(copy_dir.join("private"))?;
     fs::write(copy_dir.join("probe.rs"), fs::read_to_string(adder_dir.join("probe.rs"))?.replace("\"adder\"", "\"copy_paste\""))?;
     fs::write(copy_dir.join("public/c1.json"), r#"{"action":"add","payload":{"a":1,"b":2},"expected":{"sum":3}}"#)?;
     fs::write(copy_dir.join("private/p1.json"), r#"{"action":"add","payload":{"a":1,"b":2},"expected":{"sum":3}}"#)?;
-    assert!(load_rust_probe_caged(&copy_dir, &bin_dir, None, true).unwrap_err().to_string().contains("identical to a `public/` case"));
+    fs::write(copy_dir.join("private/p2.json"), r#"{"action":"add","payload":{"a":1,"b":2},"expected":{"sum":3}}"#)?;
+    let dup_err = load_rust_probe_caged(&copy_dir, &bin_dir, None, true).unwrap_err().to_string();
+    assert!(dup_err.contains("identical to a `public/` case") && dup_err.contains("`p1`") && dup_err.contains("`p2`"), "expected all dup private ids in one error: {dup_err}");
 
     //    (d) inline `requests` inside `--describe` rejected cleanly
     let inline_dir = probes_dir.join("inline_legacy");
