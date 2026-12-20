@@ -604,13 +604,24 @@ pub async fn run_rust_check_caged(binary: &Path, req: &ProbeRequest, observed: &
 }
 
 fn is_cli_argv_mismatch(msg: &str) -> bool {
-    let lo = msg.to_ascii_lowercase();
-    lo.contains("usage:") || lo.contains("unknown command") || lo.contains("--req") || lo.contains("--input")
+    msg.lines().any(|line| {
+        let t = line.trim().to_ascii_lowercase();
+        t.starts_with("usage:")
+            || t.starts_with("error: unexpected argument '--check'")
+            || t.starts_with("error: unrecognized option '--check'")
+            || (t.starts_with("unknown ") && (t.contains("--check") || t.contains("command") || t.contains("subcommand") || t.contains("flag") || t.contains("option")))
+    })
 }
 
 fn is_unhandled_case_dispatch(msg: &str) -> bool {
-    let lo = msg.to_ascii_lowercase();
-    lo.contains("unknown case") || lo.contains("unhandled case") || lo.contains("missing case")
+    msg.lines().any(|line| {
+        let t = line.trim().to_ascii_lowercase();
+        t.starts_with("unknown case")
+            || t.starts_with("unhandled case")
+            || t.starts_with("unsupported case")
+            || t.starts_with("error: unknown case")
+            || t.starts_with("error: unhandled case")
+    })
 }
 
 fn strip_rust_comments_and_strings(src: &str) -> String {
@@ -852,36 +863,40 @@ pub async fn validate_rust_probe_purity_with_src(binary: &Path, spec: &ProbeSpec
     }
     if spec.name.trim().is_empty() { errs.push("`--describe` returned an empty `name`.".into()); }
     if spec.requests.is_empty() { errs.push("Probe folder has zero case JSON files under `public/` or `private/`.".into()); return Ok(errs); }
-    let sentinels = [
-        ("empty `{}`", serde_json::json!({})),
-        ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true})),
-        ("`null`", serde_json::Value::Null),
-    ];
-    for req in spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)) {
-        for (label, input) in &sentinels {
-            match run_rust_check_typed(binary, req, input, 5_000, sandbox_enabled).await {
-                Ok(RustCheckOutcome::Pass(_)) => { errs.push(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate `observed` against `payload`/`expected` rather than ignoring stdin or passing vacuously.", req.id)); break; }
-                Ok(RustCheckOutcome::PureViolation(msg)) => { errs.push(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)); break; }
-                Ok(RustCheckOutcome::Fail { summary, .. }) if is_cli_argv_mismatch(&summary) => { errs.push(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, summary.chars().take(240).collect::<String>())); break; }
-                Ok(RustCheckOutcome::Fail { summary, .. }) if summary.contains("panicked at") => { errs.push(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed `observed` JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, summary.chars().take(180).collect::<String>())); break; }
-                Ok(RustCheckOutcome::Fail { summary, exit_code, .. }) if exit_code != Some(1) => {
-                    let code_str = exit_code.map_or_else(|| "signal/unknown".into(), |c| c.to_string());
-                    errs.push(format!("RustCheck `{}` exited with unexpected status {code_str} (expected exit code 1) on {label} ({}) — handle malformed/missing `observed` safely and exit 1 with a clear stderr message.", req.id, summary.chars().take(180).collect::<String>()));
-                    break;
+    use futures::stream::{self, StreamExt};
+    let det_reqs: Vec<ProbeRequest> = spec.requests.iter().filter(|r| matches!(r.check, CheckKind::RustCheck)).cloned().collect();
+    let bin_owned = binary.to_path_buf();
+    let per_case_errs: Vec<Option<String>> = stream::iter(det_reqs.into_iter().map(move |req| {
+        let bin_c = bin_owned.clone();
+        async move {
+            let sentinels = [
+                ("empty `{}`", serde_json::json!({})),
+                ("bogus `{\"__mochi_invalid_probe_input__\":true}`", serde_json::json!({"__mochi_invalid_probe_input__": true})),
+                ("`null`", serde_json::Value::Null),
+            ];
+            for (label, input) in &sentinels {
+                match run_rust_check_typed(&bin_c, &req, input, 5_000, sandbox_enabled).await {
+                    Ok(RustCheckOutcome::Pass(_)) => return Some(format!("RustCheck `{}` exited 0 on {label} — `--check` must validate `observed` against `payload`/`expected` rather than ignoring stdin or passing vacuously.", req.id)),
+                    Ok(RustCheckOutcome::PureViolation(msg)) => return Some(format!("RustCheck `{}` violated pure-oracle isolation on {label}: {msg}", req.id)),
+                    Ok(RustCheckOutcome::Fail { summary, .. }) if is_cli_argv_mismatch(&summary) => return Some(format!("RustCheck `{}` rejected Mochi's `<bin> --check {}` stdin invocation ({})", req.id, req.id, summary.chars().take(240).collect::<String>())),
+                    Ok(RustCheckOutcome::Fail { summary, .. }) if summary.contains("panicked at") => return Some(format!("RustCheck `{}` panicked on {label} ({}). Parse missing/malformed `observed` JSON safely without `.unwrap()` and exit 1 with a clear stderr message.", req.id, summary.chars().take(180).collect::<String>())),
+                    Ok(RustCheckOutcome::Fail { summary, exit_code, .. }) if exit_code != Some(1) => {
+                        let code_str = exit_code.map_or_else(|| "signal/unknown".into(), |c| c.to_string());
+                        return Some(format!("RustCheck `{}` exited with unexpected status {code_str} (expected exit code 1) on {label} ({}) — handle malformed/missing `observed` safely and exit 1 with a clear stderr message.", req.id, summary.chars().take(180).collect::<String>()));
+                    }
+                    Ok(RustCheckOutcome::Fail { silent: true, .. }) => return Some(format!("RustCheck `{}` exited 1 silently (empty stdout and stderr) on {label} — `--check` must print the exact failing check/field to stderr before calling `std::process::exit(1)`.", req.id)),
+                    Ok(RustCheckOutcome::Fail { summary, .. }) if is_unhandled_case_dispatch(&summary) => return Some(format!("RustCheck `{}` failed case dispatch on {label} ({}) — `--check` must handle every case JSON in `public/` and `private/`.", req.id, summary.chars().take(180).collect::<String>())),
+                    Ok(RustCheckOutcome::Fail { .. }) => {}
+                    Err(e) => return Some(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id)),
                 }
-                Ok(RustCheckOutcome::Fail { silent: true, .. }) => {
-                    errs.push(format!("RustCheck `{}` exited 1 silently (empty stdout and stderr) on {label} — `--check` must print the exact failing check/field to stderr before calling `std::process::exit(1)`.", req.id));
-                    break;
-                }
-                Ok(RustCheckOutcome::Fail { summary, .. }) if is_unhandled_case_dispatch(&summary) => {
-                    errs.push(format!("RustCheck `{}` failed case dispatch on {label} ({}) — `--check` must handle every case JSON in `public/` and `private/`.", req.id, summary.chars().take(180).collect::<String>()));
-                    break;
-                }
-                Ok(RustCheckOutcome::Fail { .. }) => {}
-                Err(e) => { errs.push(format!("RustCheck `{}` failed to run on {label}: {e:#}", req.id)); break; }
             }
+            None
         }
-    }
+    }))
+    .buffered(8)
+    .collect()
+    .await;
+    errs.extend(per_case_errs.into_iter().flatten());
     Ok(errs)
 }
 

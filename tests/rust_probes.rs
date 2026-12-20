@@ -2213,6 +2213,60 @@ fn main() {
     Ok(())
 }
 
+#[tokio::test]
+async fn purity_argv_and_dispatch_checks_ignore_case_ids_and_quoted_cli_strings() -> Result<()> {
+    use mochi::rust_probe::validate_rust_probe_purity_caged;
+    let tmp = tempdir()?;
+    let bin_dir = tmp.path().join("bins");
+
+    // Case ID ending in `-usage` and failure stderr quoting `usage:`, `--input`, `--req`, `unknown command`, `missing case`
+    // MUST NOT false-trigger CLI argv-mismatch or case-dispatch rejection!
+    let ok_dir = tmp.path().join("cli_usage_probe");
+    fs::create_dir_all(ok_dir.join("public"))?;
+    fs::write(ok_dir.join("probe.rs"), r##"//! @deps: serde_json = "1"
+use serde_json::Value;
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"cli_usage_probe","spec_code":"validates CLI usage stderr"}"#);
+        return;
+    }
+    let cid = args.get(2).map(String::as_str).unwrap_or("");
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s).unwrap();
+    let v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+    if v["observed"]["ok"].as_bool() == Some(true) { return; }
+    eprintln!("case {cid}: FAIL: expected stderr 'usage: tool --input <file> --req <id>' or 'unknown command' / 'missing case'");
+    std::process::exit(1);
+}
+"##)?;
+    fs::write(ok_dir.join("public/public-encode-usage.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+    let ok_spec = load_rust_probe_caged(&ok_dir, &bin_dir, None, false)?;
+    let ok_errs = validate_rust_probe_purity_caged(ok_spec.probe_binary.as_ref().unwrap(), &ok_spec, false).await?;
+    assert!(ok_errs.is_empty(), "case ID ending in `-usage` and diagnostic quoting CLI flags must NOT false-trigger: {ok_errs:?}");
+
+    // Genuine line-anchored `usage:` argv rejection MUST still be caught!
+    let bad_dir = tmp.path().join("bad_argv_probe");
+    fs::create_dir_all(bad_dir.join("public"))?;
+    fs::write(bad_dir.join("probe.rs"), r##"//! @deps: serde_json = "1"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"bad_argv_probe","spec_code":"broken argv"}"#);
+        return;
+    }
+    eprintln!("usage: bad_argv_probe --describe | --run");
+    std::process::exit(1);
+}
+"##)?;
+    fs::write(bad_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+    let bad_spec = load_rust_probe_caged(&bad_dir, &bin_dir, None, false)?;
+    let bad_errs = validate_rust_probe_purity_caged(bad_spec.probe_binary.as_ref().unwrap(), &bad_spec, false).await?;
+    assert!(bad_errs.iter().any(|e| e.contains("rejected Mochi's")), "genuine line-anchored usage rejection must still be caught: {bad_errs:?}");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_root_uncaged_cap_drop_blocks_private_cases_without_ro_false_positives() -> Result<()> {

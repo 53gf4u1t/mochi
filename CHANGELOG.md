@@ -113,6 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Build Profile:** Configured `[profile.dev] debug = "line-tables-only"` to keep local `target/debug` artifacts compact.
 
 ### Fixed
+- **Line-Anchored Purity Checks & Parallel Sentinel Validation (`src/rust_probe.rs`):**
+  - Anchored `is_cli_argv_mismatch` and `is_unhandled_case_dispatch` strictly to diagnostic line starts so valid failure messages mentioning case IDs ending in `-usage` (e.g. `case public-encode-usage: FAIL: ...`) or quoting CLI flags (`--input`, `--req`, `usage:`) never false-trigger purity rejection during `publish_probe`.
+  - Parallelized `validate_rust_probe_purity_with_src` across deterministic cases (`buffered(8)`), cutting multi-case purity checks on large Probes by ~6–8×.
 - **Execute-Only (`0111`) / Unreadable File Handling in Baseline Workspace Copies (`src/exploit_sandbox.rs`, `src/probe_runner.rs`, `src/sandbox_procage.rs`):**
   - Updated `cow_copy_workspace` to fall back from `fs::copy` on `PermissionDenied` to `fs::hard_link` and, when cross-FS or restricted by `fs.protected_hardlinks`, an origin symlink (preserved across two-hop `snapshot_baseline_copy -> create_from_baseline` copies) so workspaces containing execute-only black-box oracle binaries no longer fail `mochi probe run` or `publish_probe`.
   - Passed linked execute-only origin paths through `ProbeRunner` into `spawn_adapter_process` so `procage` allows literal execution of those binaries while still hiding all sibling files under `hidden_repo_root`.
