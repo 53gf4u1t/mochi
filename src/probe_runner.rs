@@ -25,16 +25,18 @@ enum RequestExecResult {
 pub struct ProbeRunner {
     cache: SpecCache, workspace: PathBuf, probes_dir: Option<PathBuf>,
     tool_outputs_dir: Option<PathBuf>, hidden_repo_root: Option<PathBuf>,
+    exec_only_links: Vec<PathBuf>,
     sandbox_enabled: bool, redact_private: bool, skip_subjective: bool,
 }
 
 impl ProbeRunner {
     pub fn new(cache: SpecCache, workspace: impl Into<PathBuf>) -> Self {
-        Self { cache, workspace: workspace.into(), probes_dir: None, tool_outputs_dir: None, hidden_repo_root: None, sandbox_enabled: true, redact_private: true, skip_subjective: false }
+        Self { cache, workspace: workspace.into(), probes_dir: None, tool_outputs_dir: None, hidden_repo_root: None, exec_only_links: Vec::new(), sandbox_enabled: true, redact_private: true, skip_subjective: false }
     }
     pub fn with_probes_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.probes_dir = Some(dir.into()); self }
     pub fn with_tool_outputs_dir(mut self, dir: impl Into<PathBuf>) -> Self { self.tool_outputs_dir = Some(dir.into()); self }
     pub fn with_hidden_repo_root(mut self, root: impl Into<PathBuf>) -> Self { self.hidden_repo_root = Some(root.into()); self }
+    pub fn with_exec_only_links(mut self, links: Vec<PathBuf>) -> Self { self.exec_only_links = links; self }
     pub fn with_sandbox_enabled(mut self, enabled: bool) -> Self { self.sandbox_enabled = enabled; self }
     pub fn with_redact_private(mut self, redact: bool) -> Self { self.redact_private = redact; self }
     pub fn with_skip_subjective(mut self, skip: bool) -> Self { self.skip_subjective = skip; self }
@@ -66,7 +68,7 @@ impl ProbeRunner {
         } else {
             None
         };
-        let mut child = spawn_adapter_process(program, args, &self.workspace, probe_dir, probes_dir, self.hidden_repo_root.as_deref(), self.sandbox_enabled)
+        let mut child = spawn_adapter_process(program, args, &self.workspace, probe_dir, probes_dir, self.hidden_repo_root.as_deref(), &self.exec_only_links, self.sandbox_enabled)
             .await.with_context(|| format!("spawn adapter '{}' for probe '{}'", adapter_file.display(), spec.name))?;
         let mut stdin = Some(child.take_stdin().ok_or_else(|| anyhow!("adapter stdin unavailable"))?);
         let stdout = child.take_stdout().ok_or_else(|| anyhow!("adapter stdout unavailable"))?;

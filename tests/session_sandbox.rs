@@ -1334,3 +1334,126 @@ fn ensure_workspace_git_repo_fails_closed_on_unreadable_file_and_ignores_gpgsign
     assert!(String::from_utf8_lossy(&ls.stdout).contains("app.txt"), "initial snapshot must contain app.txt");
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn baseline_copy_preserves_execute_only_binaries_across_snapshot_and_procage() -> Result<()> {
+    use mochi::exploit_sandbox::{ExploitWorkspaceGuard, snapshot_baseline_copy, verify_probe_baseline};
+    use mochi::rust_probe::load_rust_probe_caged;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let artifacts = ws.join("artifacts");
+    fs::create_dir_all(&artifacts)?;
+    fs::write(ws.join("README.txt"), "demo\n")?;
+    fs::write(artifacts.join("sibling.txt"), "HIDDEN_SIBLING_SECRET\n")?;
+
+    // Compile a tiny native binary and mark it execute-only (0o111) inside a read-only (0o555) directory,
+    // matching workspaces with black-box oracle binaries (e.g. `---x--x--x root:root`).
+    let ref_src = tmp.path().join("ref_tool.rs");
+    let ref_bin = artifacts.join("ref-tool");
+    fs::write(&ref_src, "fn main() { println!(\"REF_OK\"); }\n")?;
+    assert!(Command::new("rustc").args(["-O", "-o"]).arg(&ref_bin).arg(&ref_src).status()?.success());
+    fs::set_permissions(&ref_bin, fs::Permissions::from_mode(0o111))?;
+    fs::set_permissions(&artifacts, fs::Permissions::from_mode(0o555))?;
+
+    struct RestorePerms(PathBuf, PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&self.1, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = RestorePerms(artifacts.clone(), ref_bin.clone());
+
+    // Sanity: host process cannot read the execute-only binary, only execute it.
+    assert_eq!(fs::read(&ref_bin).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
+    // 1. Two-hop baseline snapshot -> ExploitWorkspaceGuard succeeds without PermissionDenied.
+    let snap = tmp.path().join("snap");
+    snapshot_baseline_copy(&ws, &snap)?;
+    let scratch = tmp.path().join("scratch");
+    let guard = ExploitWorkspaceGuard::create_from_baseline(&ws, &scratch, None, Some(&snap))?;
+    let wt_bin = guard.workspace_dir().join("artifacts/ref-tool");
+    let out = Command::new(&wt_bin).output()?;
+    assert!(out.status.success(), "execute-only binary must run in throwaway copy: {:?}", out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "REF_OK");
+    guard.cleanup_async().await;
+
+    // 2. Simulate cross-FS / Linux protected_hardlinks fallback (absolute symlink in snapshot -> origin 0o111 binary):
+    //    `create_from_baseline` must preserve the origin execute-only symlink, record `linked_origin_files`,
+    //    and `verify_probe_baseline` must run `./artifacts/ref-tool` cleanly both uncaged and under procage
+    //    while keeping sibling files in `hidden_repo_root` hidden from the Adapter.
+    let snap_bin = snap.join("artifacts/ref-tool");
+    fs::remove_file(&snap_bin)?;
+    let canon_ref = ref_bin.canonicalize()?;
+    std::os::unix::fs::symlink(&canon_ref, &snap_bin)?;
+
+    let guard_sym = ExploitWorkspaceGuard::create_from_baseline(&ws, &scratch, None, Some(&snap))?;
+    assert!(guard_sym.linked_origin_files().contains(&canon_ref), "two-hop copy must preserve and record unreadable origin symlink: {:?}", guard_sym.linked_origin_files());
+    guard_sym.cleanup_async().await;
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.sandbox_enabled = false;
+    let probe_dir = cfg.probes_dir().join("exec_only_oracle");
+    fs::create_dir_all(probe_dir.join("public"))?;
+    fs::create_dir_all(probe_dir.join("private"))?;
+    let canon_sibling = artifacts.join("sibling.txt").canonicalize()?;
+    fs::write(probe_dir.join("probe.rs"), r##"//! @deps: serde_json = "1"
+use serde_json::Value;
+use std::io::Read;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"exec_only_oracle","spec_code":"runs execute-only ref binary"}"#);
+        return;
+    }
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s).unwrap();
+    let v: Value = serde_json::from_str(&s).unwrap();
+    let out = v["observed"]["ref_out"].as_str().unwrap_or("");
+    let leaked = v["observed"]["sibling_readable"].as_bool().unwrap_or(true);
+    if out == "REF_OK" && !leaked { return; }
+    eprintln!("bad observed: out={out:?} leaked={leaked}");
+    std::process::exit(1);
+}
+"##)?;
+    fs::write(probe_dir.join("adapter"), format!(r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+ws = os.environ.get("MOCHI_WORKSPACE", os.getcwd())
+sib = {sib:?}
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op in ("cleanup", "finalize"):
+        print(json.dumps({{"id": req["id"], "ok": True, "output": {{}}}}), flush=True)
+        if op == "finalize": break
+        continue
+    r = subprocess.run([os.path.join(ws, "artifacts", "ref-tool")], capture_output=True, text=True)
+    try:
+        open(sib).read()
+        sib_ok = True
+    except OSError:
+        sib_ok = False
+    print(json.dumps({{"id": req["id"], "ok": True, "output": {{"ref_out": r.stdout.strip(), "sibling_readable": sib_ok}}}}), flush=True)
+"#, sib = canon_sibling.to_string_lossy()))?;
+    fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?;
+    fs::write(probe_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
+
+    let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, false)?;
+    // Uncaged check (simulating Harbor --no-sandbox): adapter runs `./artifacts/ref-tool` without PermissionDenied!
+    let base_uncaged = verify_probe_baseline(&cfg, &spec, &scratch, None, Some(&snap)).await?;
+    assert!(base_uncaged.protocol_ok, "uncaged baseline must succeed on execute-only binary: {}", base_uncaged.summary);
+
+    // Procage check (real kernel sandbox): `./artifacts/ref-tool` runs AND hidden_repo_root hides sibling.txt!
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage sandbox required");
+        cfg.sandbox_enabled = true;
+        let base_caged = verify_probe_baseline(&cfg, &spec, &scratch, None, Some(&snap)).await?;
+        assert!(base_caged.protocol_ok && base_caged.all_deterministic_passed,
+            "procage baseline must execute linked 0o111 binary while hiding sibling repo files: {}", base_caged.summary);
+    }
+    Ok(())
+}

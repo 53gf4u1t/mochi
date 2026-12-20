@@ -605,6 +605,27 @@ impl AdapterChild {
 /// it invokes) under `procage` with `workspace` RW+Exec, `Network::Ip`, `probe_dir` RO+Exec+Protect,
 /// **`probes/*/private/` kernel-hidden (`Access::Hide`)**, original repo source entries hidden whenever
 /// running in an isolated worktree/copy (`hidden_repo_root`), and API secrets + bridge tokens stripped from env.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_hidden_repo_entries(
+    dir: &Path, canon_ws: &Path, canon_probe_dir: &Path, skip_meta: bool,
+    exec_only_links: &[PathBuf], depth: usize, out: &mut Vec<PathBuf>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        if skip_meta && matches!(name.to_str(), Some(".git" | ".mochi")) { continue; }
+        let c = canonicalize_best_effort(&ent.path());
+        if canon_ws == c || canon_ws.starts_with(&c) || canon_probe_dir.starts_with(&c) { continue; }
+        if exec_only_links.iter().any(|l| l == &c) { continue; }
+        if depth < 16 && c.is_dir() && exec_only_links.iter().any(|l| l.starts_with(&c)) {
+            collect_hidden_repo_entries(&c, canon_ws, canon_probe_dir, false, exec_only_links, depth + 1, out);
+            continue;
+        }
+        if !out.contains(&c) { out.push(c); }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn_adapter_process(
     program: &str,
     args: &[String],
@@ -612,6 +633,7 @@ pub async fn spawn_adapter_process(
     probe_dir: &Path,
     probes_dir: Option<&Path>,
     hidden_repo_root: Option<&Path>,
+    exec_only_links: &[PathBuf],
     sandbox_enabled: bool,
 ) -> Result<AdapterChild> {
     let strip_secrets = |cmd: &mut Command| {
@@ -619,6 +641,7 @@ pub async fn spawn_adapter_process(
             if let Some(s) = k.to_str() && is_secret_or_bridge_env(s) { cmd.env_remove(k); }
         }
     };
+    let _ = exec_only_links;
     let canon_ws = canonicalize_best_effort(workspace);
     let canon_probe_dir = canonicalize_best_effort(probe_dir);
     if !sandbox_enabled {
@@ -654,7 +677,6 @@ pub async fn spawn_adapter_process(
             return Err(anyhow!("OS kernel sandbox (procage) is unavailable for adapter execution. Pass `--no-sandbox` explicitly to run uncaged."));
         }
         use procage::{native::{Cage, CageOptions, Grants}, policy::{Access, EnvPolicy, FsRule, FsTarget, Network, Relax, presets}};
-        use std::fs;
         let root_ap = abs_path(&canon_ws)?;
         let mut p = presets::build::v3(&root_ap);
         p.net = Network::Ip;
@@ -678,6 +700,7 @@ pub async fn spawn_adapter_process(
             }
         }
         let mut hidden_paths = collect_adapter_private_paths(&canon_probe_dir, probes_dir);
+        let canon_exec_links: Vec<PathBuf> = exec_only_links.iter().map(|p| canonicalize_best_effort(p)).collect();
         if let Some(repo) = hidden_repo_root {
             let canon_repo = canonicalize_best_effort(repo);
             if canon_repo != canon_ws && canon_repo.is_dir() {
@@ -685,13 +708,12 @@ pub async fn spawn_adapter_process(
                 if git_dir.is_dir() && let Ok(ap) = abs_path(&canonicalize_best_effort(&git_dir)) {
                     p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap)));
                 }
-                if let Ok(rd) = fs::read_dir(&canon_repo) {
-                    for ent in rd.flatten() {
-                        let name = ent.file_name();
-                        if matches!(name.to_str(), Some(".git" | ".mochi")) { continue; }
-                        let c = canonicalize_best_effort(&ent.path());
-                        if canon_ws == c || canon_ws.starts_with(&c) || canon_probe_dir.starts_with(&c) { continue; }
-                        if !hidden_paths.contains(&c) { hidden_paths.push(c); }
+                collect_hidden_repo_entries(&canon_repo, &canon_ws, &canon_probe_dir, true, &canon_exec_links, 0, &mut hidden_paths);
+                for link in &canon_exec_links {
+                    if link.starts_with(&canon_repo) && let Ok(ap) = abs_path(link) {
+                        for acc in [Access::Read, Access::Exec, Access::Protect] {
+                            p.fs.push(FsRule::new(acc, FsTarget::Literal(ap.clone())));
+                        }
                     }
                 }
             }

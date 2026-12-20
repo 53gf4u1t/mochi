@@ -113,6 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Build Profile:** Configured `[profile.dev] debug = "line-tables-only"` to keep local `target/debug` artifacts compact.
 
 ### Fixed
+- **Execute-Only (`0111`) / Unreadable File Handling in Baseline Workspace Copies (`src/exploit_sandbox.rs`, `src/probe_runner.rs`, `src/sandbox_procage.rs`):**
+  - Updated `cow_copy_workspace` to fall back from `fs::copy` on `PermissionDenied` to `fs::hard_link` and, when cross-FS or restricted by `fs.protected_hardlinks`, an origin symlink (preserved across two-hop `snapshot_baseline_copy -> create_from_baseline` copies) so workspaces containing execute-only black-box oracle binaries no longer fail `mochi probe run` or `publish_probe`.
+  - Passed linked execute-only origin paths through `ProbeRunner` into `spawn_adapter_process` so `procage` allows literal execution of those binaries while still hiding all sibling files under `hidden_repo_root`.
 - **Structural `ToolChoice::Required` & Non-Poisoning Empty-Turn Handling (`src/openai_types.rs`, `src/llm.rs`, `src/agent_runtime.rs`, `src/probe_workers.rs`, `src/executor.rs`, `src/fast_path.rs`, `src/ext_maintainer.rs`, `src/companion.rs`, `src/tool_guard.rs`):**
   - Added `ToolChoice::Required` (`"required"`) with automatic per-model HTTP `400`/`422`/embedded-error downgrade caching in `ProviderClient` (falling back seamlessly to `"auto"` on endpoints or thinking modes that disallow `"required"`).
   - Enabled `ToolChoice::Required` on strictly tools-only turns across Specifier, Exploiter, Executor, FastPathExecutor, SystemEnhancer, headless Companion (whenever no async web/schedule task is pending), and `ToolGuard`'s structured LLM fallback (`decide_verdict`/`record_guard_verdict`).
