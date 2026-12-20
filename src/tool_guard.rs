@@ -216,7 +216,7 @@ pub async fn decide_binary(
     let llm_model = if kind == DeciderKind::Llm { model } else { fallback_llm };
     let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
     let resp = llm.respond(ResponseRequest::new(llm_model, &input).with_instructions(&format!("{instructions} Call `decide_verdict`."))
-        .with_tools(&tools, ToolChoice::Auto).with_session_id(session_id)).await?;
+        .with_tools(&tools, ToolChoice::Required).with_session_id(session_id)).await?;
     if resp.incomplete_reason.is_some() {
         return Ok((false, format!("fail-closed: decide_verdict truncated ({})", resp.incomplete_reason.as_deref().unwrap_or("incomplete"))));
     }
@@ -295,7 +295,7 @@ async fn evaluate_failure_modes_inner(agent: GuardAgent, tool: &str, config: &Mo
             None => fb,
         };
         match llm.respond(ResponseRequest::new(fallback_model, &input).with_instructions("You are Mochi's ToolGuard auditor. Evaluate every criterion independently and call `record_guard_verdict`.")
-            .with_tools(&tools, ToolChoice::Auto).with_session_id(&sid)).await {
+            .with_tools(&tools, ToolChoice::Required).with_session_id(&sid)).await {
             Ok(resp) => {
                 if let Some(reason) = &resp.incomplete_reason {
                     return fail_closed(with_decision_err(anyhow::anyhow!("verdict response truncated ({reason})")), "llm_truncated");

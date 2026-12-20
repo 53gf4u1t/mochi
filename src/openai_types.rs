@@ -79,11 +79,11 @@ pub fn schema_is_openai_strict(v: &Value) -> bool {
     obj.get("items").is_none_or(schema_is_openai_strict)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolChoice { Auto, None }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice { Auto, Required, None }
 impl Serialize for ToolChoice {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self { Self::Auto => s.serialize_str("auto"), Self::None => s.serialize_str("none") }
+        match self { Self::Auto => s.serialize_str("auto"), Self::Required => s.serialize_str("required"), Self::None => s.serialize_str("none") }
     }
 }
 

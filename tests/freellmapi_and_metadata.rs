@@ -1074,3 +1074,112 @@ async fn decision_api_bounds_cross_caller_concurrency_and_short_circuits_queued_
     srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_client_sends_required_tool_choice_and_downgrades_on_400_or_422() -> Result<()> {
+    use mochi::llm::{LlmClient, ProviderClient, ResponseItem, ResponseRequest, ToolChoice, ToolDefinition};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let seen_choices: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("accept"));
+    let (sc_bg, m_bg) = (Arc::clone(&seen_choices), Arc::clone(&mode));
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (sc, m) = (Arc::clone(&sc_bg), Arc::clone(&m_bg));
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') && k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().ok();
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len) && raw.len() >= he + cl { break; }
+                }
+                let he = header_end.unwrap_or(raw.len());
+                let req_line = String::from_utf8_lossy(&raw[..he]).lines().next().unwrap_or("").to_string();
+                if req_line.starts_with("GET ") {
+                    let b = r#"{"data":[]}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let body_val: Value = serde_json::from_slice(&raw[he..]).unwrap_or(Value::Null);
+                let choice = body_val.get("tool_choice").and_then(Value::as_str).map(str::to_string);
+                sc.lock().unwrap().push(choice.clone());
+
+                let cur_mode = *m.lock().unwrap();
+                let is_chat = req_line.contains("/chat/completions");
+                let resp = if cur_mode == "reject_400" && choice.as_deref() == Some("required") {
+                    let b = r#"{"error":{"type":"invalid_request_error","message":"Thinking may not be enabled when tool_choice forces tool use."}}"#;
+                    format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else if cur_mode == "reject_422" && choice.as_deref() == Some("required") {
+                    let b = r#"{"detail":[{"loc":["body","tool_choice"],"msg":"required unsupported"}]}"#;
+                    format!("HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else if cur_mode == "unrelated_400" {
+                    let b = r#"{"error":{"message":"invalid model id"}}"#;
+                    format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else if is_chat {
+                    let b = r#"{"id":"c1","model":"auto","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else {
+                    let b = r#"{"id":"r1","status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"ping","arguments":"{}"}],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tool = [ToolDefinition::function("ping", "Ping.", json!({"type":"object","properties":{},"additionalProperties":false}))];
+    let input = [ResponseItem::user("run ping")];
+
+    // 1. FreeLLMApi (Chat Completions) sends `"tool_choice": "required"` cleanly when accepted.
+    let fl = ProviderClient::with_endpoint("fl-key", format!("http://{addr}/v1/responses")).with_provider_label("FreeLLMApi");
+    let r1 = fl.respond(ResponseRequest::new("auto", &input).with_tools(&tool, ToolChoice::Required)).await?;
+    assert_eq!(r1.function_calls().len(), 1);
+    assert_eq!(seen_choices.lock().unwrap().last().unwrap().as_deref(), Some("required"));
+
+    // 2. HTTP 400 rejecting tool_choice ("thinking + tool_choice forces tool use") downgrades to "auto"
+    //    immediately and caches per model so the next call sends "auto" directly (0 wasted 400s).
+    *mode.lock().unwrap() = "reject_400";
+    seen_choices.lock().unwrap().clear();
+    let r2 = fl.respond(ResponseRequest::new("thinking-model", &input).with_tools(&tool, ToolChoice::Required)).await?;
+    assert_eq!(r2.function_calls().len(), 1);
+    let r3 = fl.respond(ResponseRequest::new("thinking-model", &input).with_tools(&tool, ToolChoice::Required)).await?;
+    assert_eq!(r3.function_calls().len(), 1);
+    let got: Vec<Option<String>> = seen_choices.lock().unwrap().clone();
+    assert_eq!(got, vec![Some("required".into()), Some("auto".into()), Some("auto".into())]);
+
+    // 3. Responses API (OpenRouter) handles HTTP 422 FastAPI validation rejection of tool_choice: "required".
+    *mode.lock().unwrap() = "reject_422";
+    seen_choices.lock().unwrap().clear();
+    let or = ProviderClient::with_endpoint("or-key", format!("http://{addr}/v1/responses"));
+    let r4 = or.respond(ResponseRequest::new("m-422", &input).with_tools(&tool, ToolChoice::Required)).await?;
+    assert_eq!(r4.function_calls().len(), 1);
+    let got_or: Vec<Option<String>> = seen_choices.lock().unwrap().clone();
+    assert_eq!(got_or, vec![Some("required".into()), Some("auto".into())]);
+
+    // 4. Unrelated HTTP 400 fails closed on 1 hit without misclassifying as tool_choice downgrade.
+    *mode.lock().unwrap() = "unrelated_400";
+    seen_choices.lock().unwrap().clear();
+    let err = or.respond(ResponseRequest::new("bad-model", &input).with_tools(&tool, ToolChoice::Required)).await;
+    assert!(err.is_err());
+    assert_eq!(seen_choices.lock().unwrap().len(), 1);
+    srv.abort();
+    Ok(())
+}

@@ -621,7 +621,8 @@ impl Companion {
 
             let input = self.build_input_window(&instructions, self.context_limit);
             let pre_raw_est = self.sent_window_raw_tokens(&input);
-            let mut req = ResponseRequest::new(&model, &input).with_instructions(&instructions).with_tools(&tools, ToolChoice::Auto).with_session_id(&sid);
+            let choice = if self.headless && self.web.active_count() == 0 { ToolChoice::Required } else { ToolChoice::Auto };
+            let mut req = ResponseRequest::new(&model, &input).with_instructions(&instructions).with_tools(&tools, choice).with_session_id(&sid);
             let stripper = on_delta.as_ref().map(|cb| ThinkStripper::new(Arc::clone(cb)));
             if let Some(s) = &stripper { req = req.with_on_text_delta(s.callback()); }
             let resp = self.llm.respond(req).await?;
@@ -659,10 +660,7 @@ impl Companion {
                     if parse_errs > 5 {
                         return Err(anyhow!("Companion exceeded empty/no-tool-call retry limit in headless mode"));
                     }
-                    if !out_items.is_empty() {
-                        self.transcript.extend_assistant_output(out_items, "companion", &eff_model)?;
-                        self.transcript.sync_meter(&mut self.meter);
-                    }
+                    self.transcript.sync_meter(&mut self.meter);
                     self.transcript.push_runtime_notice(EnvelopeEvent::RuntimeNotice, "Call `commit_probe_plan` (or `dispatch_direct_executor`).", Some(self.meter.format()))?;
                     continue;
                 }

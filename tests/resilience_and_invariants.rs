@@ -1389,3 +1389,34 @@ async fn system_log_prefix_isolation_monotonic_seq_decider_accounting_and_bounde
     assert_eq!(agg["decider_calls"].as_u64(), Some(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn tools_only_workers_send_required_choice_and_never_poison_transcript_with_dead_text() -> Result<()> {
+    use mochi::llm::{MockLlmClient, ResponseItem, ToolChoice};
+
+    let tmp = tempdir()?;
+    let cfg = MochiConfig::for_workspace(tmp.path());
+    let spec = ProbeSpec { name: "p".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
+    let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
+    let llm = MockLlmClient::new([
+        // Simulate a model that ignores tool_choice="required" and emits dead preamble narration on Turn 1.
+        vec![ResponseItem::assistant("DEAD_PREAMBLE_TEXT: Writing the fix now:")],
+        vec![p1, ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok > out.txt","timeout_sec":5,"reason":"create out.txt"}"#)],
+        vec![p2, ResponseItem::function_call("d1", "done", r#"{"summary":"created out.txt cleanly","reason":"deliverable written"}"#)],
+    ]);
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
+    let out = exec.run("create out.txt", &mut |_| {}).await?;
+    assert!(matches!(out, ExecutorOutcome::Done { .. }), "expected Done, got {out:?}");
+
+    let calls = llm.recorded_calls();
+    assert_eq!(calls.len(), 3, "expected 1 dead text turn + 2 tool turns");
+    for (i, c) in calls.iter().enumerate() {
+        assert_eq!(c.tool_choice, Some(ToolChoice::Required), "Executor turn {i} must request ToolChoice::Required when no async work is pending");
+    }
+    // Critical anti-priming invariant: Turn 2 & Turn 3 input MUST NOT contain the dead preamble assistant text!
+    let turn2_serialized = serde_json::to_string(&calls[1].input)?;
+    assert!(!turn2_serialized.contains("DEAD_PREAMBLE_TEXT"), "dead no-tool preamble must not pollute transcript history: {turn2_serialized}");
+    assert!(turn2_serialized.contains("Submit your structured execution plan via `plan` first"), "Turn 2 should still receive the concise Runtime Notice");
+    Ok(())
+}

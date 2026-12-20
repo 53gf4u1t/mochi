@@ -159,7 +159,7 @@ fn chat_tool_json(t: &ToolDefinition) -> Value {
     json!({ "type": t.kind, "function": f })
 }
 fn chat_tool_choice_json(tc: &ToolChoice) -> Value {
-    match tc { ToolChoice::Auto => Value::String("auto".into()), ToolChoice::None => Value::String("none".into()) }
+    match tc { ToolChoice::Auto => Value::String("auto".into()), ToolChoice::Required => Value::String("required".into()), ToolChoice::None => Value::String("none".into()) }
 }
 fn extract_reasoning_text(summary: &[Value], content: Option<&[Value]>) -> Option<String> {
     let join = |items: &[Value]| -> String {
@@ -710,6 +710,20 @@ fn json_error_rejects_param(body: &str, param: &str) -> bool {
     })
 }
 
+fn json_error_rejects_tool_choice_required(body: &str) -> bool {
+    if json_error_rejects_param(body, "tool_choice") { return true; }
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    if v.get("detail").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter().any(|item| item.get("loc").and_then(Value::as_array).is_some_and(|loc| {
+            loc.iter().any(|seg| seg.as_str().is_some_and(|s| s.eq_ignore_ascii_case("tool_choice")))
+        }))
+    }) { return true; }
+    let Some(msg) = v.pointer("/error/message").and_then(Value::as_str).or_else(|| v.get("message").and_then(Value::as_str)) else { return false };
+    let lo = msg.to_ascii_lowercase();
+    lo.contains("tool choice")
+        && (lo.contains("required") || lo.contains("thinking") || lo.contains("reasoning") || lo.contains("not supported") || lo.contains("unsupported") || lo.contains("auto"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmbeddedErrorRetry {
     NonRetryable,
@@ -765,6 +779,7 @@ pub struct ProviderClient {
     cache_ctrl_unsupported: Mutex<HashSet<String>>,
     stream_unsupported: Mutex<HashSet<String>>,
     stream_options_unsupported: Mutex<HashSet<String>>,
+    tool_choice_required_unsupported: Mutex<HashSet<String>>,
     decision_cooldown: Mutex<Option<(u8, Instant)>>,
     decision_inflight: OnceCell<tokio::sync::Semaphore>,
 }
@@ -778,8 +793,8 @@ impl ProviderClient {
             http: crate::fs_util::shared_http().clone(), credential, endpoint: endpoint.into(),
             provider_label: None, decisions_override: None, caps_cache: OnceCell::new(),
             cache_ctrl_unsupported: Mutex::default(), stream_unsupported: Mutex::default(),
-            stream_options_unsupported: Mutex::default(), decision_cooldown: Mutex::default(),
-            decision_inflight: OnceCell::new(),
+            stream_options_unsupported: Mutex::default(), tool_choice_required_unsupported: Mutex::default(),
+            decision_cooldown: Mutex::default(), decision_inflight: OnceCell::new(),
         }
     }
     pub fn with_provider_label(mut self, label: &'static str) -> Self { self.provider_label = Some(label); self }
@@ -1228,6 +1243,8 @@ impl LlmClient for ProviderClient {
         let mut send_cc = self.should_send_cache_control(req.model, caps);
         let mut use_stream = !self.stream_unsupported.lock().contains(req.model);
         let mut use_stream_options = !self.stream_options_unsupported.lock().contains(req.model);
+        let mut use_required_choice = req.tool_choice == Some(ToolChoice::Required)
+            && !self.tool_choice_required_unsupported.lock().contains(req.model);
         let (mut body_retries, mut rl_embedded_retries, mut oauth_refreshed) = (0usize, 0usize, false);
         let (cache_key, use_chat, url) = (req.session_id.map(compact_cache_key), self.is_freellmapi(), self.inference_endpoint());
         let chat_input = use_chat.then(|| prepare_freellmapi_chat_input(&req));
@@ -1236,13 +1253,17 @@ impl LlmClient for ProviderClient {
 
         for _ in 0..18 {
             let bearer = self.credential.bearer().await?;
+            let eff_choice = match req.tool_choice {
+                Some(ToolChoice::Required) if !use_required_choice => Some(ToolChoice::Auto),
+                other => other,
+            };
             let resp = send_with_retries(|| {
                 let mut rb = self.post_req(&url, req.session_id, &bearer);
                 if self.is_freellmapi() && !req.tools.is_empty() { rb = rb.header("X-FreeLLM-Task-Type", "code"); }
                 if let Some(chat_items) = &chat_input {
                     // Include a non-callable dummy tool + `tool_choice: none` on tool-free turns to keep tool-capable routing.
                     let (wire_tools, wire_choice) = if !req.tools.is_empty() {
-                        (req.tools, req.tool_choice.as_ref().map(chat_tool_choice_json))
+                        (req.tools, eff_choice.as_ref().map(chat_tool_choice_json))
                     } else {
                         (freellmapi_dummy_tools(), Some(Value::String("none".into())))
                     };
@@ -1258,7 +1279,7 @@ impl LlmClient for ProviderClient {
                     rb.json(&ResponsesApiReq {
                         model: req.model, instructions: req.instructions, input: req.input,
                         tools: (!req.tools.is_empty()).then_some(req.tools),
-                        tool_choice: (!req.tools.is_empty()).then_some(req.tool_choice.as_ref()).flatten(),
+                        tool_choice: (!req.tools.is_empty()).then_some(eff_choice.as_ref()).flatten(),
                         parallel_tool_calls: (!req.tools.is_empty()).then_some(true),
                         max_output_tokens: req.max_output_tokens, store: false, stream: use_stream,
                         cache_control: send_cc.then_some(CacheControl { r#type: "ephemeral" }),
@@ -1273,6 +1294,12 @@ impl LlmClient for ProviderClient {
                 if matches!(status.as_u16(), 401 | 403) && self.credential.is_oauth() && !oauth_refreshed {
                     oauth_refreshed = true;
                     self.credential.force_refresh_if_unchanged(&bearer).await?;
+                    continue;
+                }
+                if matches!(status.as_u16(), 400 | 422) && use_required_choice && json_error_rejects_tool_choice_required(&body) {
+                    self.tool_choice_required_unsupported.lock().insert(req.model.into());
+                    use_required_choice = false;
+                    last_err = Some(anyhow!("{} HTTP {status} for {}: {body}", self.provider_name(), req.model));
                     continue;
                 }
                 if status.as_u16() == 400 && use_chat && use_stream && use_stream_options && json_error_rejects_param(&body, "stream_options") {
@@ -1327,7 +1354,14 @@ impl LlmClient for ProviderClient {
             };
             let mut model_resp = match model_res {
                 Ok(r) => r,
-                Err(err_val) => match classify_embedded_error(&err_val) {
+                Err(err_val) => {
+                    if use_required_choice && !emitted_deltas && json_error_rejects_tool_choice_required(&err_val.to_string()) {
+                        self.tool_choice_required_unsupported.lock().insert(req.model.into());
+                        use_required_choice = false;
+                        last_err = Some(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model));
+                        continue;
+                    }
+                    match classify_embedded_error(&err_val) {
                     EmbeddedErrorRetry::RateLimit if !emitted_deltas && rl_embedded_retries < RATE_LIMIT_BACKOFFS_SECS.len() => {
                         let delay = compute_retry_sleep(Duration::from_secs(RATE_LIMIT_BACKOFFS_SECS[rl_embedded_retries]), false);
                         rl_embedded_retries += 1;
@@ -1353,7 +1387,7 @@ impl LlmClient for ProviderClient {
                         continue;
                     }
                     _ => return Err(anyhow!("{} 200 error body for {}: {err_val}", self.provider_name(), req.model)),
-                },
+                }},
             };
             if model_resp.routed_model.is_none() { model_resp.routed_model = routed_via; }
             if !emitted_deltas && let Some(cb) = &req.on_text_delta {
@@ -1479,7 +1513,7 @@ mod mock {
             validate_model_id(req.model)?;
             self.calls.lock().push(RecordedCall {
                 model: req.model.into(), instructions: req.instructions.map(str::to_string),
-                input: req.input.to_vec(), tools: req.tools.to_vec(), tool_choice: req.tool_choice.clone(),
+                input: req.input.to_vec(), tools: req.tools.to_vec(), tool_choice: req.tool_choice,
                 max_output_tokens: req.max_output_tokens, session_id: req.session_id.map(str::to_string),
             });
             let next = if let Some(sid) = req.session_id {

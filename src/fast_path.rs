@@ -7,7 +7,7 @@ use crate::{
     cache::SpecCache, config::MochiConfig,
     envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel},
     ext_router::AgentRole, ext_runtime::AgentExtensions, freehand::FreehandDriver,
-    ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms},
+    ledger::{LivingLedger, ProbeRunSnapshot}, llm::{LlmClient, ResourceMeter, ResponseItem, ToolChoice, now_unix_ms},
     openai_types::ToolDefinition, probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::{ProbeHub, ProbePlanItem}, probe_runner::ProbeRunner,
     prompts::{envelope_protocol_rule, extract_json_value, freehand_pruning_rule, iterative_pacing_rule, peers_legend, reactive_tool_execution_rule, ste100_style_rule},
     protocol::{DELEGATION_REQUIRED_KEYS, DelegationPacket, delegation_schema_properties_for}, rust_probe::discover_probes_in_dir_caged,
@@ -190,7 +190,7 @@ impl FastPathSession {
 
         let mut parse_errs = 0usize;
         for step in 1..=max_steps {
-            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.base_config.executor_model, &instructions, &tools, &sid, "fast_executor", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.base_config.executor_model, &instructions, &tools, ToolChoice::Required, &sid, "fast_executor", step, None).await?;
             let (reply, mut calls) = (turn.resp, turn.calls);
             calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "done" => 2u8, _ => 1u8 });
             if calls.is_empty() {

@@ -1476,9 +1476,11 @@ fn probe_meta_baseline_already_passing_and_prompt_contracts() -> Result<()> {
     assert!(spec.len() < 3_800, "specifier_system_prompt exceeded 3800 bytes: {}", spec.len());
     assert!(spec.contains("observed = adapter[\"output\"]") && spec.contains("never double-wrapped"));
     assert!(spec.contains("stderr") && spec.contains("never silent exit 1"));
+    assert!(spec.contains("/tmp") && spec.contains("vary `payload`"));
 
     let expl = exploiter_system_prompt("/ws", "api", "/p/api", "/cs", "/ps", "/e", "/ep", None);
     assert!(expl.contains("observed = adapter[\"output\"]") && expl.contains("{\"id\",\"ok\",\"output\"}"));
+    assert!(expl.contains("case `payload`") && expl.contains("static default repo"));
 
     let exec = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/e", "/ep", true, 5, None);
     assert!(exec.contains("observed = adapter[\"output\"]") && exec.contains("submit_appeal"));

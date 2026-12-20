@@ -1,9 +1,9 @@
 use crate::agent_bridge::{AgentBridge, BridgeRole, ProbeRunHandler};
 use crate::agent_runtime::{
     CommonToolOutcome, ContextGate, PlanGate, RejectedCallBreaker, close_skipped_calls,
-    collect_bash_batch, compile_and_validate_probe, dispatch_common_tool, drain_web_notifications,
-    flush_breaker_redirect, push_web_notification, reconcile_ledger_locked,
-    record_bash_batch_results, run_llm_turn,
+    collect_bash_batch, commit_llm_turn_output, compile_and_validate_probe, dispatch_common_tool,
+    drain_web_notifications, flush_breaker_redirect, push_web_notification,
+    reconcile_ledger_locked, record_bash_batch_results, run_llm_turn,
 };
 use crate::circuit::{Appeal, AppealResolution};
 use crate::config::{MochiConfig, UserSettings, effective_step_limit, load_persona};
@@ -14,7 +14,7 @@ use crate::exploit_sandbox::{
 };
 use crate::freehand::FreehandDriver;
 use crate::ledger::{ProbeMeta, save_probe_meta};
-use crate::llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms};
+use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ToolChoice, now_unix_ms};
 use crate::probe::ProbeSpec;
 use crate::probe_hub::{
     ProbeAppealRequest, ProbePlanItem, ProbeUpdateRequest, ProbeVersion, ProbeWriteGuard,
@@ -235,7 +235,8 @@ impl SpecifierWorker {
         let mut parse_errs = 0usize;
         for step in 1..=max_steps {
             drain_web_notifications(web, &mut self.tx, Some(&spill_dir))?;
-            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, &self.sid, "specifier", step, None).await?;
+            let choice = if web.active_count() > 0 { ToolChoice::Auto } else { ToolChoice::Required };
+            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.sys, &tools, choice, &self.sid, "specifier", step, None).await?;
             let mut calls = turn.calls;
             calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "plan" => 1u8, "publish_probe" => 3u8, _ => 2u8 });
             let budget = meter.format();
@@ -454,7 +455,7 @@ impl SpecifierWorker {
 
         let mut parse_errs = 0usize;
         for step in 1..=max_steps {
-            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.appeal_sys, &tools, &self.sid, "specifier", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.tx, &mut meter, Some(&mut self.context_gate), llm, &config.specifier_model, &self.appeal_sys, &tools, ToolChoice::Required, &self.sid, "specifier", step, None).await?;
             let mut calls = turn.calls;
             calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "adjudicate_appeal" => 2u8, _ => 1u8 });
             let budget = meter.format();
@@ -1062,26 +1063,14 @@ async fn run_exploiter_round(
         context_gate.before_llm_turn(transcript, &mut meter)?;
         let pre_raw_est = transcript.estimated_tokens();
         let req = crate::llm::ResponseRequest::new(&config.specifier_model, transcript.input_items())
-            .with_instructions(sys).with_tools(&tools, crate::llm::ToolChoice::Auto).with_session_id(sid);
+            .with_instructions(sys).with_tools(&tools, ToolChoice::Required).with_session_id(sid);
         let resp = tokio::select! {
             biased;
             r = update_rx.recv() => return Ok(match r { Some(req) => ExploiterTurnResult::InterruptedByUpdate(req), None => ExploiterTurnResult::ChannelClosed }),
             a = appeal_rx.recv() => return Ok(match a { Some(req) => ExploiterTurnResult::InterruptedByAppeal(req), None => ExploiterTurnResult::ChannelClosed }),
             res = llm.respond(req) => res?,
         };
-        meter.record_api_usage(pre_raw_est, resp.input_tokens);
-        meter.add_cost(resp.cost_usd); meter.add_cached_tokens(resp.cached_tokens);
-        let eff_model = resp.effective_model(&config.specifier_model);
-        let (out_items, raw_calls) = crate::freehand::normalize_tool_calls(&resp);
-        let truncated_calls = resp.incomplete_reason.is_some()
-            && (raw_calls.is_empty() || raw_calls.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
-        let mut calls = if truncated_calls {
-            Vec::new()
-        } else {
-            transcript.extend_assistant_output(out_items, "exploiter", &eff_model)?;
-            raw_calls
-        };
-        transcript.sync_meter(&mut meter);
+        let mut calls = commit_llm_turn_output(transcript, &mut meter, pre_raw_est, &resp, &config.specifier_model, "exploiter", true)?;
         calls.sort_by_key(|(_, n, _)| match n.as_str() {
             "mark_prunable" => 0u8, "plan" => 1u8,
             "report_false_output_accepted" | "report_broken_impl_accepted" | "report_valid_output_rejected" => 3u8,

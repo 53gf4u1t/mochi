@@ -113,6 +113,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Build Profile:** Configured `[profile.dev] debug = "line-tables-only"` to keep local `target/debug` artifacts compact.
 
 ### Fixed
+- **Structural `ToolChoice::Required` & Non-Poisoning Empty-Turn Handling (`src/openai_types.rs`, `src/llm.rs`, `src/agent_runtime.rs`, `src/probe_workers.rs`, `src/executor.rs`, `src/fast_path.rs`, `src/ext_maintainer.rs`, `src/companion.rs`, `src/tool_guard.rs`):**
+  - Added `ToolChoice::Required` (`"required"`) with automatic per-model HTTP `400`/`422`/embedded-error downgrade caching in `ProviderClient` (falling back seamlessly to `"auto"` on endpoints or thinking modes that disallow `"required"`).
+  - Enabled `ToolChoice::Required` on strictly tools-only turns across Specifier, Exploiter, Executor, FastPathExecutor, SystemEnhancer, headless Companion (whenever no async web/schedule task is pending), and `ToolGuard`'s structured LLM fallback (`decide_verdict`/`record_guard_verdict`).
+  - Extracted shared `commit_llm_turn_output` and stopped persisting dead no-tool assistant outputs when a tool call was required — preventing preamble-only responses (`"Writing the adapter:"`) from accumulating in transcripts and priming repeated no-tool loops.
+- **`payload`-Driven Variant Probe Guidance for Specifier & Exploiter (`src/prompts.rs`):**
+  - Clarified that `adapter` must apply each case's `payload` (staging file/config variants in a `/tmp` copy without mutating `MOCHI_WORKSPACE`) so `private/` holds unseen variant inputs rather than static repo repeats, and instructed Exploiter to flag adapters that ignore `payload` or only test the static default repo.
 - **Bounded Cross-Caller Decisions API Concurrency & Unified `Companion.bash` LLM Fallback (`src/llm.rs`, `src/tool_guard.rs`):**
   - Replaced the per-call local semaphore in `ProviderClient::decide_batch` with a shared per-client `decision_inflight` semaphore (`2` concurrent requests for FreeLLMApi, `4` for other providers) paired with a post-permit `check_decision_cooldown()` re-check — preventing parallel `bash` batches or concurrent workers from burst-503ing Decision endpoints or triggering queued retry storms during outages.
   - Removed the `Companion.bash` early `choice_error` special case in `evaluate_failure_modes_inner` so `Companion.bash` uses the same fail-closed `llm_fallback_verdict` (`record_guard_verdict`) path on transient Decision API errors (still failing closed with `guard_error` if fallback fails, truncates, or emits malformed output).

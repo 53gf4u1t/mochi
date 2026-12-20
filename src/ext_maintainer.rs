@@ -11,7 +11,7 @@ use crate::{
     ext_runtime::AgentExtensions,
     ext_store::{ensure_extensions_repo, git_commit_if_dirty, git_history},
     freehand::FreehandDriver,
-    llm::{LlmClient, MessageRole, ResourceMeter, ResponseItem, TranscriptRecord, now_unix_ms},
+    llm::{LlmClient, MessageRole, ResourceMeter, ResponseItem, ToolChoice, TranscriptRecord, now_unix_ms},
     prompts::{
         envelope_protocol_rule, extensions_workspace_rule, extract_json_value,
         freehand_pruning_rule, iterative_pacing_rule, peers_legend, persona_block,
@@ -276,7 +276,8 @@ async fn run_enhancer_loop(
     let spill_dir = cfg.tool_outputs_dir();
     for step in 1..=max_steps {
         if let Some(w) = &mut web { drain_web_notifications(w, &mut transcript, Some(&spill_dir))?; }
-        let turn = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), llm.as_ref(), &model, &sys, &tools, &sid, "system_enhancer", step, None).await?;
+        let choice = if web.as_ref().is_some_and(|w| w.active_count() > 0) { ToolChoice::Auto } else { ToolChoice::Required };
+        let turn = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), llm.as_ref(), &model, &sys, &tools, choice, &sid, "system_enhancer", step, None).await?;
         let (resp, mut calls) = (turn.resp, turn.calls);
         calls.sort_by_key(|(_, n, _)| match n.as_str() { "mark_prunable" => 0u8, "plan" => 1u8, "done" => 3u8, _ => 2u8 });
         if calls.is_empty() {

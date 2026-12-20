@@ -245,13 +245,37 @@ fn emit_gate_block(
 
 pub struct LlmTurnResult { pub resp: ModelResponse, pub calls: Vec<(String, String, String)>, pub pruned: Option<SelfPruneStats>, pub compacted: Option<usize> }
 
+/// Records LLM usage/cost/cache stats, normalizes tool calls, and appends assistant items to `transcript`.
+/// Drops dead outputs when truncated or when `require_tool` is true and no tool call was emitted so
+/// preamble-only text turns never pollute transcript history and prime subsequent turns.
+pub fn commit_llm_turn_output(
+    transcript: &mut Transcript, meter: &mut ResourceMeter, pre_raw_est: usize,
+    resp: &ModelResponse, model: &str, role: &str, require_tool: bool,
+) -> Result<Vec<(String, String, String)>> {
+    meter.record_api_usage(pre_raw_est, resp.input_tokens);
+    meter.add_cost(resp.cost_usd);
+    meter.add_cached_tokens(resp.cached_tokens);
+    let eff_model = resp.effective_model(model);
+    let (out_items, calls) = normalize_tool_calls(resp);
+    let truncated_calls = resp.incomplete_reason.is_some()
+        && (calls.is_empty() || calls.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
+    let final_calls = if truncated_calls || (require_tool && calls.is_empty()) {
+        Vec::new()
+    } else {
+        transcript.extend_assistant_output(out_items, role, &eff_model)?;
+        calls
+    };
+    transcript.sync_meter(meter);
+    Ok(final_calls)
+}
+
 /// Runs one standard agent LLM turn: GC/compaction, meter sync, `llm.respond`, cost/cache tracking,
 /// tool-call normalization, and assistant transcript recording.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_llm_turn(
     drv: &FreehandDriver<'_>, transcript: &mut Transcript, meter: &mut ResourceMeter,
     context_gate: Option<&mut ContextGate>, llm: &dyn LlmClient, model: &str, instructions: &str,
-    tools: &[ToolDefinition], session_id: &str, role: &str, step: usize,
+    tools: &[ToolDefinition], tool_choice: ToolChoice, session_id: &str, role: &str, step: usize,
     on_delta: Option<TextDeltaCallback>,
 ) -> Result<LlmTurnResult> {
     meter.turn = step;
@@ -262,23 +286,11 @@ pub async fn run_llm_turn(
         cg.before_llm_turn(transcript, meter)?;
     }
     let pre_raw_est = transcript.estimated_tokens();
-    let mut req = ResponseRequest::new(model, transcript.input_items()).with_instructions(instructions).with_tools(tools, ToolChoice::Auto).with_session_id(session_id);
+    let mut req = ResponseRequest::new(model, transcript.input_items()).with_instructions(instructions).with_tools(tools, tool_choice).with_session_id(session_id);
     if let Some(cb) = on_delta { req = req.with_on_text_delta(cb); }
     let resp = llm.respond(req).await?;
-    meter.record_api_usage(pre_raw_est, resp.input_tokens);
-    meter.add_cost(resp.cost_usd); meter.add_cached_tokens(resp.cached_tokens);
-    let eff_model = resp.effective_model(model);
-    let (out_items, calls) = normalize_tool_calls(&resp);
-    let truncated_calls = resp.incomplete_reason.is_some()
-        && (calls.is_empty() || calls.iter().any(|(_, _, a)| a.contains("\"_truncated_invalid_json\"")));
-    let final_calls = if truncated_calls {
-        Vec::new()
-    } else {
-        transcript.extend_assistant_output(out_items, role, &eff_model)?;
-        calls
-    };
-    transcript.sync_meter(meter);
-    Ok(LlmTurnResult { resp, calls: final_calls, pruned, compacted })
+    let calls = commit_llm_turn_output(transcript, meter, pre_raw_est, &resp, model, role, tool_choice == ToolChoice::Required)?;
+    Ok(LlmTurnResult { resp, calls, pruned, compacted })
 }
 
 pub struct CollectedBashBatch { pub batch: Vec<(String, String, u64, String)>, pub raw_args: Vec<String>, pub aborted: Option<String> }

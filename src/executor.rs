@@ -4,7 +4,7 @@ use crate::{
     cache::SpecCache, circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator},
     config::{MochiConfig, UserSettings, load_persona}, envelope::{Entity, EnvelopeEvent, EnvelopeMeta, ReplyChannel},
     ext_router::AgentRole, ext_runtime::AgentExtensions, freehand::FreehandDriver,
-    llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms},
+    llm::{LlmClient, ResourceMeter, ResponseItem, ToolChoice, now_unix_ms},
     probe::{CheckKind, ProbeReport, ProbeSpec, SubjectiveEvaluator}, probe_hub::ProbeHub, probe_runner::ProbeRunner,
     prompts::{executor_system_prompt, extract_json_value}, protocol::EscalationPacket,
     sandbox::{PermissionApprover, SandboxPolicy}, scheduler::{ScheduleManager, is_schedule_tool}, session::SessionStore,
@@ -234,7 +234,8 @@ impl<'a> ExecutorLoop<'a> {
                 }
             }
             let has_pending_async = self.web.as_ref().is_some_and(|w| w.active_count() > 0) || sched.active_count() > 0;
-            let turn_res = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), self.llm, &self.config.executor_model, &instructions, &tools, &sid, "executor", turn, None).await?;
+            let choice = if has_pending_async { ToolChoice::Auto } else { ToolChoice::Required };
+            let turn_res = run_llm_turn(&drv, &mut transcript, &mut meter, Some(&mut context_gate), self.llm, &self.config.executor_model, &instructions, &tools, choice, &sid, "executor", turn, None).await?;
             if let Some(st) = turn_res.pruned {
                 on_event(ExecutorEvent::SelfPruned { turn, before_tokens: st.before_tokens, after_tokens: st.after_tokens, edit_number: st.edit_number });
             }

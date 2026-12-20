@@ -9,7 +9,7 @@ use crate::ext_router::AgentRole;
 use crate::ext_runtime::AgentExtensions;
 use crate::freehand::FreehandDriver;
 use crate::ledger::LivingLedger;
-use crate::llm::{LlmClient, ResourceMeter, ResponseItem, now_unix_ms};
+use crate::llm::{LlmClient, ResourceMeter, ResponseItem, ToolChoice, now_unix_ms};
 use crate::openai_types::ToolDefinition;
 use crate::prompts::{
     agent_isolation_rule, envelope_protocol_rule, freehand_pruning_rule, iterative_pacing_rule,
@@ -204,7 +204,7 @@ impl ProjectFactAgent {
             for s in self.sched.drain_fired() {
                 self.transcript.push_runtime_notice(EnvelopeEvent::ScheduleFired, &s.format_message(), None)?;
             }
-            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.model, &instructions, &tools, &self.session_id, "project_fact", step, None).await?;
+            let turn = run_llm_turn(&drv, &mut self.transcript, &mut self.meter, Some(&mut self.context_gate), self.llm.as_ref(), &self.model, &instructions, &tools, ToolChoice::Auto, &self.session_id, "project_fact", step, None).await?;
             system_log::emit(self.config.project_id.as_deref(), self.config.conversation_id.as_deref(), SystemEventKind::AgentTurn {
                 agent: GuardAgent::ProjectFactAgent.as_str().into(), session_id: self.session_id.clone(), turn: step,
                 context_tokens: self.meter.context_tokens, context_limit: self.meter.context_limit,
