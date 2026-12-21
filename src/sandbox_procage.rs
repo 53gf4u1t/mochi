@@ -66,16 +66,27 @@ fn abs_path(p: &Path) -> Result<procage::policy::AbsPath> { procage::policy::Abs
 pub fn build_procage_policy(policy: &SandboxPolicy, extra_once: &[PathBuf]) -> Result<procage::policy::Policy> { build_procage_policy_with_net(policy, extra_once, false) }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn standard_toolchain_ro_dirs() -> Vec<PathBuf> {
+fn standard_toolchain_ro_dirs_for_home(home: Option<&Path>) -> Vec<PathBuf> {
     let mut ro_dirs = vec![
         PathBuf::from("/Library/Developer/CommandLineTools"),
         PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
         PathBuf::from("/opt/homebrew"),
         PathBuf::from("/usr/local"),
         PathBuf::from("/Library/Frameworks"),
+        PathBuf::from("/Applications/Google Chrome.app"),
+        PathBuf::from("/Applications/Chromium.app"),
+        PathBuf::from("/opt/google/chrome"),
+        PathBuf::from("/opt/chromium"),
     ];
-    if let Ok(home) = std::env::var("HOME") {
-        ro_dirs.extend([".rustup", ".cargo", ".local/bin", ".pyenv", ".nvm", ".volta", ".asdf", ".bun", ".deno", ".uv"].map(|s| Path::new(&home).join(s)));
+    if let Some(home) = home {
+        ro_dirs.extend(
+            [
+                ".rustup", ".cargo", ".local/bin", ".pyenv", ".nvm", ".volta", ".asdf", ".bun", ".deno", ".uv",
+                "Library/Caches/ms-playwright", "Library/Caches/puppeteer",
+                ".cache/ms-playwright", ".cache/puppeteer",
+            ]
+            .map(|s| home.join(s)),
+        );
     }
     for env_key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
         if let Ok(v) = std::env::var(env_key) && !v.trim().is_empty() {
@@ -84,6 +95,12 @@ fn standard_toolchain_ro_dirs() -> Vec<PathBuf> {
     }
     if let Some(dir) = mochi_bin_dir() { ro_dirs.push(dir); }
     ro_dirs
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn standard_toolchain_ro_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    standard_toolchain_ro_dirs_for_home(home.as_deref())
 }
 
 fn is_secret_or_bridge_env(key: &str) -> bool {
@@ -298,7 +315,7 @@ pub fn build_procage_policy_with_net(policy: &SandboxPolicy, extra_once: &[PathB
         let c = canonicalize_best_effort(&root);
         if let Ok(ap) = abs_path(&c) { push_fs(&mut p.fs, if c.is_dir() { FsTarget::Subpath(ap) } else { FsTarget::Literal(ap) }, [Access::Read, Access::Write, Access::Exec]); }
     }
-    for d in standard_toolchain_ro_dirs().into_iter().filter(|d| d.exists()) { if let Ok(ap) = abs_path(&canonicalize_best_effort(&d)) { push_fs(&mut p.fs, FsTarget::Subpath(ap), [Access::Read, Access::Exec]); } }
+    for d in standard_toolchain_ro_dirs().into_iter().filter(|d| d.is_dir()) { if let Ok(ap) = abs_path(&canonicalize_best_effort(&d)) { push_fs(&mut p.fs, FsTarget::Subpath(ap), [Access::Read, Access::Exec]); } }
     for ro in [&policy.tool_outputs_dir, &policy.attachments_dir] {
         if ro.exists() && let Ok(ap) = abs_path(&canonicalize_best_effort(ro)) { p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap))); }
     }
@@ -364,6 +381,23 @@ fn configure_bash_cmd(cmd: &mut Command, workspace: &Path, command: &str, policy
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn classify_violation_entry(
+    operation: &str,
+    target: Option<&str>,
+    is_path_ok: &impl Fn(&Path) -> bool,
+    denied_paths: &mut Vec<PathBuf>,
+    denied_net: &mut bool,
+) {
+    let (op, tgt) = (operation.to_ascii_lowercase(), target.unwrap_or(""));
+    if op.contains("network") || op.contains("connect") {
+        if !is_benign_os_metadata(tgt) { *denied_net = true; }
+    } else if let Some(t) = target && Path::new(t).is_absolute() && !is_benign_os_metadata(t) {
+        let tp = canonicalize_best_effort(Path::new(t));
+        if !is_path_ok(&tp) && !denied_paths.contains(&tp) { denied_paths.push(tp); }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn collect_violations<'a>(
     violations: impl IntoIterator<Item = &'a procage::Violation>,
     is_path_ok: impl Fn(&Path) -> bool,
@@ -371,13 +405,7 @@ fn collect_violations<'a>(
 ) -> (Vec<PathBuf>, bool, Vec<String>) {
     let (mut denied_paths, mut denied_net, mut notes) = (Vec::new(), false, Vec::new());
     for v in violations {
-        let (op, tgt) = (v.operation.to_ascii_lowercase(), v.target.as_deref().unwrap_or(""));
-        if op.contains("network") || op.contains("connect") {
-            if !is_benign_os_metadata(tgt) { denied_net = true; }
-        } else if let Some(t) = &v.target && !is_benign_os_metadata(t) {
-            let tp = canonicalize_best_effort(Path::new(t));
-            if !is_path_ok(&tp) && !denied_paths.contains(&tp) { denied_paths.push(tp); }
-        }
+        classify_violation_entry(&v.operation, v.target.as_deref(), &is_path_ok, &mut denied_paths, &mut denied_net);
         if let Some(n) = note_fn(v) { notes.push(n); }
     }
     (denied_paths, denied_net, notes)
@@ -688,7 +716,7 @@ pub async fn spawn_adapter_process(
                 }
             }
         }
-        for d in standard_toolchain_ro_dirs().into_iter().filter(|d| d.exists()) {
+        for d in standard_toolchain_ro_dirs().into_iter().filter(|d| d.is_dir()) {
             if let Ok(ap) = abs_path(&canonicalize_best_effort(&d)) {
                 p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(ap.clone())));
                 p.fs.push(FsRule::new(Access::Exec, FsTarget::Subpath(ap)));
@@ -750,4 +778,39 @@ pub async fn spawn_adapter_process(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { Err(anyhow!("OS kernel sandboxing is not supported on this platform; pass `--no-sandbox` explicitly to run uncaged.")) }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_toolchain_ro_dirs_includes_browser_and_playwright_puppeteer_paths() {
+        let home = Path::new("/tmp/test-home");
+        let dirs = standard_toolchain_ro_dirs_for_home(Some(home));
+        for expected in [
+            PathBuf::from("/Applications/Google Chrome.app"),
+            PathBuf::from("/Applications/Chromium.app"),
+            PathBuf::from("/opt/google/chrome"),
+            PathBuf::from("/opt/chromium"),
+            home.join("Library/Caches/ms-playwright"),
+            home.join("Library/Caches/puppeteer"),
+            home.join(".cache/ms-playwright"),
+            home.join(".cache/puppeteer"),
+        ] {
+            assert!(dirs.contains(&expected), "missing expected RO+Exec browser dir: {}", expected.display());
+        }
+    }
+
+    #[test]
+    fn collect_violations_ignores_non_path_mach_services_for_denied_paths() {
+        let (mut paths, mut net) = (Vec::new(), false);
+        classify_violation_entry("mach-lookup", Some("com.apple.windowserver.active"), &|_| false, &mut paths, &mut net);
+        classify_violation_entry("file-read-data", Some("/etc/shadow"), &|_| false, &mut paths, &mut net);
+        assert!(!net);
+        assert_eq!(paths, vec![canonicalize_best_effort(Path::new("/etc/shadow"))]);
+
+        classify_violation_entry("network-outbound", Some("127.0.0.1:9222"), &|_| false, &mut paths, &mut net);
+        assert!(net);
+    }
 }

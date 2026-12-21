@@ -35,7 +35,7 @@ pub struct TerminalApprover { pub store: Option<SessionStore>, pub project_id: O
 #[async_trait]
 impl PermissionApprover for TerminalApprover {
     async fn approve(&self, req: &PermissionRequest) -> PermissionDecision {
-        eprintln!("\n[Sandbox] Command requests access outside Project/Data/tmp:\n  Cmd: {}", req.command);
+        eprintln!("\n[Sandbox] Command requests expanded access:\n  Cmd: {}\n  Reason: {}", req.command, req.reason);
         for p in &req.outside_paths { eprintln!("  Path: {}", p.display()); }
         eprint!("Allow? [y] once / [c] conversation / [p] project / [N] deny: ");
         let _ = io::stderr().flush();
@@ -47,8 +47,18 @@ impl PermissionApprover for TerminalApprover {
         };
         if let Some(store) = &self.store && let Some(pid) = &self.project_id {
             match dec {
-                PermissionDecision::AllowForProject => for p in &req.outside_paths { let _ = store.add_project_allowed_path(pid, p.clone()); },
-                PermissionDecision::AllowForConversation => if let Some(cid) = &self.conversation_id { for p in &req.outside_paths { let _ = store.add_conversation_allowed_path(pid, cid, p.clone()); } },
+                PermissionDecision::AllowForProject => for p in &req.outside_paths {
+                    if let Err(e) = store.add_project_allowed_path(pid, p.clone()) {
+                        eprintln!("[Sandbox] Warning: failed to persist project allowed path {}: {e:#}", p.display());
+                    }
+                },
+                PermissionDecision::AllowForConversation => if let Some(cid) = &self.conversation_id {
+                    for p in &req.outside_paths {
+                        if let Err(e) = store.add_conversation_allowed_path(pid, cid, p.clone()) {
+                            eprintln!("[Sandbox] Warning: failed to persist conversation allowed path {}: {e:#}", p.display());
+                        }
+                    }
+                },
                 _ => {}
             }
         }
@@ -58,7 +68,7 @@ impl PermissionApprover for TerminalApprover {
 
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
-    pub enabled: bool, pub project_root: PathBuf, pub project_data_dir: PathBuf, pub conv_dir: PathBuf,
+    pub enabled: bool, pub project_id: Option<String>, pub project_root: PathBuf, pub project_data_dir: PathBuf, pub conv_dir: PathBuf,
     pub tool_outputs_dir: PathBuf, pub attachments_dir: PathBuf,
     pub project_scratchpad: PathBuf, pub conv_scratchpad: PathBuf, pub conv_assets: PathBuf,
     pub readonly_paths: Vec<PathBuf>, pub hidden_paths: Vec<PathBuf>,
@@ -75,6 +85,7 @@ impl SandboxPolicy {
     pub fn from_config(cfg: &MochiConfig) -> Self {
         Self {
             enabled: cfg.sandbox_enabled,
+            project_id: cfg.project_id.clone(),
             project_root: canonicalize_best_effort(&cfg.workspace_dir), project_data_dir: canonicalize_best_effort(&cfg.project_data_dir),
             conv_dir: canonicalize_best_effort(&cfg.conversation_dir),
             tool_outputs_dir: canonicalize_best_effort(&cfg.tool_outputs_dir()), attachments_dir: canonicalize_best_effort(&cfg.conversation_dir.join("attachments")),
@@ -85,7 +96,7 @@ impl SandboxPolicy {
             extensions_dir: None, ephemeral_extensions_dir: None,
             extensions_writable: false, workspace_readonly: false, bridge: None,
             extra_allowed: Arc::new(RwLock::new(cfg.extra_allowed_paths.iter().map(|p| canonicalize_best_effort(p)).collect())),
-            allow_network: Arc::new(AtomicBool::new(false)),
+            allow_network: Arc::new(AtomicBool::new(cfg.allow_network)),
         }
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -129,6 +140,16 @@ impl SandboxPolicy {
     pub fn add_allowed_path(&self, path: PathBuf) { let c = canonicalize_best_effort(&path); if let Ok(mut g) = self.extra_allowed.write() && !g.contains(&c) { g.push(c); } }
     pub fn set_allow_network(&self, allowed: bool) { self.allow_network.store(allowed, Ordering::Release); }
     pub fn is_network_allowed(&self) -> bool { self.allow_network.load(Ordering::Acquire) }
+    pub fn persist_project_allow_network(&self, allow: bool) -> anyhow::Result<bool> {
+        let (Some(pid), Some(store)) = (
+            self.project_id.as_deref(),
+            SessionStore::from_project_data_dir(&self.project_data_dir),
+        ) else {
+            return Ok(false);
+        };
+        store.set_project_allow_network(pid, allow)?;
+        Ok(true)
+    }
     pub fn allowed_roots(&self, extra_once: &[PathBuf]) -> Vec<PathBuf> {
         let mut roots = vec![
             self.project_root.clone(), self.project_scratchpad.clone(), self.conv_scratchpad.clone(),

@@ -383,6 +383,11 @@ impl SystemLogLlmClient {
     fn ids(&self) -> (Option<&str>, Option<&str>) {
         self.run_ctx.as_ref().map_or((None, None), |c| (c.project_id.as_deref(), c.conversation_id.as_deref()))
     }
+    fn ids_for<'a>(&'a self, sid: &'a str) -> (Option<&'a str>, Option<&'a str>) {
+        let (ctx_pid, ctx_cid) = self.ids();
+        let (sid_pid, sid_cid) = parse_session_scope(sid);
+        (sid_pid.or(ctx_pid), sid_cid.or(ctx_cid))
+    }
     fn record_trace_acc(&self, trace: &LlmCallTrace) {
         let mut acc = self.acc.lock();
         acc.trace_count += 1;
@@ -455,6 +460,16 @@ pub fn parse_session_role(sid: &str) -> &str {
     sid.rsplit(':').next().unwrap_or(sid)
 }
 
+/// Extracts `(project_id, conversation_id)` embedded in `mochi:<project>:<conv>:<role>:<inst>`,
+/// ignoring synthetic non-session placeholders (`cli`, `project`, `smoke`, `default`).
+pub fn parse_session_scope(sid: &str) -> (Option<&str>, Option<&str>) {
+    let mut parts = sid.split(':');
+    if parts.next() != Some("mochi") { return (None, None); }
+    let pid = parts.next().filter(|s| !s.is_empty() && *s != "cli");
+    let cid = parts.next().filter(|s| !s.is_empty() && !matches!(*s, "project" | "smoke" | "default"));
+    (pid, cid)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_run_summary_from_acc(
     outcome: String, model: String, turns: usize, self_prunes: usize, probes_total: usize, probes_passed: usize,
@@ -485,7 +500,7 @@ impl LlmClient for SystemLogLlmClient {
         let t0 = Instant::now();
         let res = { let _busy = ApiWaitGuard::enter(&self.acc); self.inner.respond(req).await };
         let latency_ms = t0.elapsed().as_millis() as u64;
-        let (pid, cid) = self.ids();
+        let (pid, cid) = self.ids_for(sid);
         let resp = match res {
             Ok(r) => {
                 if let Some((psid, snap, _)) = pending_prefix {
@@ -538,7 +553,7 @@ impl LlmClient for SystemLogLlmClient {
     fn record_self_prune(&self, agent: &str, session_id: &str, dropped_count: usize, tokens_saved: usize) {
         self.totals.lock().unwrap_or_else(|e| e.into_inner()).self_prunes += 1;
         self.inner.record_self_prune(agent, session_id, dropped_count, tokens_saved);
-        let (pid, cid) = self.ids();
+        let (pid, cid) = self.ids_for(session_id);
         self.log.record(pid, cid, SystemEventKind::SelfPrune {
             agent: agent.to_string(), session_id: session_id.to_string(), dropped_count, tokens_saved,
         });
@@ -579,7 +594,7 @@ impl LlmClient for SystemLogLlmClient {
         });
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = call_seq;
-        let (pid, cid) = self.ids();
+        let (pid, cid) = self.ids_for(sid);
         self.log.record(pid, cid, SystemEventKind::DeciderCall {
             session, session_id: sid.to_string(), model: eff_model, mode_count: questions.len(),
             latency_ms, scores, backend: "choice".into(), error: err_str,

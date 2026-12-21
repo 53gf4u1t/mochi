@@ -109,6 +109,9 @@ pub const SLASH_COMMANDS: &[SlashEntry] = &[
     se("/rename", "Rename current conversation", true),
     se("/attach", "Attach a file or image to this conversation", true),
     se("/allow", "Allow an external directory for this conversation", true),
+    se("/allow-net", "Toggle localhost & outbound network access for this project", false),
+    se("/stats", "Open Usage Statistics, 52-week Heatmap & Shareable Cards", false),
+    se("/report", "View Verified Result Report / Walk-through & Live Verify", false),
     se("/learn", "Distill session corrections & setup lessons into persistent skills", true),
     se("/help", "Show Keyboard Guide", false),
     se("/quit", "Exit Mochi cleanly", false),
@@ -179,6 +182,13 @@ pub enum UiUpdate {
     SessionsLoaded(Vec<crate::tui_sessions::SessionItem>),
     OAuthCode(String, String), OAuthDone(std::result::Result<OauthTokens, String>),
     CloneTuneUpdate(TrainerTelemetry), ExecFinished(String),
+    StatsLoaded(std::result::Result<Box<crate::usage_stats::UsageReport>, String>),
+    StatsExported(std::result::Result<PathBuf, String>),
+    ReportLoaded(std::result::Result<Option<Box<crate::report::WalkthroughReport>>, String>),
+    ReportReady(Box<crate::report::WalkthroughReport>),
+    ReportVerified(std::result::Result<crate::report::LiveVerifyReport, String>),
+    ReportExported(std::result::Result<PathBuf, String>),
+    NetworkAllowanceUpdated(std::result::Result<bool, String>),
     ThreadMessageDone { target: ThreadTarget, reply: String }, WorkerError(String),
 }
 
@@ -193,6 +203,37 @@ pub enum UiCommand {
     RefreshReadiness, RefreshExtData { rev: u64 }, RefreshSessions,
     SyncExtensions { ok_prefix: Option<String>, rev: u64 },
     RunLearn { focus: Option<String>, rev: u64 },
+    LoadStats { range: crate::usage_stats::UsageRange, project_only: bool },
+    ExportStatsCard { range: crate::usage_stats::UsageRange, project_only: bool, open_after: bool },
+    LoadLatestReport,
+    VerifyLatestReport,
+    ExportLatestReport,
+    OpenPath(PathBuf),
+    ToggleProjectNetwork,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StatsModalState {
+    pub open: bool,
+    pub loading: bool,
+    pub range: crate::usage_stats::UsageRange,
+    pub project_only: bool,
+    pub report: Option<crate::usage_stats::UsageReport>,
+    pub cursor_week: usize,
+    pub cursor_day: usize,
+    pub last_exported_path: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReportModalState {
+    pub open: bool,
+    pub loading: bool,
+    pub verifying: bool,
+    pub report: Option<crate::report::WalkthroughReport>,
+    pub live_verify: Option<crate::report::LiveVerifyReport>,
+    pub last_exported_path: Option<PathBuf>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +268,7 @@ pub struct AppState {
     pub ext_cursor: usize, pub ext_subview: usize, pub ext_rev: u64,
     pub ext_rows: Vec<ExtRowData>, pub ext_git_commits: usize, pub cached_readiness: SetupReadiness,
     pub editing_persona: bool, pub help_open: bool, pub should_quit: bool,
+    pub stats_modal: StatsModalState, pub report_modal: ReportModalState, pub project_allow_network: bool,
 }
 
 fn conv_label_for(config: &MochiConfig) -> String {
@@ -283,6 +325,9 @@ impl AppState {
             general_cursor: 0, ext_cursor: 0, ext_subview: 0, ext_rev: 0,
             ext_rows: Vec::new(), ext_git_commits: 0, cached_readiness: readiness,
             editing_persona: false, help_open: false, should_quit: false,
+            stats_modal: StatsModalState { cursor_week: crate::usage_stats::HEATMAP_WEEKS.saturating_sub(1), ..Default::default() },
+            report_modal: ReportModalState::default(),
+            project_allow_network: config.allow_network,
         }
     }
 
@@ -458,6 +503,8 @@ impl AppState {
                 self.clear_transient_work();
                 self.conv_label = conv_label_for(&config); self.project_label = config.project_name;
                 self.project_id = config.project_id; self.conv_id = config.conversation_id; self.workspace_dir = config.workspace_dir;
+                self.project_allow_network = config.allow_network;
+                self.report_modal.report = None; self.report_modal.live_verify = None; self.report_modal.error = None;
                 self.chat_history = chat_entries; self.chat_epoch = self.chat_epoch.wrapping_add(1);
                 self.ledger = ledger; self.view = ActiveView::Chat;
                 self.probe_count = 0; self.probe_stages.clear();
@@ -512,6 +559,84 @@ impl AppState {
                 if self.view != ActiveView::Chat { self.push_toast(ToastItem::success(msg)); }
                 self.sync_phase_clock();
             }
+            UiUpdate::StatsLoaded(res) => {
+                self.stats_modal.loading = false;
+                match res {
+                    Ok(rep) => {
+                        self.stats_modal.error = None;
+                        if let Some(last_idx) = rep.heatmap.cells.iter().rposition(|c| !c.in_future) {
+                            let w = last_idx / 7;
+                            let d = last_idx % 7;
+                            if self.stats_modal.report.is_none() {
+                                self.stats_modal.cursor_week = w;
+                                self.stats_modal.cursor_day = d;
+                            }
+                        }
+                        self.stats_modal.report = Some(*rep);
+                    }
+                    Err(e) => {
+                        self.stats_modal.error = Some(e.clone());
+                        self.push_toast(ToastItem::error("Usage stats failed", e));
+                    }
+                }
+            }
+            UiUpdate::StatsExported(res) => match res {
+                Ok(p) => {
+                    self.stats_modal.last_exported_path = Some(p.clone());
+                    self.push_toast(ToastItem::success(format!("Saved SVG card: {}", p.display())));
+                }
+                Err(e) => self.push_toast(ToastItem::error("Export failed", e)),
+            },
+            UiUpdate::ReportLoaded(res) => {
+                self.report_modal.loading = false;
+                match res {
+                    Ok(opt) => { self.report_modal.error = None; self.report_modal.report = opt.map(|b| *b); }
+                    Err(e) => { self.report_modal.error = Some(e.clone()); self.push_toast(ToastItem::error("Load report failed", e)); }
+                }
+            }
+            UiUpdate::ReportReady(rep) => {
+                let card = crate::report::format_chat_completion_card(&rep);
+                self.report_modal.report = Some(*rep);
+                self.report_modal.live_verify = None;
+                self.report_modal.error = None;
+                self.push_chat_line(format!("Milestone: {card}"), None);
+            }
+            UiUpdate::ReportVerified(res) => {
+                self.report_modal.verifying = false;
+                match res {
+                    Ok(live) => {
+                        let ok = live.matches_report && live.all_passed_now;
+                        self.report_modal.live_verify = Some(live);
+                        if ok { self.push_toast(ToastItem::success("Live verify: MATCHES REPORT")); }
+                        else { self.push_toast(ToastItem::error("Live verify", "DRIFTED — inspect report details")); }
+                    }
+                    Err(e) => {
+                        self.report_modal.error = Some(e.clone());
+                        self.push_toast(ToastItem::error("Live verify failed", e));
+                    }
+                }
+            }
+            UiUpdate::ReportExported(res) => match res {
+                Ok(p) => {
+                    self.report_modal.last_exported_path = Some(p.clone());
+                    self.push_toast(ToastItem::success(format!("Exported report: {}", p.display())));
+                }
+                Err(e) => self.push_toast(ToastItem::error("Export report failed", e)),
+            },
+            UiUpdate::NetworkAllowanceUpdated(res) => match res {
+                Ok(allow) => {
+                    self.project_allow_network = allow || self.settings.allow_network;
+                    let msg = if allow {
+                        "Project sandbox network: ENABLED (localhost + outbound)"
+                    } else if self.settings.allow_network {
+                        "Project network override cleared (global allow_network is still enabled in config)"
+                    } else {
+                        "Project sandbox network: RESTRICTED"
+                    };
+                    self.push_toast(ToastItem::success(msg));
+                }
+                Err(e) => self.push_toast(ToastItem::error("Network setting failed", e)),
+            },
             UiUpdate::ThreadMessageDone { target, reply } => {
                 self.busy = false;
                 if self.active_thread == target {

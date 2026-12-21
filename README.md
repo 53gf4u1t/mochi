@@ -107,7 +107,8 @@ flowchart TD
 - **OS Kernel Sandboxing & Public/Private Probe Isolation:** Commands run inside `procage` OS sandboxes with exact leaf-directory permissions. Compiled Probe `--describe`/`--check` binaries execute in a zero-workspace, `Network::None` cage running the exact same Rust logic over `public/*.json` and `private/*.json` data cases; Specifier-owned `probes/<slug>/adapter` subprocesses run inside a `procage` cage with `probes/*/private/` kernel-hidden (`Access::Hide`), `probes/<slug>/` write-protected, and API secrets/bridge tokens stripped; Executors read `probe.rs`, `adapter`, and `public/` read-only while `probes/<slug>/private/` stays hidden and redacted (`private#N`), talking to host builds (`mochi probe check`, `mochi rust build`), `mochi probe run`, and MCP servers over a role-scoped 256-bit token-authenticated `127.0.0.1` loopback bridge.
 - **KV-Cache Stability, Lazy Pruning & Bounded Spillover:** Append-only transcripts, compact count-only context meters, lazy KV-cache-safe `mark_prunable` (supporting inclusive ranges like `"c1-c10"`), a `min(80% auto-cut, 64k)` `ContextGate`, and reasoning-paired suffix-optimal GC keep working context crisp without busting prefix caches. `bash` stays inline with a fast-output filter guard; verbose Probe/MCP/subagent outputs spill to auto-expiring `tool_outputs/` logs (30m TTL), while un-compacted `*_full.jsonl` logs remain read-only searchable and cold conversations auto-archive to `.tar.zst`.
 - **Offline-First Local User Clone Trainer:** Background QLoRA fine-tuning (`Qwen3.5-2B` on Apple Silicon MLX or NVIDIA CUDA) resolves cached Hugging Face snapshots locally with zero network calls once downloaded, resumes interrupted downloads automatically, reports live loss/EMA telemetry, and throttles cleanly via Feather, Balanced, Fast, or Custom presets.
-- **Unified System Log (`system.jsonl`):** One append-only log (`<data_dir>/logs/system.jsonl` + `--log-out` mirror) records process startup timings, CLI/TUI events, settings/auth changes, LLM & Decision calls, `ToolGuard` verdicts, tool runs, probes, and shutdown RSS/CPU — inspectable via `mochi log`.
+- **Unified System Log (`system.jsonl`) & Usage Statistics (`mochi stats` / `/stats`):** One append-only log (`<data_dir>/logs/system.jsonl` + `--log-out` mirror) records startup timings, CLI/TUI events, LLM & Decision calls, `ToolGuard` verdicts, tool runs, probes, and shutdown RSS/CPU (`mochi log`), rolled up incrementally into `<data_dir>/usage.db` for instant lifetime/windowed token & cost metrics, streaks, peaks, 52-week GitHub-style activity heatmaps, and shareable Catppuccin SVG / Markdown cards.
+- **Verified Result Reports / Walk-throughs (`mochi report` / `/report`):** Every completed run automatically writes a `$0` evidence-backed proof bundle (`evidence.json`, `walkthrough.md`, and self-contained offline `walkthrough.html` with base64-embedded visual proof gallery & lightbox) inside `<conv_dir>/reports/<run_id>/` (zero workspace git pollution), backed by real `git diff --stat`, `probe.rs` BLAKE3 hashes, archived Adapter screenshots, reproducible `mochi probe run` commands, and live drift detection (`mochi report --verify`).
 - **Native Catppuccin Mocha TUI (`OpenTUI`) & CLI Parity:** Zig/Yoga 4-view workspace (`Chat`, `Probes`, `Clone`, `Settings`) with a live Project → Conversation → Thread tree, Probe progress rail, fuzzy pickers, `Ctrl+P` Command Palette, `Ctrl+T` tabs, `Ctrl+S` sessions, and full `--json` CLI parity.
 - **Scheduling, Async Web Research & Git-Versioned Extensions:** Built-in `schedule` timers/crons/daemons, parallel `WebResearchAgent` workers (TinyFish, **Firecrawl v2** search & JS/PDF/DOCX Markdown scraping, Exa, FreeLLMApi search, opt-in local `RustXNG`), and role-sliced Skills, `rmcp` MCP servers (with fail-closed `confirm_new_mcps`), and Plugins searchable via 3-tier SQLite `FTS5` + fuzzy matching.
 - **Simultaneous Multi-Provider Auth & Profiles:** Authenticate OpenCode Console, OpenRouter, and FreeLLMApi side by side, assign exact `(provider, model)` pairs per role, and switch via named Profiles with zero silent provider fallback.
@@ -148,12 +149,14 @@ mochi probe check probes/habit [--case r1 --input '{"count":1}']
 mochi probe run [--probe habit] [--json]
 mochi rust build probes/habit/adapter.rs -o probes/habit/adapter
 mochi run --spec probes/a --spec probes/b --parallel --log-out ./system.jsonl --task "Pass all probes"
+mochi report [run_id] [--list] [--open] [--verify] [--export ./walkthrough.html] [--json]
+mochi stats [--project] [--range 7d|30d|90d|1y|all] [--card] [--export ./mochi-stats.svg] [--open] [--json]
 mochi log [--tail 40] [--kind tool_guard] [--agent companion] [--summary] [--json] [--file ./system.jsonl]
 
 # Providers, Model Profiles, Config & Persona
 mochi auth status | login [opencode|openrouter|freellmapi] [--server <url>] | logout [opencode|openrouter|freellmapi|--all]
 mochi profile list | use <name> | save <name> | delete <name>
-mochi config show | set [--companion-model <provider>:<model>] [--executor-model <provider>:<model>] [--enhancer-model <provider>:<model>]
+mochi config show | set [--companion-model <provider>:<model>] [--executor-model <provider>:<model>] [--max-timeout-sec 600] [--allow-network|--deny-network]
 mochi persona show | guide | set --text "..."
 mochi theme [show | path | reset]
 mochi update [--check]
@@ -194,11 +197,9 @@ Mochi ships a unified Harbor benchmark runner covering **Terminal-Bench 4.1**, *
 
 ## Roadmap
 
-- **Usage Statistics (`mochi stats` / `/stats`):** Interactive TUI & CLI breakdown of tokens, cost, lifetime tokens, peak tokens, longest chat, current streak, longest streak, most used models; token activity with Github-like activity heatmap, and shareable summary cards.
 - **Additional Built-in Themes:** Presets beyond the 4 built-in Catppuccin flavors (Tokyo Night, Gruvbox, Rose Pine, Nord).
 - **Prebuilt Release Binaries & Automated Upgrades:** GitHub Actions release binaries (macOS arm64/x86_64, Linux) wired into `mochi update`.
 - **MCP OAuth 2.0 & Elicitation:** Browser PKCE auth for remote Streamable HTTP MCP servers and server-initiated structured user prompts.
-- **Result Report / Walk-through**: Automatic creation of report and verifiable / visual proof of working & correct results based on Probes
 
 ---
 

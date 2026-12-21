@@ -1457,3 +1457,243 @@ for line in sys.stdin:
     }
     Ok(())
 }
+
+#[test]
+fn default_cmd_timeout_matches_tool_schema_120s() {
+    assert_eq!(mochi::shell::default_cmd_timeout(), 120);
+}
+
+#[test]
+fn user_settings_max_timeout_and_allow_network_validation_and_propagation() -> Result<()> {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+
+    // 1. Defaults: max_timeout_sec = None -> MochiConfig 300s; allow_network = false -> SandboxPolicy false.
+    let defaults = UserSettings::default();
+    assert_eq!(defaults.max_timeout_sec, None);
+    assert!(!defaults.allow_network);
+    let cfg_def = MochiConfig::for_workspace(&ws).with_settings(&defaults);
+    assert_eq!(cfg_def.max_timeout_sec, 300);
+    assert!(!cfg_def.allow_network);
+    assert!(!SandboxPolicy::from_config(&cfg_def).is_network_allowed());
+
+    // 2. Valid custom values round-trip via JSON and propagate into MochiConfig + SandboxPolicy.
+    let cfg_path = tmp.path().join("config.json");
+    let custom = UserSettings { max_timeout_sec: Some(600), allow_network: true, ..Default::default() };
+    custom.save_to(&cfg_path)?;
+
+    let reloaded = UserSettings::load_from(&cfg_path)?;
+    assert_eq!(reloaded.max_timeout_sec, Some(600));
+    assert!(reloaded.allow_network);
+    let cfg_custom = MochiConfig::for_workspace(&ws).with_settings(&reloaded);
+    assert_eq!(cfg_custom.max_timeout_sec, 600);
+    assert!(cfg_custom.allow_network);
+    assert!(cfg_custom.validate().is_ok());
+    assert!(SandboxPolicy::from_config(&cfg_custom).is_network_allowed());
+
+    // 3. Zero max_timeout_sec fails closed on validate/save/load, and in-memory with_settings keeps default 300s.
+    let zero = UserSettings { max_timeout_sec: Some(0), ..Default::default() };
+    assert!(zero.validate().is_err(), "max_timeout_sec=Some(0) must fail validation");
+    assert!(zero.save_to(tmp.path().join("bad.json")).is_err(), "save_to must reject max_timeout_sec=0");
+    let bad_path = tmp.path().join("bad_disk.json");
+    fs::write(&bad_path, r#"{"max_timeout_sec": 0}"#)?;
+    assert!(UserSettings::load_from(&bad_path).is_err(), "load_from must fail closed on max_timeout_sec=0");
+
+    let cfg_zero = MochiConfig::for_workspace(&ws).with_settings(&zero);
+    assert_eq!(cfg_zero.max_timeout_sec, 300, "with_settings must ignore 0 and retain default 300s");
+    assert!(cfg_zero.validate().is_ok());
+    Ok(())
+}
+
+#[test]
+fn project_allow_network_persists_across_reopen_and_seeds_sandbox_policy() -> Result<()> {
+    let tmp = tempdir()?;
+    let data_dir = tmp.path().join("appdata");
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(&ws)?;
+
+    let store = SessionStore::new(data_dir.clone());
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Browser work"))?;
+    assert!(!proj.allow_network, "new projects must default allow_network to false");
+
+    // Legacy project.json without `allow_network` field must deserialize with false.
+    let meta_path = store.project_meta_path(&proj.id);
+    let mut raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+    raw.as_object_mut().expect("project json object").remove("allow_network");
+    fs::write(&meta_path, serde_json::to_string_pretty(&raw)?)?;
+    assert!(!store.load_project(&proj.id)?.allow_network);
+
+    // Invalid / nonexistent project IDs fail closed without creating stray dirs/locks.
+    assert!(store.set_project_allow_network("../escape", true).is_err());
+    assert!(store.set_project_allow_network("missing-project", true).is_err());
+    assert!(!store.project_dir("missing-project").exists());
+
+    // Persist allow_network = true and verify across a fresh SessionStore instance.
+    let updated = store.set_project_allow_network(&proj.id, true)?;
+    assert!(updated.allow_network);
+    let reopened_store = SessionStore::new(data_dir);
+    let reloaded_proj = reopened_store.load_project(&proj.id)?;
+    assert!(reloaded_proj.allow_network);
+
+    // Seeds MochiConfig::with_conversation and SandboxPolicy::from_config (even when UserSettings.allow_network is false).
+    let cfg = MochiConfig::for_workspace(&ws)
+        .with_settings(&UserSettings::default())
+        .with_conversation(&reopened_store, &reloaded_proj, &conv);
+    assert!(cfg.allow_network);
+    let pol = SandboxPolicy::from_config(&cfg);
+    assert!(pol.is_network_allowed());
+
+    // Toggling back to false persists and resets SandboxPolicy default on reload.
+    let disabled = reopened_store.set_project_allow_network(&proj.id, false)?;
+    assert!(!disabled.allow_network);
+    let cfg_off = MochiConfig::for_workspace(&ws)
+        .with_settings(&UserSettings::default())
+        .with_conversation(&reopened_store, &reopened_store.load_project(&proj.id)?, &conv);
+    assert!(!cfg_off.allow_network);
+    assert!(!SandboxPolicy::from_config(&cfg_off).is_network_allowed());
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn procage_allow_network_permits_loopback_and_project_escalation_persists() -> Result<()> {
+    use mochi::sandbox::{build_procage_policy_with_net, run_caged_command_with_net};
+    use procage::policy::Network;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    struct AllowForProjectApprover;
+    #[async_trait]
+    impl PermissionApprover for AllowForProjectApprover {
+        async fn approve(&self, _req: &PermissionRequest) -> PermissionDecision {
+            PermissionDecision::AllowForProject
+        }
+    }
+
+    assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
+    let tmp = tempdir()?;
+    let store = SessionStore::new(tmp.path().join("appdata"));
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Net test"))?;
+
+    // Start a real loopback TCP listener serving a sentinel line.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"MOCHI_LOOPBACK_OK\n");
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
+    // Read-only policy defaults to Network::None (fail closed even on loopback).
+    let ro_pol = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
+    let p_net = build_procage_policy_with_net(&ro_pol, &[], true)?;
+    assert!(matches!(p_net.net, Network::Ip), "allow_network_once must lower to Network::Ip, got {:?}", p_net.net);
+
+    let probe_cmd = format!(
+        "python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', {port}), timeout=3); print(s.recv(64).decode().strip())\""
+    );
+
+    // 1. With allow_network = false on RO policy, loopback connect MUST fail closed under procage.
+    let denied = run_caged_command_with_net(&ws, &probe_cmd, 10_000, &ro_pol, &[], false).await?;
+    assert_ne!(denied.exit_code, Some(0), "RO policy with allow_network=false must block loopback connect");
+    assert!(!String::from_utf8_lossy(&denied.stdout_bytes).contains("MOCHI_LOOPBACK_OK"));
+
+    // 2. With allow_network = true (via build_procage_policy_with_net), real procage child connects to localhost cleanly.
+    let allowed = run_caged_command_with_net(&ws, &probe_cmd, 10_000, &ro_pol, &[], true).await?;
+    assert_eq!(allowed.exit_code, Some(0), "allow_network=true must permit loopback connect; stderr={}", String::from_utf8_lossy(&allowed.stderr_bytes));
+    assert_eq!(String::from_utf8_lossy(&allowed.stdout_bytes).trim(), "MOCHI_LOOPBACK_OK");
+
+    // 3. End-to-end AllowForProject escalation on network denial persists `allow_network: true` to project.json.
+    let esc_res = run_bash_sandboxed(&ws, &probe_cmd, 10, 30, &ro_pol, Some(&AllowForProjectApprover)).await?;
+    assert_eq!(esc_res.exit_code, Some(0), "AllowForProject escalation should retry with network; stderr={}", esc_res.stderr);
+    assert_eq!(esc_res.stdout.trim(), "MOCHI_LOOPBACK_OK");
+    assert!(ro_pol.is_network_allowed(), "in-memory policy must enable allow_network");
+    let reloaded_proj = store.load_project(&proj.id)?;
+    assert!(reloaded_proj.allow_network, "AllowForProject network denial must persist allow_network=true to project.json");
+
+    // 4. Reloaded SandboxPolicy from persisted project.json allows loopback without any approver.
+    let reloaded_pol = SandboxPolicy::from_config(&MochiConfig::for_workspace(&ws).with_conversation(&store, &reloaded_proj, &conv))
+        .with_workspace_readonly(true);
+    assert!(reloaded_pol.is_network_allowed());
+    let after_reload = run_bash_sandboxed(&ws, &probe_cmd, 10, 30, &reloaded_pol, Some(&DenyAllApprover)).await?;
+    assert_eq!(after_reload.exit_code, Some(0), "persisted project allow_network must succeed without re-prompting; stderr={}", after_reload.stderr);
+    assert_eq!(after_reload.stdout.trim(), "MOCHI_LOOPBACK_OK");
+
+    // Cleanly wake remaining accept slots if any.
+    for _ in 0..4 { let _ = std::net::TcpStream::connect(("127.0.0.1", port)); }
+    let _ = srv.join();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "live macOS Google Chrome headless procage smoke test"]
+async fn live_macos_chrome_headless_procage_smoke() -> Result<()> {
+    use mochi::sandbox::run_caged_command_with_net;
+    use std::path::Path;
+
+    let chrome = Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    assert!(chrome.is_file(), "Google Chrome not installed at {}", chrome.display());
+    assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage required");
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let _ = fs::remove_dir_all("/tmp/mochi-chrome-smoke");
+
+    let mut cfg = MochiConfig::for_workspace(&ws);
+    cfg.allow_network = true;
+    let pol = SandboxPolicy::from_config(&cfg);
+    assert!(pol.is_network_allowed());
+
+    let cmd = "'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' --headless --no-sandbox --dump-dom about:blank --user-data-dir=/tmp/mochi-chrome-smoke; echo \"__CHROME_RC__=$?\"";
+    let out = run_caged_command_with_net(&ws, cmd, 30_000, &pol, &[], true).await?;
+    let stdout = String::from_utf8_lossy(&out.stdout_bytes);
+    let stderr = String::from_utf8_lossy(&out.stderr_bytes);
+    eprintln!("=== LIVE MACOS CHROME PROCAGE SMOKE ===");
+    eprintln!("exit_code: {:?}", out.exit_code);
+    eprintln!("timed_out: {}", out.timed_out);
+    eprintln!("denied_network: {}", out.denied_network);
+    eprintln!("denied_paths: {:?}", out.denied_paths);
+    eprintln!("violation_notes: {:?}", out.violation_notes);
+    eprintln!("stdout ({} bytes):\n{}", out.stdout_bytes.len(), stdout);
+    eprintln!("stderr ({} bytes):\n{}", out.stderr_bytes.len(), stderr);
+    let _ = fs::remove_dir_all("/tmp/mochi-chrome-smoke");
+    Ok(())
+}
+
+#[test]
+fn with_settings_after_with_conversation_preserves_project_allow_network_and_resets_timeout() -> Result<()> {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let store = SessionStore::new(tmp.path().join("data"));
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("net-order"))?;
+    let proj = store.set_project_allow_network(&proj.id, true)?;
+
+    let s_custom = UserSettings { max_timeout_sec: Some(600), allow_network: false, ..Default::default() };
+
+    let cfg = MochiConfig::for_workspace(&ws)
+        .with_conversation(&store, &proj, &conv)
+        .with_settings(&s_custom);
+    assert!(cfg.allow_network, "project allow_network must survive subsequent with_settings(&settings)");
+    assert!(cfg.project_allow_network);
+    assert_eq!(cfg.max_timeout_sec, 600);
+
+    // Clearing max_timeout_sec back to None resets MochiConfig::max_timeout_sec to default 300.
+    let s_default = UserSettings::default();
+    let cfg_reset = cfg.with_settings(&s_default);
+    assert!(cfg_reset.allow_network, "project allow_network must still survive reset settings");
+    assert_eq!(cfg_reset.max_timeout_sec, 300);
+    Ok(())
+}

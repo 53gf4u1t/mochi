@@ -9,7 +9,8 @@ pub(crate) static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectMeta {
     pub id: String, pub name: String, pub root_path: PathBuf, #[serde(default)] pub active_conversation_id: Option<String>,
-    #[serde(default)] pub allowed_paths: Vec<PathBuf>, #[serde(default)] pub trusted_mcp_servers: Vec<String>, pub created_at: u64, pub updated_at: u64,
+    #[serde(default)] pub allowed_paths: Vec<PathBuf>, #[serde(default)] pub allow_network: bool,
+    #[serde(default)] pub trusted_mcp_servers: Vec<String>, pub created_at: u64, pub updated_at: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SubConversationRef { pub id: String, pub kind: String, pub rel_path: String, pub updated_at: u64 }
@@ -72,7 +73,7 @@ impl SessionStore {
         let meta_path = self.project_meta_path(&id);
         if meta_path.exists() { return self.load_project(&id); }
         let now = now_unix_ms();
-        let meta = ProjectMeta { id, name, root_path, active_conversation_id: None, allowed_paths: Vec::new(), trusted_mcp_servers: Vec::new(), created_at: now, updated_at: now };
+        let meta = ProjectMeta { id, name, root_path, active_conversation_id: None, allowed_paths: Vec::new(), allow_network: false, trusted_mcp_servers: Vec::new(), created_at: now, updated_at: now };
         write_json_atomic(&meta_path, &meta)?; Ok(meta)
     }
     pub fn load_project(&self, pid: &str) -> Result<ProjectMeta> { read_json(&self.project_meta_path(pid), "project") }
@@ -86,8 +87,12 @@ impl SessionStore {
         out.sort_by_key(|a| std::cmp::Reverse(a.updated_at)); Ok(out)
     }
     fn update_project(&self, pid: &str, f: impl FnOnce(&mut ProjectMeta) -> bool) -> Result<ProjectMeta> {
+        if pid.is_empty() || pid.contains('/') || pid.contains('\\') || pid.contains("..") { anyhow::bail!("invalid project id '{pid}'"); }
+        let meta_path = self.project_meta_path(pid);
+        if !meta_path.is_file() { anyhow::bail!("project '{pid}' not found"); }
+        let _lock = crate::fs_util::lock_file(&meta_path.with_extension("lock"))?;
         let mut meta = self.load_project(pid)?;
-        if f(&mut meta) { meta.updated_at = now_unix_ms(); write_json_atomic(&self.project_meta_path(pid), &meta)?; }
+        if f(&mut meta) { meta.updated_at = now_unix_ms(); write_json_atomic(&meta_path, &meta)?; }
         Ok(meta)
     }
     pub fn rename_project(&self, pid: &str, new_name: &str) -> Result<ProjectMeta> {
@@ -97,6 +102,9 @@ impl SessionStore {
     pub fn add_project_allowed_path(&self, pid: &str, path: PathBuf) -> Result<ProjectMeta> {
         let canon = canonicalize_abs(&path);
         self.update_project(pid, |m| { if m.allowed_paths.contains(&canon) { return false; } m.allowed_paths.push(canon); true })
+    }
+    pub fn set_project_allow_network(&self, project_id: &str, allow: bool) -> Result<ProjectMeta> {
+        self.update_project(project_id, |m| { if m.allow_network == allow { return false; } m.allow_network = allow; true })
     }
     pub fn trust_project_mcp(&self, pid: &str, names: &[String]) -> Result<ProjectMeta> {
         self.update_project(pid, |m| { for n in names { if !m.trusted_mcp_servers.contains(n) { m.trusted_mcp_servers.push(n.clone()); } } true })

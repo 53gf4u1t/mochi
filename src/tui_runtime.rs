@@ -141,6 +141,104 @@ pub(crate) fn spawn_ui_command(
                     let _ = proxy.send(UiUpdate::SessionsLoaded(items));
                 }
             }
+            UiCommand::LoadStats { range, project_only } => {
+                let (data_dir, pid, scope_label) = (
+                    UserSettings::data_dir(),
+                    if project_only { config.project_id.clone() } else { None },
+                    if project_only { Some(config.project_name.clone()) } else { None },
+                );
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::usage_stats::load_usage_report(&data_dir, crate::usage_stats::UsageFilter { range, project_id: pid, scope_label, today: None })
+                }).await;
+                let upd = match res {
+                    Ok(Ok(rep)) => UiUpdate::StatsLoaded(Ok(Box::new(rep))),
+                    Ok(Err(e)) => UiUpdate::StatsLoaded(Err(format!("{e:#}"))),
+                    Err(e) => UiUpdate::StatsLoaded(Err(format!("stats task panicked: {e}"))),
+                };
+                let _ = proxy.send(upd);
+            }
+            UiCommand::ExportStatsCard { range, project_only, open_after } => {
+                let (data_dir, pid, scope_label) = (
+                    UserSettings::data_dir(),
+                    if project_only { config.project_id.clone() } else { None },
+                    if project_only { Some(config.project_name.clone()) } else { None },
+                );
+                let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+                    let rep = crate::usage_stats::load_usage_report(&data_dir, crate::usage_stats::UsageFilter { range, project_id: pid, scope_label, today: None })?;
+                    let dest = data_dir.join("exports").join(format!("mochi-usage-{}.svg", rep.range.short_label().to_ascii_lowercase()));
+                    let saved = crate::usage_card::export_share_card(&rep, &dest)?;
+                    if open_after { open::that(&saved)?; }
+                    Ok(saved)
+                }).await;
+                let upd = match res {
+                    Ok(Ok(p)) => UiUpdate::StatsExported(Ok(p)),
+                    Ok(Err(e)) => UiUpdate::StatsExported(Err(format!("{e:#}"))),
+                    Err(e) => UiUpdate::StatsExported(Err(format!("export task panicked: {e}"))),
+                };
+                let _ = proxy.send(upd);
+            }
+            UiCommand::LoadLatestReport => {
+                let cdir = config.conversation_dir.clone();
+                let res = tokio::task::spawn_blocking(move || crate::report::load_latest_walkthrough(&cdir)).await;
+                let upd = match res {
+                    Ok(Ok(opt)) => UiUpdate::ReportLoaded(Ok(opt.map(Box::new))),
+                    Ok(Err(e)) => UiUpdate::ReportLoaded(Err(format!("{e:#}"))),
+                    Err(e) => UiUpdate::ReportLoaded(Err(format!("report load panicked: {e}"))),
+                };
+                send_scoped(&proxy, scoped_conv.as_deref(), upd);
+            }
+            UiCommand::VerifyLatestReport => {
+                let cdir = config.conversation_dir.clone();
+                let loaded = tokio::task::spawn_blocking(move || crate::report::load_latest_walkthrough(&cdir)).await;
+                let upd = match loaded {
+                    Ok(Ok(Some(rep))) => match crate::report::verify_walkthrough_live(&rep, &config.probes_dir(), &config.cache_dir, config.sandbox_enabled).await {
+                        Ok(live) => UiUpdate::ReportVerified(Ok(live)),
+                        Err(e) => UiUpdate::ReportVerified(Err(format!("{e:#}"))),
+                    },
+                    Ok(Ok(None)) => UiUpdate::ReportVerified(Err("No walkthrough report found for this conversation.".into())),
+                    Ok(Err(e)) => UiUpdate::ReportVerified(Err(format!("{e:#}"))),
+                    Err(e) => UiUpdate::ReportVerified(Err(format!("report verify panicked: {e}"))),
+                };
+                send_scoped(&proxy, scoped_conv.as_deref(), upd);
+            }
+            UiCommand::ExportLatestReport => {
+                let (cdir, data_dir) = (config.conversation_dir.clone(), UserSettings::data_dir());
+                let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+                    let Some(rep) = crate::report::load_latest_walkthrough(&cdir)? else {
+                        anyhow::bail!("No walkthrough report found for this conversation.");
+                    };
+                    let dest = data_dir.join("exports").join(format!("{}.html", rep.run_id));
+                    crate::report::export_walkthrough(&rep, &dest)
+                }).await;
+                let upd = match res {
+                    Ok(Ok(p)) => UiUpdate::ReportExported(Ok(p)),
+                    Ok(Err(e)) => UiUpdate::ReportExported(Err(format!("{e:#}"))),
+                    Err(e) => UiUpdate::ReportExported(Err(format!("report export panicked: {e}"))),
+                };
+                send_scoped(&proxy, scoped_conv.as_deref(), upd);
+            }
+            UiCommand::OpenPath(path) => {
+                let res = tokio::task::spawn_blocking(move || open::that(&path).map_err(|e| format!("Failed to open {}: {e}", path.display()))).await;
+                if let Ok(Err(e)) = res {
+                    send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError(e));
+                }
+            }
+            UiCommand::ToggleProjectNetwork => {
+                let (pdir, pid_opt, cur_proj_net) = (config.project_data_dir.clone(), config.project_id.clone(), config.project_allow_network);
+                let res = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                    let Some(pid) = pid_opt else { anyhow::bail!("No active project to update network policy."); };
+                    let Some(store) = SessionStore::from_project_data_dir(&pdir) else { anyhow::bail!("Cannot locate session store for project."); };
+                    let next = !cur_proj_net;
+                    store.set_project_allow_network(&pid, next)?;
+                    Ok(next)
+                }).await;
+                let upd = match res {
+                    Ok(Ok(allow)) => UiUpdate::NetworkAllowanceUpdated(Ok(allow)),
+                    Ok(Err(e)) => UiUpdate::NetworkAllowanceUpdated(Err(format!("{e:#}"))),
+                    Err(e) => UiUpdate::NetworkAllowanceUpdated(Err(format!("network toggle panicked: {e}"))),
+                };
+                let _ = proxy.send(upd);
+            }
             UiCommand::RunOAuthLogin { cancel } => {
                 let px = proxy.clone();
                 let res = crate::auth::run_device_login(None, Some(&cancel), &move |url: &str, code: &str| {
@@ -240,10 +338,20 @@ pub(crate) fn spawn_ui_command(
                                 }
                             }) as crate::companion::PlanDispatchCallback
                         });
+                        let turn_t0 = std::time::Instant::now();
                         match orch.handle_user_message_at(&text, sent_ms, Some(on_delta), on_plan).await {
                             Ok(outcome) => {
                                 if let Some(reply) = outcome.reply { send_scoped(&proxy, conv, UiUpdate::ChatLine(format!("Companion: {reply}"))); }
-                                if let Some(msg) = outcome.fast_path_summary { send_scoped(&proxy, conv, UiUpdate::ExecFinished(msg)); }
+                                if let Some(msg) = outcome.fast_path_summary {
+                                    let tel = crate::report::RunTelemetrySnapshot {
+                                        turns: 1, wall_ms: turn_t0.elapsed().as_millis() as u64,
+                                        model: config.executor_model.clone(), ..Default::default()
+                                    };
+                                    if let Ok(rep) = crate::report::finalize_run_walkthrough(&config, text.clone(), msg.clone(), false, false, &[], None, tel).await {
+                                        send_scoped(&proxy, conv, UiUpdate::ReportReady(Box::new(rep)));
+                                    }
+                                    send_scoped(&proxy, conv, UiUpdate::ExecFinished(msg));
+                                }
                                 if let Some(q) = outcome.question { send_scoped(&proxy, conv, UiUpdate::QuestionReady(q)); }
                                 else if outcome.dispatched_plan_summary.is_some() || outcome.plan_committed.is_some() {
                                     send_scoped(&proxy, conv, UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));

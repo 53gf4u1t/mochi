@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mochi::{
     agent_bridge::{BridgeOp, bridge_env, call_bridge},
-    cli::{AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProbeCommands, ProfileCommands, RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_learn_cmd, run_log_cmd, run_persona_cmd, run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_rust_build_cmd, run_smoke_cmd, run_update_cmd},
+    cli::{AuthCommands, CloneCommands, ConfigCommands, PersonaCommands, ProbeCommands, ProfileCommands, RagCommands, run_auth_cmd, run_clone_cmd, run_config_cmd, run_headless_cmd, run_learn_cmd, run_log_cmd, run_persona_cmd, run_probe_check_cmd, run_probe_cmd, run_profile_cmd, run_rag_cmd, run_report_cmd, run_rust_build_cmd, run_smoke_cmd, run_stats_cmd, run_update_cmd},
     cli_stateful::{ThemeCommands, run_answer_cmd, run_ask_cmd, run_probes_cmd, run_resolve_cmd, run_status_cmd, run_theme_cmd},
     config::{MochiConfig, UserSettings},
     embedder_policy::prompt_hardware_embedder_mismatch,
@@ -64,6 +64,22 @@ enum Commands {
         #[arg(long, help = "Show aggregate summary instead of individual events")] summary: bool,
         #[arg(long, help = "Output raw JSON / JSONL")] json: bool,
         #[arg(long, help = "Inspect an explicit system.jsonl file path instead of the default system log")] file: Option<PathBuf>,
+    },
+    #[command(about = "Show lifetime usage statistics, streaks, top models, 52-week heatmap & shareable summary cards")] Stats {
+        #[arg(long, help = "Filter metrics to the current workspace's project only")] project: bool,
+        #[arg(long, default_value = "all", help = "Time range: 7d, 30d, 90d, 1y, or all")] range: String,
+        #[arg(long, help = "Output machine-readable JSON")] json: bool,
+        #[arg(long, help = "Print compact copyable Markdown/Unicode share card")] card: bool,
+        #[arg(long, help = "Export shareable summary card (.svg or .md)")] export: Option<PathBuf>,
+        #[arg(long, help = "Open the exported SVG card in the default viewer/browser")] open: bool,
+    },
+    #[command(about = "View, export, open, or live-verify grounded Result Reports / Walk-throughs")] Report {
+        #[arg(help = "Optional specific run ID (defaults to latest report in active conversation)")] run_id: Option<String>,
+        #[arg(long, help = "List all walkthrough reports saved for the active conversation")] list: bool,
+        #[arg(long, help = "Open walkthrough.html in your default browser")] open: bool,
+        #[arg(long, help = "Re-run recorded Probes live against the workspace and check for drift")] verify: bool,
+        #[arg(long, help = "Export report to a .html file, .md file (+ proof/), or directory")] export: Option<PathBuf>,
+        #[arg(long, help = "Output machine-readable JSON")] json: bool,
     },
     #[command(about = "Send 1 small connectivity ping each to configured Companion and Executor models")] Smoke,
     #[command(about = "Distill corrections and setup lessons from the active conversation into persistent skills via SystemEnhancer")] Learn { #[arg(help = "Optional focus hint (e.g. specific correction or tooling discovery to persist)")] focus: Option<String> },
@@ -145,7 +161,7 @@ fn cmd_mode_label(cmd: &Commands) -> &'static str {
         Commands::Config { .. } => "config", Commands::Auth { .. } => "auth", Commands::Profile { .. } => "profile", Commands::Persona { .. } => "persona",
         Commands::Clone { .. } => "clone", Commands::Chat { .. } => "chat", Commands::Project { .. } => "project", Commands::Update { .. } => "update",
         Commands::Uninstall { .. } => "uninstall", Commands::Probe { .. } => "probe", Commands::Rust { .. } => "rust", Commands::Rag { .. } => "rag",
-        Commands::Run { .. } => "run", Commands::Log { .. } => "log", Commands::Smoke => "smoke", Commands::Learn { .. } => "learn", Commands::Ext { .. } => "ext",
+        Commands::Run { .. } => "run", Commands::Log { .. } => "log", Commands::Stats { .. } => "stats", Commands::Report { .. } => "report", Commands::Smoke => "smoke", Commands::Learn { .. } => "learn", Commands::Ext { .. } => "ext",
         Commands::Skill { .. } => "skill", Commands::Mcp { .. } => "mcp", Commands::Plugin { .. } => "plugin", Commands::Web { .. } => "web",
         Commands::Schedule { .. } => "schedule", Commands::Ragd { .. } => "ragd",
     }
@@ -204,7 +220,7 @@ fn run_main() -> Result<()> {
     let cmd = cli.command.unwrap_or(Commands::Tui);
     if let Some(res) = try_run_via_bridge(&cmd) { return res; }
     let mirror_log = match &cmd { Commands::Run { log_out, .. } => log_out.clone(), _ => None };
-    let (data_dir, is_log_cmd) = (UserSettings::data_dir(), matches!(cmd, Commands::Log { .. }));
+    let (data_dir, is_log_cmd) = (UserSettings::data_dir(), matches!(cmd, Commands::Log { .. } | Commands::Stats { .. }));
     if !is_log_cmd { system_log::init_global_log(system_log::default_log_path(&data_dir), mirror_log); }
     let (settings_t0, cfg_path) = (Instant::now(), UserSettings::config_file_path());
     let settings = UserSettings::load_from(&cfg_path)?;
@@ -223,7 +239,8 @@ fn run_main() -> Result<()> {
         Ok(cfg.with_conversation(&store, &proj, &conv))
     };
     let skip_hw_prompt = matches!(cmd,
-        Commands::Ragd { .. } | Commands::Log { .. } | Commands::Probe { .. } | Commands::Rust { .. }
+        Commands::Ragd { .. } | Commands::Log { .. } | Commands::Stats { .. } | Commands::Report { .. }
+        | Commands::Probe { .. } | Commands::Rust { .. }
         | Commands::Setup { .. } | Commands::Uninstall { .. } | Commands::Update { .. } | Commands::Config { .. }
         | Commands::Auth { .. } | Commands::Profile { .. } | Commands::Theme { .. }
         | Commands::Ask { json: true, .. } | Commands::Answer { json: true, .. }
@@ -264,6 +281,8 @@ fn run_main() -> Result<()> {
             run_headless_cmd(&c, &settings, &task, &spec, parallel, auto_spec, log_out.as_deref()).await
         }),
         Commands::Log { tail, kind, agent, summary, json, file } => run_log_cmd(tail, kind.as_deref(), agent.as_deref(), summary, json, file.as_deref()),
+        Commands::Stats { project, range, json, card, export, open } => run_stats_cmd(&data_dir, &cli.workspace, project, &range, json, card, export.as_deref(), open),
+        Commands::Report { run_id, list, open, verify, export, json } => block_on_lean(async { run_report_cmd(&attach(cfg)?, run_id.as_deref(), list, open, verify, export.as_deref(), json).await }),
         Commands::Smoke => block_on_lean(run_smoke_cmd(&cfg, &settings)),
         Commands::Learn { focus } => block_on_lean(async { run_learn_cmd(&attach(cfg)?, &settings, focus.as_deref()).await }),
         Commands::Ext { action } => block_on_lean(async { run_ext_cli(action, &cli.workspace, &cfg_dir, &data_dir).await }),

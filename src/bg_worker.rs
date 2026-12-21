@@ -186,6 +186,32 @@ fn emit_scoped(ui_tx: &mpsc::UnboundedSender<UiUpdate>, conv_id: Option<&str>, u
     let _ = ui_tx.send(wrapped);
 }
 
+fn build_run_telemetry(
+    session_usage: &Arc<Mutex<TokenUsageTotals>>,
+    before: &TokenUsageTotals,
+    turns: usize,
+    self_prunes: usize,
+    started: std::time::Instant,
+    model: &str,
+) -> crate::report::RunTelemetrySnapshot {
+    let now = session_usage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let input_tokens = now.input_tokens.saturating_sub(before.input_tokens);
+    let cached_tokens = now.cached_tokens.saturating_sub(before.cached_tokens);
+    let cache_hit_pct = if input_tokens == 0 { 0.0 } else { (cached_tokens as f64 / input_tokens as f64) * 100.0 };
+    crate::report::RunTelemetrySnapshot {
+        turns,
+        wall_ms: started.elapsed().as_millis() as u64,
+        input_tokens,
+        cached_tokens,
+        cache_hit_pct,
+        output_tokens: now.output_tokens.saturating_sub(before.output_tokens),
+        reasoning_tokens: now.reasoning_tokens.saturating_sub(before.reasoning_tokens),
+        cost_usd: (now.cost_usd - before.cost_usd).max(0.0),
+        self_prunes: self_prunes.max(now.self_prunes.saturating_sub(before.self_prunes)),
+        model: model.to_string(),
+    }
+}
+
 fn role_error(settings: &UserSettings, role: ModelRole, error: String, retry_action: Option<RetryableAction>) -> PendingProviderError {
     let (prov, bare) = parse_model_ref(settings.model_for_role(role), settings.active_provider());
     PendingProviderError { role, provider: prov.to_string(), model: bare.to_string(), error, retry_action }
@@ -238,6 +264,11 @@ pub fn spawn_background_pipeline_worker(
                 BgMsg::ReloadSettings => unreachable!(),
             };
             config = config.with_settings(&settings);
+            let run_started = std::time::Instant::now();
+            let usage_before = session_usage.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let goal_for_report = maybe_plan.as_ref().map(|p| p.summary.clone())
+                .or_else(|| maybe_contra.clone())
+                .unwrap_or_else(|| if kickoff_note.is_empty() { resume_probe.clone().unwrap_or_else(|| "Resume execution".into()) } else { kickoff_note.clone() });
             let scoped_conv = config.conversation_id.clone();
             let emit = |upd: UiUpdate| emit_scoped(&ui_tx, scoped_conv.as_deref(), upd);
             let emit_hardening = |names: &[String]| {
@@ -287,7 +318,14 @@ pub fn spawn_background_pipeline_worker(
 
                 let mut ledger = LivingLedger::load(config.ledger_path()).unwrap_or_default();
                 emit(UiUpdate::LedgerUpdated(ledger.clone()));
-                if let Some(msg) = fast_done { emit(UiUpdate::ExecFinished(msg)); return; }
+                if let Some(msg) = fast_done {
+                    let tel = build_run_telemetry(&session_usage, &usage_before, 1, 0, run_started, &config.executor_model);
+                    if let Ok(rep) = crate::report::finalize_run_walkthrough(&config, goal_for_report.clone(), msg.clone(), false, false, &[], None, tel).await {
+                        emit(UiUpdate::ReportReady(Box::new(rep)));
+                    }
+                    emit(UiUpdate::ExecFinished(msg));
+                    return;
+                }
                 if loaded.is_empty() { emit(UiUpdate::PipelinePhase(PipelinePhase::Idle)); return; }
 
                 let probes: Vec<_> = loaded.iter().map(|(_, s)| s.clone()).collect();
@@ -299,6 +337,7 @@ pub fn spawn_background_pipeline_worker(
 
                 let wrapped: Vec<_> = loaded.into_iter().map(|(p, s)| (Some(p), s)).collect();
                 let (hub, spec, judge) = prepare_probe_exec(&config, &settings, &llm, active_hub, &wrapped, resume_probe.is_none());
+                let judge_for_report = judge.clone();
                 if should_use_worktrees(&config.workspace_dir, wrapped.len(), resume_probe.is_some()) {
                     let (ui_ev, conv_ev, lpath_ev, appeals) = (ui_tx.clone(), scoped_conv.clone(), config.ledger_path(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
                     let appeals_ev = Arc::clone(&appeals);
@@ -320,7 +359,22 @@ pub fn spawn_background_pipeline_worker(
                     });
                     match run_parallel_worktrees(&config, Arc::clone(&llm), wrapped, judge, spec, &kickoff_note, 4, Some(Arc::clone(&approver)), Some(hub), Some(wt_ev)).await {
                         Ok(rs) => {
+                            let (mut total_turns, mut total_prunes, mut any_escalated, mut wt_notes) = (0usize, 0usize, false, Vec::new());
                             for r in &rs {
+                                match &r.outcome {
+                                    ExecutorOutcome::Done { summary, turns, self_prunes, .. } => {
+                                        total_turns += turns; total_prunes += self_prunes;
+                                        wt_notes.push(format!("{}: {summary}", r.probe_name));
+                                    }
+                                    ExecutorOutcome::EscalatedToUser { turns, .. } => {
+                                        total_turns += turns; any_escalated = true;
+                                        wt_notes.push(format!("{}: escalated", r.probe_name));
+                                    }
+                                    ExecutorOutcome::MaxTurnsReached { turns } => {
+                                        total_turns += turns;
+                                        wt_notes.push(format!("{}: max_turns={turns}", r.probe_name));
+                                    }
+                                }
                                 if let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
                                     ledger.set_probe_status(&r.probe_name, RequirementStatus::Escalated);
                                     emit(UiUpdate::EscalationNeeded(esc));
@@ -330,6 +384,11 @@ pub fn spawn_background_pipeline_worker(
                             }
                             let _ = ledger.save(config.ledger_path());
                             emit(UiUpdate::LedgerUpdated(ledger));
+                            let summary_txt = if wt_notes.is_empty() { format!("Parallel worktrees completed ({} probe(s))", rs.len()) } else { wt_notes.join("\n") };
+                            let tel = build_run_telemetry(&session_usage, &usage_before, total_turns, total_prunes, run_started, &config.executor_model);
+                            if let Ok(rep) = crate::report::finalize_run_walkthrough(&config, goal_for_report.clone(), summary_txt, any_escalated, false, &probes, judge_for_report, tel).await {
+                                emit(UiUpdate::ReportReady(Box::new(rep)));
+                            }
                             emit(UiUpdate::ExecFinished(format!("Background worktrees done: {} probe(s)", rs.len())));
                             let all_passed = !rs.is_empty() && rs.iter().all(|r| r.merged && r.merge_conflict.is_none());
                             spawn_post_task_evolution_if_needed(config.clone(), Arc::clone(&llm), ui_tx.clone(), scoped_conv.clone(), all_passed, format!("Parallel worktrees completed ({} probe(s))", rs.len()), appeals.load(std::sync::atomic::Ordering::Relaxed));
@@ -353,18 +412,32 @@ pub fn spawn_background_pipeline_worker(
                         emit(UiUpdate::ExecEvent(ev));
                     };
                     match exec.run(&kickoff_note, &mut forward).await {
-                        Ok(ExecutorOutcome::Done { summary, turns, .. }) => {
+                        Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => {
+                            let tel = build_run_telemetry(&session_usage, &usage_before, turns, self_prunes, run_started, &config.executor_model);
+                            if let Ok(rep) = crate::report::finalize_run_walkthrough(&config, goal_for_report.clone(), summary.clone(), false, false, &probes, judge_for_report, tel).await {
+                                emit(UiUpdate::ReportReady(Box::new(rep)));
+                            }
                             emit(UiUpdate::ExecFinished(format!("Completed in {turns} turns: {summary}")));
                             spawn_post_task_evolution_if_needed(config.clone(), Arc::clone(&llm), ui_tx.clone(), scoped_conv.clone(), true, summary, appeal_count);
                         }
                         Ok(out @ ExecutorOutcome::EscalatedToUser { .. }) => {
-                            let (esc, _) = escalation_from_outcome(&out).expect("escalated");
+                            let (esc, turns) = escalation_from_outcome(&out).expect("escalated");
                             ledger.set_probe_status(&esc.probe_name, RequirementStatus::Escalated);
                             let _ = ledger.save(&ledger_path);
                             emit(UiUpdate::LedgerUpdated(ledger));
+                            let tel = build_run_telemetry(&session_usage, &usage_before, turns, 0, run_started, &config.executor_model);
+                            if let Ok(rep) = crate::report::finalize_run_walkthrough(&config, goal_for_report.clone(), format!("Escalated on {}/{}: {}", esc.probe_name, esc.request_id, esc.question), true, false, &probes, None, tel).await {
+                                emit(UiUpdate::ReportReady(Box::new(rep)));
+                            }
                             emit(UiUpdate::EscalationNeeded(esc));
                         }
-                        Ok(ExecutorOutcome::MaxTurnsReached { turns }) => emit(UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}"))),
+                        Ok(ExecutorOutcome::MaxTurnsReached { turns }) => {
+                            let tel = build_run_telemetry(&session_usage, &usage_before, turns, 0, run_started, &config.executor_model);
+                            if let Ok(rep) = crate::report::finalize_run_walkthrough(&config, goal_for_report.clone(), format!("Paused at max_turns={turns}"), false, false, &probes, judge_for_report, tel).await {
+                                emit(UiUpdate::ReportReady(Box::new(rep)));
+                            }
+                            emit(UiUpdate::ExecFinished(format!("Background executor paused at max_turns={turns}")));
+                        }
                         Err(e) => emit(UiUpdate::ProviderError(role_error(&settings, ModelRole::Executor, format!("Executor error: {e}"), None))),
                     }
                 }

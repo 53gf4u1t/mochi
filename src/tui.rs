@@ -368,6 +368,8 @@ pub fn mount_mochi_ui(
     });
     on_click!(ui.modals.sessions.backdrop, |s| s.sessions.open = false);
     on_click!(ui.modals.help_backdrop, |s| s.help_open = false);
+    on_click!(ui.modals.stats_backdrop, |s| s.stats_modal.open = false);
+    on_click!(ui.modals.report_backdrop, |s| s.report_modal.open = false);
 
     // Quick Model Picker & Profile Switcher modal bindings
     ui.modals.quick_picker.search_input.on_change({
@@ -632,6 +634,11 @@ fn run_tui_sync(
                 sc.store = SessionStore::from_project_data_dir(&new_cfg.project_data_dir);
                 sc.project_id = new_cfg.project_id.clone();
                 sc.conversation_id = new_cfg.conversation_id.clone();
+            }
+            if let UiUpdate::NetworkAllowanceUpdated(Ok(allow)) = upd {
+                let mut c = cfg_rc.borrow_mut();
+                c.project_allow_network = *allow;
+                c.allow_network = st.borrow().settings.allow_network || *allow;
             }
             while let Ok(tx) = perm_rx.try_recv() { preplies.borrow_mut().push_back(tx); }
             let mut s = st.borrow_mut();

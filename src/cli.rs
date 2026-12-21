@@ -1,5 +1,5 @@
 use crate::{
-    banner::CliFmt,
+    banner::{CliFmt, cli_color_enabled},
     bg_worker::{build_clone_judge, build_executor, effective_embed_dim, escalation_from_outcome, prepare_probe_exec, terminal_or_deny_approver},
     cache::SpecCache,
     cli_stateful::{PendingCliState, SavedEscalation},
@@ -54,6 +54,9 @@ pub enum ConfigCommands {
         #[arg(long)] clone_model: Option<String>, #[arg(long)] confidence_threshold: Option<f32>,
         #[arg(long)] context_ratio: Option<f32>, #[arg(long)] context_limit: Option<usize>,
         #[arg(long)] max_specifier_turns: Option<usize>, #[arg(long)] max_executor_turns: Option<usize>,
+        #[arg(long, help = "Maximum bash tool command timeout in seconds (>= 1; default 300)")] max_timeout_sec: Option<u64>,
+        #[arg(long, conflicts_with = "deny_network", help = "Allow outbound & localhost network inside sandbox by default")] allow_network: bool,
+        #[arg(long, conflicts_with = "allow_network", help = "Block outbound & localhost network inside sandbox by default")] deny_network: bool,
     },
 }
 
@@ -265,6 +268,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             firecrawl_api_key, enable_firecrawl, disable_firecrawl, exa_api_key, enable_exa, disable_exa,
             freellmapi_url, enable_freellmapi_search, disable_freellmapi_search, enable_rustxng, disable_rustxng,
             clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns,
+            max_timeout_sec, allow_network, deny_network,
         } => {
             let mut next = settings.clone();
             if let Some(p) = &provider {
@@ -307,6 +311,11 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             if let Some(l) = context_limit { next.context_limit_override = (l > 0).then_some(l); }
             if let Some(t) = max_specifier_turns { next.max_specifier_turns = t; }
             if let Some(t) = max_executor_turns { next.max_executor_turns = t; }
+            if let Some(sec) = max_timeout_sec {
+                if sec == 0 { anyhow::bail!("--max-timeout-sec must be >= 1"); }
+                next.max_timeout_sec = Some(sec);
+            }
+            apply_toggle(&mut next.allow_network, allow_network, deny_network);
             next.save_to(cfg_path)?;
             let (f, fb) = (CliFmt::auto(), next.active_provider());
             f.ok(format!("Updated {}", cfg_path.display()));
@@ -347,6 +356,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             f.kv("Clone", format!("{} ({} · {})", settings.clone_model, settings.clone_tune.preset.label(), if settings.clone_tune.paused { "paused" } else { "active" }));
             println!();
             f.kv("Turn Budget", format!("spec {} · exec {}", ft(settings.max_specifier_turns), ft(settings.max_executor_turns)));
+            f.kv("Sandbox", format!("cmd timeout default {}s / max {}s · network={}", crate::shell::default_cmd_timeout(), settings.max_timeout_sec.unwrap_or(300), if settings.allow_network { "allow" } else { "restricted" }));
             f.kv("Context", format!("{ctx_str} · dim {} · conf {:.2}", settings.embed_dim, settings.confidence_threshold));
             f.kv("Config", cfg_path.display()); f.kv("Auth", UserSettings::auth_file_path_for(cfg_path).display()); f.kv("Data", data_dir.display());
             println!();
@@ -548,12 +558,16 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
             }
         };
         let (probes_total, exec_t0) = (loaded.len(), Instant::now());
-        let exec_res: Result<(String, usize, usize, usize)> = if let Some(msg) = fast_done {
-            println!("{msg}"); Ok(("done".into(), 1, 0, probes_total))
+        let specs_for_report: Vec<crate::probe::ProbeSpec> = loaded.iter().map(|(_, s)| s.clone()).collect();
+        let mut judge_for_report: Option<Arc<dyn SubjectiveEvaluator>> = None;
+        let exec_res: Result<(String, String, usize, usize, usize)> = if let Some(msg) = fast_done {
+            println!("{msg}"); Ok(("done".into(), msg, 1, 0, probes_total))
         } else {
             let (hub, specifier, judge) = prepare_probe_exec(&cur_cfg, &cur_settings, &llm, active_hub, &loaded, specs_in.is_empty());
+            judge_for_report = judge.clone();
             if should_use_worktrees(&cur_cfg.workspace_dir, loaded.len(), parallel) {
                 let (mut tot_t, mut tot_p, mut passed, mut escalated) = (0, 0, 0, false);
+                let mut wt_notes = Vec::new();
                 let wt_ev: WorktreeEventCb = Arc::new(|pname, ev| {
                     if let ExecutorEvent::TurnStarted { turn, meter } = ev {
                         println!("[{pname}] Turn {turn}: {meter}");
@@ -564,7 +578,11 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                     for r in rs {
                         println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
                         match &r.outcome {
-                            ExecutorOutcome::Done { turns, self_prunes, .. } => { tot_t += turns; tot_p += self_prunes; if r.merged { passed += 1; } }
+                            ExecutorOutcome::Done { summary, turns, self_prunes, .. } => {
+                                tot_t += turns; tot_p += self_prunes;
+                                if r.merged { passed += 1; }
+                                wt_notes.push(format!("{}: {summary}", r.probe_name));
+                            }
                             ExecutorOutcome::EscalatedToUser { turns, .. } => {
                                 tot_t += turns;
                                 if !escalated && let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
@@ -572,19 +590,24 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                                     st.pending_escalation = Some(SavedEscalation::from_pending(esc));
                                     let _ = st.save(&cur_cfg);
                                 }
+                                wt_notes.push(format!("{}: escalated to user", r.probe_name));
                                 escalated = true;
                             }
-                            ExecutorOutcome::MaxTurnsReached { turns } => { tot_t += turns; }
+                            ExecutorOutcome::MaxTurnsReached { turns } => {
+                                tot_t += turns;
+                                wt_notes.push(format!("{}: reached max_turns={turns}", r.probe_name));
+                            }
                         }
                     }
                     let status = if passed == probes_total { "done" } else if escalated { "escalated" } else { "partial" };
-                    (status.into(), tot_t, tot_p, passed)
+                    let summary_txt = if wt_notes.is_empty() { format!("Parallel worktrees finished ({passed}/{probes_total} merged)") } else { wt_notes.join("\n") };
+                    (status.into(), summary_txt, tot_t, tot_p, passed)
                 })
             } else {
                 let mut executor = build_executor(&cur_cfg, &llm, &specifier, judge, approver, &loaded, hub);
                 let conv_id = cur_cfg.conversation_id.as_deref().unwrap_or("default");
                 match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
-                    Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); Ok(("done".into(), turns, self_prunes, probes_total)) }
+                    Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); Ok(("done".into(), summary, turns, self_prunes, probes_total)) }
                     Ok(out @ ExecutorOutcome::EscalatedToUser { .. }) => {
                         let (esc, turns) = escalation_from_outcome(&out).expect("escalated");
                         let mut st = PendingCliState::load(&cur_cfg);
@@ -600,16 +623,39 @@ pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: 
                             }).await.context("read resolution panicked")??;
                             if !line.trim().is_empty() { record_contradiction_resolution(None, &cur_cfg.training_jsonl_path(), &cur_cfg.project_name, conv_id, &esc.question, &esc.contradiction, line.trim(), line.trim())?; }
                         }
-                        Ok(("escalated".into(), turns, 0, 0))
+                        Ok(("escalated".into(), format!("Escalated ({} {}/{}): {}", esc.kind, esc.probe_name, esc.request_id, esc.question), turns, 0, 0))
                     }
-                    Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); Ok(("max_turns".into(), turns, 0, 0)) }
+                    Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); Ok(("max_turns".into(), format!("Stopped at max_turns={turns}"), turns, 0, 0)) }
                     Err(e) => Err(e),
                 }
             }
         };
         let exec_ms = exec_t0.elapsed().as_millis() as u64;
         match exec_res {
-            Ok((outcome_s, turns, self_prunes, probes_passed)) => { counter.emit_summary(outcome_s, cur_cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, started, spec_ms, exec_ms, &cur_cfg.conversation_dir); return Ok(()); }
+            Ok((outcome_s, run_summary_text, turns, self_prunes, probes_passed)) => {
+                let usage = counter.snapshot();
+                let escalated = outcome_s == "escalated";
+                let tel = crate::report::RunTelemetrySnapshot {
+                    turns,
+                    wall_ms: started.elapsed().as_millis() as u64,
+                    input_tokens: usage.input_tokens,
+                    cached_tokens: usage.cached_tokens,
+                    cache_hit_pct: usage.cache_hit_pct(),
+                    output_tokens: usage.output_tokens,
+                    reasoning_tokens: usage.reasoning_tokens,
+                    cost_usd: usage.cost_usd,
+                    self_prunes: self_prunes.max(usage.self_prunes),
+                    model: cur_cfg.executor_model.clone(),
+                };
+                match crate::report::finalize_run_walkthrough(
+                    &cur_cfg, task.to_string(), run_summary_text, escalated, false, &specs_for_report, judge_for_report, tel,
+                ).await {
+                    Ok(rep) => println!("[report] {} ({}/{} probes, {} visual proofs) · {}", rep.verdict.label(), rep.probes_passed(), rep.probes.len(), rep.visual_proof_count(), rep.html_path.display()),
+                    Err(e) => eprintln!("[report] Warning: failed to generate walkthrough report: {e:#}"),
+                }
+                counter.emit_summary(outcome_s, cur_cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, started, spec_ms, exec_ms, &cur_cfg.conversation_dir);
+                return Ok(());
+            }
             Err(e) => {
                 if !auto_spec && let Some(next_s) = prompt_model_error_recovery(&cur_settings, ModelRole::Executor, &e) { cur_cfg = cur_cfg.with_settings(&next_s); cur_settings = next_s; continue; }
                 counter.emit_summary(format!("error: {e}"), cur_cfg.executor_model.clone(), 0, 0, probes_total, 0, started, spec_ms, exec_ms, &cur_cfg.conversation_dir);
@@ -746,6 +792,132 @@ pub fn run_log_cmd(tail: usize, kind: Option<&str>, agent: Option<&str>, summary
             other => serde_json::to_string(other).unwrap_or_default(),
         };
         println!("{} {:<18} {:<14} {}", ev.ts, ev.kind.kind_name(), ev.kind.agent_name().unwrap_or("-"), detail);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_stats_cmd(
+    data_dir: &Path, workspace: &Path, project_only: bool, range: &str,
+    json_out: bool, card: bool, export: Option<&Path>, open_after: bool,
+) -> Result<()> {
+    use crate::usage_card::{export_share_card, render_cli_dashboard, render_share_card_text};
+    use crate::usage_stats::{UsageFilter, UsageRange, load_usage_report};
+    let parsed_range = UsageRange::parse(range)?;
+    let (project_id, scope_label) = if project_only {
+        let store = crate::session::SessionStore::new(data_dir.to_path_buf());
+        let canon_ws = crate::session::canonicalize_abs(workspace);
+        match store.list_projects()?.into_iter().find(|p| crate::session::canonicalize_abs(&p.root_path) == canon_ws) {
+            Some(p) => (Some(p.id), Some(p.name)),
+            None => {
+                let name = canon_ws.file_name().and_then(|n| n.to_str()).unwrap_or("workspace").to_string();
+                (Some(format!("__missing__:{}", canon_ws.display())), Some(name))
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let report = load_usage_report(data_dir, UsageFilter { range: parsed_range, project_id, scope_label, today: None })?;
+    let f = CliFmt::auto();
+    let mut exported_path: Option<PathBuf> = None;
+    if let Some(dest) = export {
+        let saved = export_share_card(&report, dest)?;
+        if !json_out { f.ok(format!("Exported usage share card to {}", saved.display())); }
+        exported_path = Some(saved);
+    } else if open_after {
+        let dest = data_dir.join("exports").join(format!("mochi-usage-{}.svg", report.range.short_label().to_ascii_lowercase()));
+        let saved = export_share_card(&report, &dest)?;
+        if !json_out { f.ok(format!("Saved shareable SVG card to {}", saved.display())); }
+        exported_path = Some(saved);
+    }
+    if open_after && let Some(ref p) = exported_path {
+        open::that(p).with_context(|| format!("open {}", p.display()))?;
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if card {
+        print!("{}", render_share_card_text(&report));
+    } else if export.is_none() || open_after {
+        print!("{}", render_cli_dashboard(&report, cli_color_enabled()));
+    }
+    Ok(())
+}
+
+pub async fn run_report_cmd(
+    cfg: &MochiConfig, run_id: Option<&str>, list: bool, open_after: bool,
+    verify: bool, export: Option<&Path>, json_out: bool,
+) -> Result<()> {
+    use crate::report::{
+        export_walkthrough, list_walkthroughs, load_latest_walkthrough, load_walkthrough,
+        render_walkthrough_terminal, verify_walkthrough_live,
+    };
+    let f = CliFmt::auto();
+    if list {
+        let entries = list_walkthroughs(&cfg.conversation_dir)?;
+        if json_out { println!("{}", serde_json::to_string_pretty(&entries)?); return Ok(()); }
+        if entries.is_empty() {
+            f.info(format!("No walkthrough reports yet for conversation '{}'.", cfg.conversation_title));
+            return Ok(());
+        }
+        f.heading(&format!("Walkthrough Reports · {}", cfg.conversation_title));
+        for e in &entries {
+            println!("  {:<26} [{:<13}]  probes {}/{} · {} proof(s)  {}", e.run_id, e.verdict.label(), e.probes_passed, e.probes_total, e.visual_proofs, e.goal_preview);
+        }
+        println!();
+        return Ok(());
+    }
+    let report = match run_id {
+        Some(id) => load_walkthrough(&cfg.conversation_dir, id)?,
+        None => match load_latest_walkthrough(&cfg.conversation_dir)? {
+            Some(r) => r,
+            None => {
+                if json_out { println!("null"); } else { f.info(format!("No walkthrough report yet for conversation '{}'. Run a task first.", cfg.conversation_title)); }
+                return Ok(());
+            }
+        },
+    };
+    let mut exported_html: Option<PathBuf> = None;
+    if let Some(dest) = export {
+        let saved = export_walkthrough(&report, dest)?;
+        if !json_out { f.ok(format!("Exported walkthrough report to {}", saved.display())); }
+        if saved.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html")) {
+            exported_html = Some(saved);
+        } else if saved.is_dir() && saved.join("walkthrough.html").is_file() {
+            exported_html = Some(saved.join("walkthrough.html"));
+        }
+    }
+    if open_after {
+        let target = exported_html.as_ref().unwrap_or(&report.html_path);
+        open::that(target).with_context(|| format!("open {}", target.display()))?;
+    }
+    if verify {
+        let live = verify_walkthrough_live(&report, &cfg.probes_dir(), &cfg.cache_dir, cfg.sandbox_enabled).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&live)?);
+        } else {
+            let status = if live.matches_report && live.all_passed_now {
+                f.pill("MATCHES REPORT", (166, 227, 161))
+            } else {
+                f.pill("DRIFTED", (243, 139, 168))
+            };
+            f.heading(&format!("Live Report Verification · {}", report.run_id));
+            f.kv("Status", status);
+            for p in &live.probes {
+                let tag = if p.missing { "MISSING" } else if p.live_passed { "PASS" } else { "FAIL" };
+                let hash_note = if p.source_hash_matched { "hash=ok" } else { "hash=DRIFTED" };
+                println!("  [{tag:<7}] {:<24} ({hash_note})  {}", p.name, p.detail);
+            }
+            println!();
+        }
+        if !live.matches_report || !live.all_passed_now {
+            anyhow::bail!("live verification drifted from recorded report '{}'", report.run_id);
+        }
+        return Ok(());
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if export.is_none() || open_after {
+        print!("{}", render_walkthrough_terminal(&report, cli_color_enabled()));
     }
     Ok(())
 }

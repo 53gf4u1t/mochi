@@ -94,6 +94,8 @@ impl AppState {
         }
         if self.quick_picker_open { return self.handle_quick_picker_key(code); }
         if self.profile_modal_open { return self.handle_profile_modal_key(code); }
+        if self.stats_modal.open { return self.handle_stats_modal_key(code); }
+        if self.report_modal.open { return self.handle_report_modal_key(code); }
         if self.help_open { if matches!(code, KeyCode::Escape | KeyCode::Char('?') | KeyCode::Enter) { self.help_open = false; } return None; }
         if self.palette_open {
             if edit_text_key(&mut self.palette_query, code) { self.palette_cursor = 0; return None; }
@@ -151,8 +153,8 @@ impl AppState {
         }
     }
 
-    pub fn close_non_wizard_modals(&mut self) { self.quick_picker_open = false; self.profile_modal_open = false; self.palette_open = false; self.sessions.open = false; self.help_open = false; }
-    pub fn has_blocking_modal(&self) -> bool { self.wizard.active || self.quick_picker_open || self.profile_modal_open || self.help_open || self.palette_open || self.sessions.open }
+    pub fn close_non_wizard_modals(&mut self) { self.quick_picker_open = false; self.profile_modal_open = false; self.palette_open = false; self.sessions.open = false; self.help_open = false; self.stats_modal.open = false; self.report_modal.open = false; }
+    pub fn has_blocking_modal(&self) -> bool { self.wizard.active || self.quick_picker_open || self.profile_modal_open || self.help_open || self.palette_open || self.sessions.open || self.stats_modal.open || self.report_modal.open }
     pub fn switch_view(&mut self, next: ActiveView) -> Option<UiCommand> {
         if self.view != next { crate::system_log::emit(None, None, crate::system_log::SystemEventKind::TuiEvent { action: "switch_view".into(), tab: format!("{next:?}"), detail: format!("{:?}->{next:?}", self.view) }); }
         if self.view == ActiveView::Settings && self.editing_persona && next != ActiveView::Settings {
@@ -178,6 +180,68 @@ impl AppState {
         let (profiles, want_alt) = (self.settings.available_profiles(), retry.is_some());
         self.profile_cursor = self.settings.active_profile.as_deref().and_then(|ap| profiles.iter().position(|(n, _)| n.eq_ignore_ascii_case(ap) != want_alt)).unwrap_or(0);
         self.profile_retry = retry; self.profile_modal_open = true;
+    }
+    pub fn open_stats_modal(&mut self) -> UiCommand {
+        self.close_non_wizard_modals();
+        self.stats_modal.open = true;
+        self.stats_modal.loading = true;
+        self.stats_modal.error = None;
+        UiCommand::LoadStats { range: self.stats_modal.range, project_only: self.stats_modal.project_only }
+    }
+    pub fn open_report_modal(&mut self) -> UiCommand {
+        self.close_non_wizard_modals();
+        self.report_modal.open = true;
+        self.report_modal.loading = true;
+        self.report_modal.verifying = false;
+        self.report_modal.live_verify = None;
+        self.report_modal.error = None;
+        UiCommand::LoadLatestReport
+    }
+    pub fn handle_stats_modal_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        use crate::usage_stats::{HEATMAP_WEEKS, UsageRange};
+        let max_w = self.stats_modal.report.as_ref().map(|r| r.heatmap.weeks).unwrap_or(HEATMAP_WEEKS).saturating_sub(1);
+        match code {
+            KeyCode::Escape | KeyCode::Char('q') => { self.stats_modal.open = false; None }
+            KeyCode::Char(d @ '1'..='5') => {
+                let idx = (d as u8 - b'1') as usize;
+                self.stats_modal.range = UsageRange::all_variants()[idx];
+                self.stats_modal.loading = true;
+                Some(UiCommand::LoadStats { range: self.stats_modal.range, project_only: self.stats_modal.project_only })
+            }
+            KeyCode::Char('p' | 'P') => {
+                self.stats_modal.project_only = !self.stats_modal.project_only;
+                self.stats_modal.loading = true;
+                Some(UiCommand::LoadStats { range: self.stats_modal.range, project_only: self.stats_modal.project_only })
+            }
+            KeyCode::Left | KeyCode::Char('h') => { self.stats_modal.cursor_week = self.stats_modal.cursor_week.saturating_sub(1); None }
+            KeyCode::Right | KeyCode::Char('l') => { self.stats_modal.cursor_week = (self.stats_modal.cursor_week + 1).min(max_w); None }
+            KeyCode::Up | KeyCode::Char('k') => { self.stats_modal.cursor_day = self.stats_modal.cursor_day.saturating_sub(1); None }
+            KeyCode::Down | KeyCode::Char('j') => { self.stats_modal.cursor_day = (self.stats_modal.cursor_day + 1).min(6); None }
+            KeyCode::Char('e' | 'E') => Some(UiCommand::ExportStatsCard { range: self.stats_modal.range, project_only: self.stats_modal.project_only, open_after: false }),
+            KeyCode::Char('o' | 'O') => {
+                if let Some(p) = self.stats_modal.last_exported_path.clone().filter(|p| p.is_file()) {
+                    Some(UiCommand::OpenPath(p))
+                } else {
+                    Some(UiCommand::ExportStatsCard { range: self.stats_modal.range, project_only: self.stats_modal.project_only, open_after: true })
+                }
+            }
+            _ => None,
+        }
+    }
+    pub fn handle_report_modal_key(&mut self, code: KeyCode) -> Option<UiCommand> {
+        match code {
+            KeyCode::Escape | KeyCode::Char('q') => { self.report_modal.open = false; None }
+            KeyCode::Char('o' | 'O') => self.report_modal.report.as_ref().map(|r| UiCommand::OpenPath(r.html_path.clone())),
+            KeyCode::Char('v' | 'V') => {
+                if self.report_modal.report.is_some() && !self.report_modal.verifying {
+                    self.report_modal.verifying = true;
+                    Some(UiCommand::VerifyLatestReport)
+                } else { None }
+            }
+            KeyCode::Char('e' | 'E') => self.report_modal.report.is_some().then_some(UiCommand::ExportLatestReport),
+            KeyCode::Char('r' | 'R') => { self.report_modal.loading = true; Some(UiCommand::LoadLatestReport) }
+            _ => None,
+        }
     }
     pub fn handle_quick_picker_key(&mut self, code: KeyCode) -> Option<UiCommand> { let act = self.quick_picker.handle_key(code); self.finish_quick_picker_action(act) }
     pub fn finish_quick_picker_action(&mut self, act: ModelPickerAction) -> Option<UiCommand> {
@@ -393,6 +457,8 @@ impl AppState {
             "toggle_pause" => self.toggle_clone_pause(), "toggle_decider" => return self.toggle_decider_kind().then_some(UiCommand::ProviderSwitched),
             "preset_feather" => self.set_clone_preset(CloneTunePreset::Feather), "preset_balanced" => self.set_clone_preset(CloneTunePreset::Balanced), "preset_fast" => self.set_clone_preset(CloneTunePreset::Fast),
             "chat_new" => return Some(UiCommand::ManageChat(ChatUiAction::New(None))), "sessions" => return Some(self.open_sessions_modal()),
+            "stats" => return Some(self.open_stats_modal()), "report" => return Some(self.open_report_modal()),
+            "allow_net" => return Some(UiCommand::ToggleProjectNetwork),
             "escalation" => { self.esc_deferred = false; self.view = ActiveView::Chat; self.chat_focus = ChatFocus::EscalationVerdict; } _ => {}
         }
         None
@@ -508,6 +574,8 @@ impl AppState {
             "/clone" => self.switch_view(ActiveView::Clone), "/chat" => { let c = self.switch_view(ActiveView::Chat); self.chat_focus = ChatFocus::Composer; c }
             "/setup" | "/providers" => { self.wizard.active = true; None } "/models" => self.open_quick_picker(None, None),
             "/profile" | "/profiles" => { self.open_profile_modal(None); None } "/sessions" => Some(self.open_sessions_modal()),
+            "/stats" => Some(self.open_stats_modal()), "/report" => Some(self.open_report_modal()),
+            "/allow-net" => Some(UiCommand::ToggleProjectNetwork),
             "/help" => { self.help_open = true; None } "/quit" | "/exit" => { self.should_quit = true; None }
             "/learn" => { self.push_toast(ToastItem::info("Running /learn via SystemEnhancer...")); Some(UiCommand::RunLearn { focus: None, rev: self.ext_rev }) }
             _ => if let Some(name) = trimmed.strip_prefix("/profile ").map(str::trim).filter(|s| !s.is_empty()) { self.apply_profile_named(name).then_some(UiCommand::ProviderSwitched) }

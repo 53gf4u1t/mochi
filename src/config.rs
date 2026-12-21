@@ -160,6 +160,7 @@ pub struct UserSettings {
     #[serde(default = "d_ctx_ratio")] pub context_budget_ratio: f32, #[serde(default)] pub context_limit_override: Option<usize>,
     #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize,
     #[serde(default = "d_harden")] pub max_hardening_rounds: usize,
+    #[serde(default)] pub max_timeout_sec: Option<u64>, #[serde(default)] pub allow_network: bool,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
 }
 impl fmt::Debug for UserSettings {
@@ -189,7 +190,7 @@ impl Default for UserSettings {
             clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(), embed_dim: d_dim(),
             confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(), context_budget_ratio: d_ctx_ratio(),
             context_limit_override: None, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
-            max_hardening_rounds: d_harden(), clone_tune: Default::default(),
+            max_hardening_rounds: d_harden(), max_timeout_sec: None, allow_network: false, clone_tune: Default::default(),
         }
     }
 }
@@ -322,6 +323,7 @@ impl UserSettings {
         validate_models([&self.companion_model, &self.specifier_model, &self.executor_model, &self.decider_model, &self.research_model, self.effective_enhancer_model(), &self.clone_model])?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid(format!("confidence_threshold must be 0.0..=1.0, got {}", self.confidence_threshold))); }
         if self.embed_dim < 32 { return Err(ConfigError::Invalid(format!("embed_dim must be >= 32, got {}", self.embed_dim))); }
+        if matches!(self.max_timeout_sec, Some(0)) { return Err(ConfigError::Invalid("max_timeout_sec must be >= 1".into())); }
         Ok(())
     }
     pub fn load_from(path: impl AsRef<Path>) -> Result<Self> {
@@ -371,6 +373,7 @@ pub struct MochiConfig {
     pub project_id: Option<String>, pub project_name: String, pub project_data_dir: PathBuf,
     pub conversation_id: Option<String>, pub conversation_title: String, pub conversation_dir: PathBuf,
     pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool,
+    pub allow_network: bool, pub project_allow_network: bool,
     pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
     pub companion_model: String, pub specifier_model: String, pub executor_model: String, pub decider_model: String,
     pub decider_kind: DeciderKind, pub research_model: String, pub enhancer_model: String,
@@ -388,7 +391,7 @@ impl MochiConfig {
         Self {
             cache_dir: root.join(".spec_cache"), project_id: None, project_name, project_data_dir: state_dir.clone(),
             conversation_id: None, conversation_title: "default".into(), conversation_dir: state_dir.clone(),
-            executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true,
+            executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true, allow_network: false, project_allow_network: false,
             rag_db_path: state_dir.join("rag.db"), rag_index_path: state_dir.join("rag.usearch"),
             training_jsonl_path: state_dir.join("clone_training.jsonl"), state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
             companion_model: d_companion(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(),
@@ -408,7 +411,10 @@ impl MochiConfig {
         self.web_search_url = s.web_search_url.clone(); self.clone_model = s.clone_model.clone(); self.clone_adapter = s.clone_adapter.clone();
         self.clone_url = s.clone_url.clone(); self.confidence_threshold = s.confidence_threshold; self.circuit_breaker_threshold = s.circuit_breaker_threshold;
         self.context_budget_ratio = s.context_budget_ratio; self.context_limit_override = s.context_limit_override; self.max_specifier_turns = s.max_specifier_turns;
-        self.max_executor_turns = s.max_executor_turns; self.max_hardening_rounds = s.max_hardening_rounds; self.extensions_settings = s.extensions.clone(); self
+        self.max_executor_turns = s.max_executor_turns; self.max_hardening_rounds = s.max_hardening_rounds; self.extensions_settings = s.extensions.clone();
+        self.max_timeout_sec = s.max_timeout_sec.filter(|&sec| sec >= 1).unwrap_or(300);
+        self.allow_network = s.allow_network || self.project_allow_network;
+        self
     }
     pub fn apply_run_model_override(&mut self, model: &str, fallback_provider: &str) {
         let (prov, bare) = parse_model_ref(model, fallback_provider);
@@ -437,6 +443,8 @@ impl MochiConfig {
         self.conversation_id = Some(conv.id.clone()); self.conversation_title = conv.title.clone();
         self.conversation_dir = cdir.clone(); self.state_dir = cdir; self.cache_dir = store.conv_cache_dir(&project.id, &conv.id);
         for p in project.allowed_paths.iter().chain(conv.allowed_paths.iter()) { if !self.extra_allowed_paths.contains(p) { self.extra_allowed_paths.push(p.clone()); } }
+        self.project_allow_network = project.allow_network;
+        self.allow_network = self.allow_network || project.allow_network;
         self
     }
     pub fn validate(&self) -> Result<(), ConfigError> {

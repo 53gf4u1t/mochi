@@ -38,6 +38,9 @@ const ALL_PALETTE: &[PaletteEntry] = &[
     pe("preset_feather", "Clone Tier: Feather (lightweight default)", "CLONE", ""), pe("preset_balanced", "Clone Tier: Balanced (medium GPU)", "CLONE", ""),
     pe("preset_fast", "Clone Tier: Fast (max throughput)", "CLONE", ""), pe("chat_new", "New Conversation", "CHAT", "/new"),
     pe("sessions", "Sessions — Projects & Conversations", "CHAT", "Ctrl+S"), pe("escalation", "Open Pending Escalation Card", "JUDGE", ""),
+    pe("stats", "Stats — Usage, 52-Week Heatmap & Share Cards", "STATS", "/stats"),
+    pe("report", "Report — Verified Result Walk-through & Live Verify", "REPORT", "/report"),
+    pe("allow_net", "Network — Toggle Sandbox Localhost & Outbound Net", "CONFIG", "/allow-net"),
 ];
 
 pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
@@ -172,6 +175,10 @@ pub struct ModalsLayer {
     palette_empty: Text, palette_hint: Text,
     pub help_backdrop: View, help_card: View, help_scroll: ScrollBox,
     help_row_top: View, help_row_bot: View, help_sections: [View; 4], help_hint: Text,
+    pub stats_backdrop: View, stats_card: View, stats_title: Text, stats_sub: Text,
+    stats_scroll: ScrollBox, stats_body: Text, stats_footer: Text, stats_hint: Text,
+    pub report_backdrop: View, report_card: View, report_title: Text, report_sub: Text,
+    report_scroll: ScrollBox, report_body: Text, report_hint: Text,
 }
 
 impl ModalsLayer {
@@ -214,6 +221,19 @@ impl ModalsLayer {
         let help_hint = modal_hint(app, t, &[("esc", "close"), ("enter", "close")]);
         help_card.add(&help_scroll).add(&help_hint);
 
+        let (stats_backdrop, stats_card, stats_title, stats_sub) = modal_shell(app, t, 134, 108, "Usage Statistics", t.accent, "Loading usage rollup…");
+        let stats_body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
+        let stats_scroll = mac_scroll(app, t.surface2, t.base).height(20).child(&stats_body);
+        let stats_footer = Text::new(app, "").fg(t.teal);
+        let stats_hint = modal_hint(app, t, &[("1-5", "range"), ("p", "scope"), ("←/→/↑/↓", "scrub"), ("e", "export SVG"), ("o", "open"), ("esc", "close")]);
+        stats_card.add(&stats_scroll).add(&stats_footer).add(&stats_hint);
+
+        let (report_backdrop, report_card, report_title, report_sub) = modal_shell(app, t, 134, 108, "Verification Walkthrough Report", t.accent, "Loading latest report…");
+        let report_body = Text::new(app, "").fg(t.text).wrap(WrapMode::Word);
+        let report_scroll = mac_scroll(app, t.surface2, t.base).height(22).child(&report_body);
+        let report_hint = modal_hint(app, t, &[("o", "open HTML"), ("v", "live verify"), ("e", "export"), ("r", "reload"), ("esc", "close")]);
+        report_card.add(&report_scroll).add(&report_hint);
+
         Self {
             app: app.clone(), wizard_backdrop, wizard_panel,
             quick_picker_backdrop, quick_picker_card, quick_picker_title, quick_picker_sub, quick_picker, quick_picker_hint,
@@ -221,12 +241,15 @@ impl ModalsLayer {
             palette_backdrop, palette_card, palette_input, palette_input_wrap, palette_scroll,
             palette_rows: RefCell::new(Vec::new()), palette_on_click: Rc::new(RefCell::new(None)), palette_empty, palette_hint,
             help_backdrop, help_card, help_scroll, help_row_top, help_row_bot, help_sections, help_hint,
+            stats_backdrop, stats_card, stats_title, stats_sub, stats_scroll, stats_body, stats_footer, stats_hint,
+            report_backdrop, report_card, report_title, report_sub, report_scroll, report_body, report_hint,
         }
     }
 
     pub fn on_palette_click(&self, f: impl Fn(usize) + 'static) { *self.palette_on_click.borrow_mut() = Some(Box::new(f)); }
     pub fn attach_to(&self, root: &View) {
         root.add(&self.sessions.backdrop).add(&self.palette_backdrop).add(&self.help_backdrop)
+            .add(&self.stats_backdrop).add(&self.report_backdrop)
             .add(&self.profile_backdrop).add(&self.quick_picker_backdrop).add(&self.wizard_backdrop);
     }
 
@@ -264,6 +287,138 @@ impl ModalsLayer {
             self.profile_list.height(h).options(opts).select(sel);
         }
         self.sessions.sync(&s.sessions, t);
+        self.stats_backdrop.visible(s.stats_modal.open);
+        if s.stats_modal.open {
+            self.stats_card.bg(t.base).border_color(t.accent);
+            self.stats_scroll.height((th as u32).saturating_sub(13).clamp(10, 26)).scrollbar_colors(t.surface2, t.base);
+            self.stats_hint.set_text(t.keycap_spans(&[("1-5", "range"), ("p", "scope"), ("←/→/↑/↓", "scrub"), ("e", "export SVG"), ("o", "open"), ("esc", "close")]));
+            let scope = if s.stats_modal.project_only { s.project_label.as_str() } else { "All Projects" };
+            self.stats_title.set_text(format!("Usage Statistics · {scope} · {}", s.stats_modal.range.label()).fg(t.accent).bold());
+            let ranges = crate::usage_stats::UsageRange::all_variants()
+                .iter()
+                .enumerate()
+                .map(|(i, r)| if *r == s.stats_modal.range { format!("[{}:{}]", i + 1, r.short_label()) } else { format!("{}:{}", i + 1, r.short_label()) })
+                .collect::<Vec<_>>()
+                .join("  ");
+            self.stats_sub.set_text(format!("{ranges}   ·   Scope: {}", if s.stats_modal.project_only { "Project (p)" } else { "Global (p)" }).fg(t.subtext0));
+            if s.stats_modal.loading && s.stats_modal.report.is_none() {
+                self.stats_body.set_text("Syncing usage.db from system.jsonl…".fg(t.overlay1));
+                self.stats_footer.set_text("");
+            } else if let Some(err) = &s.stats_modal.error {
+                self.stats_body.set_text(format!("Error: {err}").fg(t.red));
+                self.stats_footer.set_text("");
+            } else if let Some(rep) = &s.stats_modal.report {
+                use crate::usage_card::{format_cost, format_duration_ms, format_tokens};
+                let mut sp: Vec<Span<'static>> = Vec::new();
+                sp.push("Tokens   ".fg(t.subtext0).bold());
+                sp.push(format_tokens(rep.total_tokens).fg(t.text).bold());
+                sp.push(format!("  (In {} · Cached {} [{:.1}%] · Out {})\n", format_tokens(rep.input_tokens), format_tokens(rep.cached_tokens), rep.cache_hit_pct, format_tokens(rep.output_tokens)).fg(t.overlay1));
+                sp.push("Spend    ".fg(t.subtext0).bold());
+                sp.push(format_cost(rep.cost_usd).fg(t.green).bold());
+                sp.push(format!("  (Est. cache savings {} · {} calls · {})\n", format_cost(rep.estimated_cache_savings_usd), rep.llm_calls, format_duration_ms(rep.active_ms)).fg(t.teal));
+                sp.push("Streaks  ".fg(t.subtext0).bold());
+                sp.push(format!("{}d current", rep.current_streak).fg(t.peach).bold());
+                sp.push(format!("  ·  Longest {}d  ·  {} active days ({} all-time)  ·  {} chats\n", rep.longest_streak, rep.active_days, rep.all_time_active_days, rep.total_chats).fg(t.overlay1));
+                if let Some(pd) = &rep.peak_day {
+                    sp.push("Peak Day ".fg(t.subtext0).bold());
+                    sp.push(format!("{}  ·  {} tokens  ·  {}  ·  {}\n", pd.day, format_tokens(pd.total_tokens), format_cost(pd.cost_usd), pd.top_model).fg(t.text));
+                }
+                if let Some(pc) = &rep.peak_chat {
+                    sp.push("PeakChat ".fg(t.subtext0).bold());
+                    sp.push(format!("{}  ·  {} tokens  ·  {} msgs  ·  {}\n", crate::fs_util::truncate_chars(&pc.title, 34), format_tokens(pc.total_tokens), pc.user_messages, format_cost(pc.cost_usd)).fg(t.text));
+                }
+                sp.push("\nActivity Heatmap (52 weeks)\n".fg(t.accent).bold());
+                let ramp = [t.surface0, Color::rgb(59, 94, 76), Color::rgb(85, 139, 103), Color::rgb(120, 186, 133), t.green];
+                const DOW_LBL: [&str; 7] = ["Mon ", "    ", "Wed ", "    ", "Fri ", "    ", "    "];
+                let sel_w = s.stats_modal.cursor_week.min(rep.heatmap.weeks.saturating_sub(1));
+                let sel_d = s.stats_modal.cursor_day.min(6);
+                for (dow, lbl) in DOW_LBL.iter().enumerate() {
+                    sp.push((*lbl).fg(t.overlay1));
+                    for w in 0..rep.heatmap.weeks {
+                        if let Some(cell) = rep.heatmap.cell(w, dow) {
+                            let is_sel = w == sel_w && dow == sel_d;
+                            if is_sel {
+                                sp.push("◆".fg(t.accent).bold());
+                            } else if cell.in_future {
+                                sp.push(" ".into());
+                            } else {
+                                sp.push("▪".fg(ramp[cell.level.min(4) as usize]));
+                            }
+                        }
+                    }
+                    sp.push("\n".into());
+                }
+                sp.push("    Less ".fg(t.overlay1));
+                for c in ramp { sp.push("▪ ".fg(c)); }
+                sp.push("More\n".fg(t.overlay1));
+                if !rep.top_models.is_empty() {
+                    sp.push("\nTop Models\n".fg(t.accent).bold());
+                    for m in rep.top_models.iter().take(5) {
+                        let filled = ((m.share_pct / 100.0) * 14.0).round().clamp(0.0, 14.0) as usize;
+                        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(14 - filled));
+                        sp.push(format!("  {:<24} ", crate::fs_util::truncate_chars(&m.model, 24)).fg(t.text));
+                        sp.push(bar.fg(t.blue));
+                        sp.push(format!("  {:>7} ({:>4.1}%)  cache {:>4.1}%  {}\n", format_tokens(m.total_tokens), m.share_pct, m.cache_hit_pct, format_cost(m.cost_usd)).fg(t.subtext1));
+                    }
+                }
+                self.stats_body.set_text(sp);
+                if let Some(cell) = rep.heatmap.cell(sel_w, sel_d) {
+                    let foot = if cell.in_future {
+                        format!("Selected: {} (future)", cell.date)
+                    } else {
+                        let mdl = if cell.top_model.is_empty() { "—".to_string() } else { cell.top_model.clone() };
+                        format!("Selected: {}  ·  {} tokens  ·  {}  ·  {} calls  ·  top: {mdl}", cell.date, format_tokens(cell.total_tokens), format_cost(cell.cost_usd), cell.llm_calls)
+                    };
+                    self.stats_footer.set_text(foot.fg(t.teal));
+                } else {
+                    self.stats_footer.set_text("");
+                }
+            }
+        }
+
+        self.report_backdrop.visible(s.report_modal.open);
+        if s.report_modal.open {
+            self.report_card.bg(t.base).border_color(t.accent);
+            self.report_scroll.height((th as u32).saturating_sub(12).clamp(10, 26)).scrollbar_colors(t.surface2, t.base);
+            self.report_hint.set_text(t.keycap_spans(&[("o", "open HTML"), ("v", "live verify"), ("e", "export"), ("r", "reload"), ("esc", "close")]));
+            if s.report_modal.loading && s.report_modal.report.is_none() {
+                self.report_title.set_text("Verification Walkthrough Report".fg(t.accent).bold());
+                self.report_sub.set_text("Loading latest walkthrough report…".fg(t.subtext0));
+                self.report_body.set_text("");
+            } else if let Some(err) = &s.report_modal.error {
+                self.report_title.set_text("Verification Walkthrough Report".fg(t.red).bold());
+                self.report_sub.set_text(err.clone().fg(t.red));
+                self.report_body.set_text("");
+            } else if let Some(rep) = &s.report_modal.report {
+                let vcol = match rep.verdict {
+                    crate::report::WalkthroughVerdict::VerifiedPass => t.green,
+                    crate::report::WalkthroughVerdict::Partial => t.yellow,
+                    crate::report::WalkthroughVerdict::Escalated => t.peach,
+                    crate::report::WalkthroughVerdict::Failed => t.red,
+                };
+                self.report_title.set_text(format!("Walkthrough · {} · {}", rep.verdict.label(), rep.run_id).fg(vcol).bold());
+                self.report_sub.set_text(format!("{}  ·  {}/{} Probes PASS  ·  {} visual proof(s)", rep.created_at_iso, rep.probes_passed(), rep.probes.len(), rep.visual_proof_count()).fg(t.subtext0));
+                let mut sp: Vec<Span<'static>> = Vec::new();
+                if s.report_modal.verifying {
+                    sp.push("● Running live Probe verification against workspace…\n\n".fg(t.yellow).bold());
+                } else if let Some(live) = &s.report_modal.live_verify {
+                    let ok = live.matches_report && live.all_passed_now;
+                    sp.push(format!("Live Verification: {}\n", if ok { "MATCHES REPORT" } else { "DRIFTED" }).fg(if ok { t.green } else { t.red }).bold());
+                    for p in &live.probes {
+                        let tag = if p.missing { "MISSING" } else if p.live_passed { "PASS" } else { "FAIL" };
+                        sp.push(format!("  [{tag}] {} ({}) — {}\n", p.name, if p.source_hash_matched { "hash ok" } else { "hash drifted" }, p.detail).fg(if p.live_passed && p.source_hash_matched { t.green } else { t.red }));
+                    }
+                    sp.push("\n".into());
+                }
+                sp.push(crate::report::render_walkthrough_terminal(rep, false).fg(t.text));
+                self.report_body.set_text(sp);
+            } else {
+                self.report_title.set_text("Verification Walkthrough Report".fg(t.accent).bold());
+                self.report_sub.set_text("No walkthrough report generated for this conversation yet.".fg(t.subtext0));
+                self.report_body.set_text("Run a task to generate an evidence-backed walkthrough automatically (saved under the conversation's reports/ folder — zero workspace git pollution).".fg(t.overlay1));
+            }
+        }
+
         self.help_backdrop.visible(s.help_open);
         if s.help_open {
             let narrow = tw < 96;
@@ -291,7 +446,7 @@ impl ModalsLayer {
                 let (is_sel, fill) = (i == sel, if i == sel { t.surface0 } else { t.base });
                 w.row.bg(fill).border_color(if is_sel { t.accent } else { t.base });
                 let badge_col = match e.badge {
-                    "MODEL" | "WEB" => t.blue, "PROFILE" | "EDIT" => t.teal, "SETUP" => t.peach, "CLONE" => t.green,
+                    "MODEL" | "WEB" | "STATS" => t.blue, "PROFILE" | "EDIT" | "REPORT" => t.teal, "SETUP" => t.peach, "CLONE" => t.green,
                     "CHAT" => t.lavender, "EXT" => t.pink, "JUDGE" => t.yellow, _ => t.accent,
                 };
                 let mut lsp = t.pill_spans(format!("{:^7}", e.badge), t.crust, badge_col, fill);

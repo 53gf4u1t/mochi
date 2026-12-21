@@ -35,7 +35,7 @@ impl BashToolResult {
     }
 }
 
-pub(crate) fn default_cmd_timeout() -> u64 { 30 }
+pub fn default_cmd_timeout() -> u64 { 120 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usize) -> String {
@@ -89,7 +89,26 @@ async fn resolve_sandbox_escalation(
         PermissionDecision::AllowOnce => { extra_once.extend(outside); if want_net { *allow_network_once = true; } Ok(()) }
         PermissionDecision::AllowForConversation | PermissionDecision::AllowForProject => {
             for p in outside { policy.add_allowed_path(p.clone()); extra_once.push(p); }
-            if want_net { policy.set_allow_network(true); *allow_network_once = true; }
+            if want_net {
+                policy.set_allow_network(true);
+                *allow_network_once = true;
+                if dec == PermissionDecision::AllowForProject {
+                    let pol = policy.clone();
+                    match tokio::task::spawn_blocking(move || pol.persist_project_allow_network(true)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            eprintln!("[Sandbox] Warning: failed to persist project network allowance: {e:#}");
+                            crate::system_log::emit(policy.project_id.as_deref(), None, crate::system_log::SystemEventKind::SandboxEvent {
+                                agent: "sandbox".into(), command: command.chars().take(160).collect(),
+                                denied_paths: 0, denied_network: true, decision: format!("persist_error: {e}"),
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("[Sandbox] Warning: project network allowance persistence task failed: {e}");
+                        }
+                    }
+                }
+            }
             Ok(())
         }
     }

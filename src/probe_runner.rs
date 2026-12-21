@@ -8,13 +8,16 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::{path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashSet, fs::{self, File}, io::Read, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
 use tokio::{io::{AsyncReadExt, BufReader}, process::{ChildStdin, ChildStdout}, sync::Semaphore, task::{JoinHandle, JoinSet}};
 
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 const OBSERVED_PREVIEW_MAX_CHARS: usize = 300;
 const FINALIZE_TIMEOUT_MIN_MS: u64 = 15_000;
 const FINALIZE_TIMEOUT_MAX_MS: u64 = 60_000;
+pub(crate) const MAX_VERIFIED_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const IMAGE_MAGIC_PROBE_BYTES: usize = 32;
+const MAX_CANDIDATE_PATH_LEN: usize = 4096;
 
 enum RequestExecResult {
     Outcome(RequestOutcome),
@@ -255,10 +258,15 @@ impl ProbeRunner {
         if !self.skip_subjective {
             match self.cache.get(&key_hash) {
                 Ok(Some(hit)) if !is_rust || hit.passed => {
+                    let media_paths = if redact {
+                        vec![]
+                    } else {
+                        extract_verified_output_images(&resp.output, &self.workspace)
+                    };
                     return RequestExecResult::Outcome(RequestOutcome {
                         request_id: display_id, passed: hit.passed, from_cache: true, escalated: false, confidence: hit.judge_confidence,
                         summary: redact_check_summary(hit.passed, hit.summary), raw_stdout: if redact { String::new() } else { raw_stdout },
-                        is_private: is_priv, adapter_error: false, skipped: false, cache_key: Some(key_hash), media_paths: vec![],
+                        is_private: is_priv, adapter_error: false, skipped: false, cache_key: Some(key_hash), media_paths,
                         observed_preview: None, escalation_prompt: None, escalation_request_id: None,
                     });
                 }
@@ -275,7 +283,12 @@ impl ProbeRunner {
                     return make_probe_error(format!("Subjective check on '{}' requires a SubjectiveEvaluator", req.id), raw_stdout);
                 };
                 match eval.evaluate(rubric, context, &resp.output, req.is_high_stake()).await {
-                    Ok(j) => (j.passed, j.escalated, false, j.confidence, j.summary, j.media_paths),
+                    Ok(mut j) => {
+                        if !redact {
+                            merge_media_paths(&mut j.media_paths, extract_verified_output_images(&resp.output, &self.workspace));
+                        }
+                        (j.passed, j.escalated, false, j.confidence, j.summary, j.media_paths)
+                    }
                     Err(err) => return make_probe_error(format!("subjective evaluator error on '{}': {err:#}", req.id), raw_stdout),
                 }
             }
@@ -292,7 +305,12 @@ impl ProbeRunner {
                         } else {
                             format_file_error(probe_file, &msg, spill, "probe_check")
                         };
-                        (ok, false, false, None, summary, vec![])
+                        let media_paths = if redact {
+                            vec![]
+                        } else {
+                            extract_verified_output_images(&resp.output, &self.workspace)
+                        };
+                        (ok, false, false, None, summary, media_paths)
                     }
                     Err(err) => return make_probe_error(format!("{err:#}"), raw_stdout),
                 }
@@ -333,6 +351,133 @@ fn compact_observed_preview(val: &Value, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() { format!("{head}...") } else { head }
+}
+
+fn has_disallowed_url_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let starts_ci = |prefix: &[u8]| bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix);
+    starts_ci(b"http://") || starts_ci(b"https://") || starts_ci(b"data:") || starts_ci(b"file://")
+}
+
+/// Canonicalized roots permitted for local Probe output images: `workspace` and `/tmp`
+/// (resolving symlinks such as macOS `/tmp` -> `/private/tmp`). Fails closed if unavailable.
+pub(crate) fn canonical_allowed_image_roots(workspace: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(2);
+    if let Ok(ws) = fs::canonicalize(workspace) {
+        roots.push(ws);
+    }
+    if let Ok(tmp) = fs::canonicalize(Path::new("/tmp"))
+        && !roots.contains(&tmp)
+    {
+        roots.push(tmp);
+    }
+    roots
+}
+
+/// Resolves a candidate local image path against `workspace`, canonicalizes it, enforces strict
+/// containment inside `allowed_roots`, and verifies it is a non-empty regular file `<= 20 MiB`.
+pub(crate) fn resolve_contained_image_path(raw: &str, workspace: &Path, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > MAX_CANDIDATE_PATH_LEN
+        || s.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r'))
+        || has_disallowed_url_prefix(s)
+    {
+        return None;
+    }
+    let p = Path::new(s);
+    let candidate = if p.is_absolute() { p.to_path_buf() } else { workspace.join(p) };
+    let canon = fs::canonicalize(&candidate).ok()?;
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_VERIFIED_IMAGE_BYTES {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Fails closed on containment, file size (`<= 20 MiB` stream-capped), and image magic bytes,
+/// returning `(canonical_path, bytes, ext, mime_type)` for archival.
+pub(crate) fn read_contained_verified_image(
+    raw: &str,
+    workspace: &Path,
+    allowed_roots: &[PathBuf],
+) -> Option<(PathBuf, Vec<u8>, &'static str, &'static str)> {
+    let canon = resolve_contained_image_path(raw, workspace, allowed_roots)?;
+    let file = File::open(&canon).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_VERIFIED_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(MAX_VERIFIED_IMAGE_BYTES.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_VERIFIED_IMAGE_BYTES {
+        return None;
+    }
+    let (ext, mime) = crate::media::detect_verified_image_ext(&bytes)?;
+    Some((canon, bytes, ext, mime))
+}
+
+/// Walks all string fields in an Adapter JSON `output` and returns deduplicated, canonicalized
+/// local image paths strictly contained within `workspace` or `/tmp` (with verified magic bytes
+/// and `<= 20 MiB` file size). Fails closed on symlinks or `..` paths escaping those roots.
+pub fn extract_verified_output_images(output: &Value, workspace: &Path) -> Vec<String> {
+    let allowed_roots = canonical_allowed_image_roots(workspace);
+    if allowed_roots.is_empty() {
+        return Vec::new();
+    }
+    let (mut checked, mut out) = (HashSet::new(), Vec::new());
+    crate::media::walk_json_strings(output, &mut |s| {
+        let Some(canon) = resolve_contained_image_path(s, workspace, &allowed_roots) else {
+            return;
+        };
+        if !checked.insert(canon.clone()) {
+            return;
+        }
+        let Ok(file) = File::open(&canon) else { return };
+        let Ok(meta) = file.metadata() else { return };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_VERIFIED_IMAGE_BYTES {
+            return;
+        }
+        let mut head = [0u8; IMAGE_MAGIC_PROBE_BYTES];
+        let mut n = 0usize;
+        let mut limited = file.take(IMAGE_MAGIC_PROBE_BYTES as u64);
+        while n < head.len() {
+            match limited.read(&mut head[n..]) {
+                Ok(0) => break,
+                Ok(read) => n += read,
+                Err(_) => return,
+            }
+        }
+        if n > 0
+            && crate::media::detect_verified_image_ext(&head[..n]).is_some()
+            && let Some(path_str) = canon.to_str()
+        {
+            out.push(path_str.to_string());
+        }
+    });
+    out
+}
+
+fn merge_media_paths(existing: &mut Vec<String>, extra: Vec<String>) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = existing.iter().cloned().collect();
+    for p in existing.iter() {
+        if let Ok(c) = fs::canonicalize(p)
+            && let Some(s) = c.to_str()
+        {
+            seen.insert(s.to_string());
+        }
+    }
+    for p in extra {
+        if seen.insert(p.clone()) {
+            existing.push(p);
+        }
+    }
 }
 
 async fn drain_stderr(stdin: &mut Option<ChildStdin>, stderr_task: &mut Option<JoinHandle<()>>) {

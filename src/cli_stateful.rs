@@ -272,9 +272,14 @@ fn print_question(q: &ClarifyingQuestion) {
 }
 
 async fn run_headless_plan_and_executors(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>, turn_msg: &str) -> Result<(String, Option<SavedEscalation>)> {
+    let started = std::time::Instant::now();
     let mut comp = Companion::new(cfg.clone(), Arc::clone(&llm), None).with_headless(true).with_approver(terminal_or_deny_approver(cfg, true));
     let (_, specs) = comp.run_headless_plan(turn_msg, |_| {}).await?;
-    if let Some(msg) = comp.take_fast_path_summary() { return Ok((msg, None)); }
+    if let Some(msg) = comp.take_fast_path_summary() {
+        let tel = crate::report::RunTelemetrySnapshot { turns: 1, wall_ms: started.elapsed().as_millis() as u64, model: cfg.executor_model.clone(), ..Default::default() };
+        let _ = crate::report::finalize_run_walkthrough(cfg, turn_msg.to_string(), msg.clone(), false, false, &[], None, tel).await;
+        return Ok((msg, None));
+    }
     let hub = comp.take_probe_hub();
     if specs.is_empty() { return Ok(("Companion processed turn (no compiled probes yet).".into(), None)); }
     run_loaded_probes(cfg, settings, llm, specs, turn_msg, hub, true).await
@@ -284,11 +289,14 @@ async fn run_loaded_probes(
     cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>,
     specs: Vec<(PathBuf, ProbeSpec)>, task: &str, active_hub: Option<Arc<ProbeHub>>, allow_spawn: bool,
 ) -> Result<(String, Option<SavedEscalation>)> {
+    let started = std::time::Instant::now();
     let approver = terminal_or_deny_approver(cfg, true);
+    let specs_for_report: Vec<ProbeSpec> = specs.iter().map(|(_, s)| s.clone()).collect();
     let wrapped: Vec<_> = specs.into_iter().map(|(p, s)| (Some(p), s)).collect();
     let (hub, specifier, judge) = prepare_probe_exec(cfg, settings, &llm, active_hub, &wrapped, allow_spawn);
+    let judge_for_report = judge.clone();
     if should_use_worktrees(&cfg.workspace_dir, wrapped.len(), false) {
-        let (mut lines, mut escalations) = (Vec::new(), Vec::new());
+        let (mut lines, mut escalations, mut total_turns, mut total_prunes) = (Vec::new(), Vec::new(), 0usize, 0usize);
         let ledger_path = cfg.ledger_path();
         let wt_ev: WorktreeEventCb = Arc::new(move |_, ev| {
             if let ExecutorEvent::ProbeFinished { probe_name, passed, .. } = ev {
@@ -309,6 +317,10 @@ async fn run_loaded_probes(
             Ok(prev)
         });
         for r in results {
+            match &r.outcome {
+                ExecutorOutcome::Done { turns, self_prunes, .. } => { total_turns += turns; total_prunes += self_prunes; }
+                ExecutorOutcome::EscalatedToUser { turns, .. } | ExecutorOutcome::MaxTurnsReached { turns } => { total_turns += turns; }
+            }
             lines.push(format!("[{}] merged={} outcome={:?}", r.probe_name, r.merged, r.outcome));
             if let Some((e, _)) = escalation_from_outcome(&r.outcome) { escalations.push(SavedEscalation::from_pending(e)); }
         }
@@ -316,7 +328,11 @@ async fn run_loaded_probes(
             let names: Vec<&str> = escalations.iter().map(|e| e.probe_name.as_str()).collect();
             lines.push(format!("Multiple escalations ({}): {} — resolve primary first via `mochi resolve`.", escalations.len(), names.join(", ")));
         }
-        return Ok((lines.join("\n"), escalations.into_iter().next()));
+        let summary_out = lines.join("\n");
+        let primary_esc = escalations.into_iter().next();
+        let tel = crate::report::RunTelemetrySnapshot { turns: total_turns, wall_ms: started.elapsed().as_millis() as u64, self_prunes: total_prunes, model: cfg.executor_model.clone(), ..Default::default() };
+        let _ = crate::report::finalize_run_walkthrough(cfg, task.to_string(), summary_out.clone(), primary_esc.is_some(), false, &specs_for_report, judge_for_report, tel).await;
+        return Ok((summary_out, primary_esc));
     }
     let mut exec = build_executor(cfg, &llm, &specifier, judge, approver, &wrapped, hub);
     let mut ledger = LivingLedger::load(cfg.ledger_path()).unwrap_or_default();
@@ -326,14 +342,17 @@ async fn run_loaded_probes(
             let _ = ledger.save(cfg.ledger_path());
         }
     }).await?;
-    match res {
-        ExecutorOutcome::Done { summary, turns, self_prunes, .. } => Ok((format!("Executor DONE in {turns} turns (prunes={self_prunes}): {summary}"), None)),
+    let (out_text, out_esc, turns, prunes) = match res {
+        ExecutorOutcome::Done { summary, turns, self_prunes, .. } => (format!("Executor DONE in {turns} turns (prunes={self_prunes}): {summary}"), None, turns, self_prunes),
         out @ ExecutorOutcome::EscalatedToUser { .. } => {
             let (e, turns) = escalation_from_outcome(&out).expect("escalated");
             ledger.set_probe_status(&e.probe_name, RequirementStatus::Escalated);
             let _ = ledger.save(cfg.ledger_path());
-            Ok((format!("Executor ESCALATED ({} {}/{}) at turn {turns}", e.kind, e.probe_name, e.request_id), Some(SavedEscalation::from_pending(e))))
+            (format!("Executor ESCALATED ({} {}/{}) at turn {turns}", e.kind, e.probe_name, e.request_id), Some(SavedEscalation::from_pending(e)), turns, 0)
         }
-        ExecutorOutcome::MaxTurnsReached { turns } => Ok((format!("Executor reached max_turns={turns}"), None)),
-    }
+        ExecutorOutcome::MaxTurnsReached { turns } => (format!("Executor reached max_turns={turns}"), None, turns, 0),
+    };
+    let tel = crate::report::RunTelemetrySnapshot { turns, wall_ms: started.elapsed().as_millis() as u64, self_prunes: prunes, model: cfg.executor_model.clone(), ..Default::default() };
+    let _ = crate::report::finalize_run_walkthrough(cfg, task.to_string(), out_text.clone(), out_esc.is_some(), false, &specs_for_report, judge_for_report, tel).await;
+    Ok((out_text, out_esc))
 }
