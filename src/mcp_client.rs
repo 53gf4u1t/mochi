@@ -136,10 +136,10 @@ impl McpManager {
     }
     pub async fn call_tool_typed(&self, server: &str, tool: &str, args: Value, role: AgentRole) -> (bool, String) {
         if let Err(e) = self.check_enabled(server, role) { return (false, e); }
-        if role == AgentRole::FactAgent {
+        if role == AgentRole::Hardener {
             let cached = self.cache.lock().await.servers.get(server).cloned();
             let entry = match cached { Some(c) => Some(c), None => self.probe_server(server).await.ok() };
-            if !entry.as_ref().and_then(|c| c.tools.iter().find(|t| t.name == tool)).is_some_and(is_tool_read_only) { return (false, format!("Error: FactAgent is read-only and cannot invoke mutating MCP tool '{server}/{tool}'.")); }
+            if !entry.as_ref().and_then(|c| c.tools.iter().find(|t| t.name == tool)).is_some_and(is_tool_read_only) { return (false, format!("Error: Hardener is read-only and cannot invoke mutating MCP tool '{server}/{tool}'.")); }
         }
         let peer = match self.get_or_connect_peer(server).await { Ok(p) => p, Err(e) => return (false, e) };
         let mut params = CallToolRequestParams::new(tool.to_string());
@@ -168,7 +168,7 @@ impl McpManager {
         let (cache, mut lines) = (self.cache.lock().await, Vec::new());
         for s in self.servers.values().filter(|s| s.trusted && self.store.is_enabled_for(ExtensionKind::Mcp, &s.name, role)) {
             if let Some(c) = cache.servers.get(&s.name) {
-                let tools: Vec<String> = c.tools.iter().filter(|t| role != AgentRole::FactAgent || is_tool_read_only(t)).take(12).map(|t| format!("{} ({})", t.name, t.description.chars().take(60).collect::<String>())).collect();
+                let tools: Vec<String> = c.tools.iter().filter(|t| role != AgentRole::Hardener || is_tool_read_only(t)).take(12).map(|t| format!("{} ({})", t.name, t.description.chars().take(60).collect::<String>())).collect();
                 let res = if c.resources.is_empty() { String::new() } else { format!(" | resources: {}", c.resources.iter().take(6).map(|r| r.uri.as_str()).collect::<Vec<_>>().join(", ")) };
                 if !tools.is_empty() || !res.is_empty() { lines.push(format!("- `{}`: tools [{}]{res}", s.name, tools.join(", "))); }
             } else { lines.push(format!("- `{}`: (schema uncached; run `mochi mcp call` directly)", s.name)); }

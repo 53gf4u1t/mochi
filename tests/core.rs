@@ -5,19 +5,17 @@ use async_trait::async_trait;
 use common::BasisEmbedder;
 use opentui::input::{KeyCode, Modifiers as KeyModifiers};
 use mochi::cache::{CacheEntry, CacheKeyInput, SpecCache, canonicalize_json, compute_hash, normalize_spec_code, now_unix_secs};
-use mochi::circuit::{Appeal, AppealResolution, CircuitBreaker, CircuitState, SpecifierAdjudicator};
 use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision, decide_verdict, extract_image_urls, parse_clone_verdict};
-use mochi::clone_data::{dataset_breakdown, record_contradiction_resolution, record_escalation_verdict, record_qa_turn_with_media};
-use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_COMPANION_MODEL, DeciderKind, MochiConfig, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
+use mochi::clone_data::{dataset_breakdown, record_escalation_verdict, record_qa_turn_with_media};
+use mochi::config::{DEFAULT_CLONE_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_SPECIFIER_MODEL, DeciderKind, MochiConfig, ModelRole, UserSettings, load_persona, mask_api_key, save_persona, validate_model_id};
 use mochi::embedder::Embedder;
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
 use mochi::llm::{LlmClient, MockLlmClient, ModelCaps, ProviderClient, ResourceMeter, ResponseItem, ResponseRequest};
-use mochi::companion::{ClarifyingQuestion, Companion, UserAnswer};
-use mochi::prompts::{executor_system_prompt, extract_json_value, companion_system_prompt, strip_think_tags};
+use mochi::prompts::{executor_system_prompt, extract_json_value, hardener_system_prompt, specifier_system_prompt, strip_think_tags, system_enhancer_system_prompt, web_research_system_prompt};
 use mochi::rag::RagStore;
 use mochi::sandbox::SandboxPolicy;
 use mochi::shell::{run_bash_sandboxed, run_bash_sandboxed_ms, snapshot_probe_hashes, truncate_head_tail};
-use mochi::probe_hub::ProbeHub;
+use mochi::specifier::{ClarifyingQuestion, Specifier, UserAnswer, hydrate_specifier_chat};
 use mochi::transcript::Transcript;
 use mochi::tui_state::{ActiveView, AppState, ChatFocus, UiCommand};
 use std::fs;
@@ -26,7 +24,7 @@ use tempfile::tempdir;
 
 #[test]
 fn config_allows_any_openrouter_model_and_rejects_empty() {
-    assert!(validate_model_id(DEFAULT_COMPANION_MODEL).is_ok());
+    assert!(validate_model_id(DEFAULT_SPECIFIER_MODEL).is_ok());
     assert!(validate_model_id("anthropic/claude-sonnet-4").is_ok());
     assert!(validate_model_id("openai/gpt-4.1").is_ok());
     assert!(validate_model_id("qwen/qwen3-coder").is_ok());
@@ -35,13 +33,22 @@ fn config_allows_any_openrouter_model_and_rejects_empty() {
     assert!(validate_model_id("bad model with spaces").is_err());
 
     let s = UserSettings {
-        companion_model: "anthropic/claude-sonnet-4".into(),
-        specifier_model: "openai/gpt-4.1".into(),
+        specifier_model: "anthropic/claude-sonnet-4".into(),
+        hardener_model: "openai/gpt-4.1".into(),
         executor_model: "qwen/qwen3-coder".into(),
         ..UserSettings::default()
     };
-    assert_eq!(s.circuit_breaker_threshold, 5);
+    assert_eq!(ModelRole::ALL.len(), 5);
+    assert_eq!(s.model_for_role(ModelRole::Hardener), "openai/gpt-4.1");
     assert!(s.validate().is_ok());
+
+    let fallback = UserSettings {
+        specifier_model: "anthropic/claude-sonnet-4".into(),
+        hardener_model: String::new(),
+        ..UserSettings::default()
+    };
+    assert_eq!(fallback.effective_hardener_model(), "anthropic/claude-sonnet-4");
+    assert!(fallback.validate().is_ok());
 }
 
 #[test]
@@ -50,6 +57,8 @@ fn config_global_user_store_and_workspace_isolation() -> Result<()> {
     let mut cfg = MochiConfig::for_workspace(ws.path());
     assert_eq!(cfg.rag_db_path(), ws.path().join(".mochi/rag.db"));
     assert_eq!(cfg.rag_index_path(), ws.path().join(".mochi/rag.usearch"));
+    assert_eq!(cfg.specifier_transcript_path(), ws.path().join(".mochi/specifier.jsonl"));
+    assert_eq!(cfg.hardener_transcript_path("api-check"), ws.path().join(".mochi/subconversations/hardeners/api-check.jsonl"));
 
     cfg = cfg.with_global_user_store();
     assert!(cfg.rag_db_path().ends_with("rag.db"));
@@ -216,7 +225,7 @@ fn transcript_short_handles_reload_and_lossless_fallback_compaction() -> Result<
         )?;
     }
     assert!(fallback.emergency_compact(512, 0.5)?);
-    let digest = fallback.input_items().iter().find(|it| it.text().contains("Event: Compaction Digest")).expect("auto-cut digest present").text();
+    let digest = fallback.input_items().iter().find(|it| it.text().contains("[From: System | compacted]")).expect("auto-cut digest present").text();
     assert!(digest.contains("cat /app/vllm/file_0.py"), "fallback digest must preserve bash command arguments: {digest}");
     assert!(digest.contains("class Parser0"), "fallback digest must skip SPDX noise and keep meaningful output: {digest}");
     assert!(!digest.contains("SPDX-License-Identifier"), "fallback digest should skip SPDX boilerplate: {digest}");
@@ -225,18 +234,19 @@ fn transcript_short_handles_reload_and_lossless_fallback_compaction() -> Result<
 
 #[test]
 fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
-    use mochi::prompts::*;
-    use mochi::research::research_tools;
+    use mochi::scheduler::schedule_tool_def;
     use mochi::skills::format_skills_index_cli;
     use mochi::tools::*;
     use mochi::web_research::{parent_web_research_tools, worker_web_tools};
+    use std::collections::HashSet;
 
     let prompts = vec![
-        companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl")),
-        companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl")),
-        specifier_system_prompt("", "/ws", "p", "/probes/p", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
-        exploiter_system_prompt("/ws", "p", "/probes/p", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
-        executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, Some("/full.jsonl")),
+        specifier_system_prompt("", "/ws", "/probes", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl")),
+        specifier_system_prompt("", "/ws", "/probes", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl")),
+        hardener_system_prompt("/ws", "/probes", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl")),
+        executor_system_prompt("", "p", "[]", "/cs", "/ps", "/ca", "/ext", "/eph", true, Some("/full.jsonl")),
+        web_research_system_prompt(),
+        system_enhancer_system_prompt("", "/ws", "/ext", "/eph", true, Some("/full.jsonl")),
         format_skills_index_cli().to_string(),
     ];
     let banned_jargon = ["KV-cache GC", "SpecCache", "B-work", "Decision Gate", "Decision Model", "ProbeRunner", "Available Skills", "FTS5"];
@@ -246,32 +256,86 @@ fn prompts_and_tool_schemas_are_jargon_free_and_complete() {
         }
     }
 
-    let mut all_tools = Vec::new();
-    all_tools.extend(companion_tools(false, true));
-    all_tools.extend(specifier_tools());
-    all_tools.extend(specifier_adjudicate_tools());
-    all_tools.extend(executor_tools());
-    all_tools.extend(exploiter_tools());
-    all_tools.extend(system_enhancer_tools(true));
-    all_tools.extend(research_tools());
-    all_tools.extend(parent_web_research_tools(true));
-    all_tools.extend(parent_web_research_tools(false));
-    all_tools.extend(worker_web_tools());
+    let spec_interactive = specifier_tools(false, true);
+    let spec_headless = specifier_tools(true, false);
+    assert!(spec_interactive.iter().any(|t| t.name == "ask_question"));
+    assert!(!spec_headless.iter().any(|t| t.name == "ask_question" || t.name == "web_research"));
+    assert!(!executor_tools(false).iter().any(|t| t.name == "web_research"));
+
+    let mut agent_tools = Vec::new();
+    agent_tools.extend(spec_interactive);
+    agent_tools.extend(hardener_tools());
+    agent_tools.extend(executor_tools(true));
+    agent_tools.extend(system_enhancer_tools(true));
+    agent_tools.extend(worker_web_tools());
+
+    let unique_agent_names: HashSet<&str> = agent_tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(unique_agent_names.len(), 16, "expected 16 unique agent tools across the 5 agents, got {unique_agent_names:?}");
+
+    let mut all_tools = agent_tools;
+    all_tools.extend(verdict_decider_tools());
+    all_tools.extend(parent_web_research_tools());
+    all_tools.push(schedule_tool_def());
 
     for tool in &all_tools {
+        assert!(!tool.description.trim().is_empty(), "tool `{}` must have a non-empty description", tool.name);
         for jargon in banned_jargon {
             assert!(!tool.description.contains(jargon), "found banned jargon `{jargon}` in tool `{}`", tool.name);
         }
-        if let Some(props) = tool.parameters.get("properties").and_then(|v| v.as_object()) {
-            for (k, v) in props {
-                let desc = v.get("description").and_then(|d| d.as_str()).unwrap_or("");
-                assert!(!desc.trim().is_empty(), "tool `{}` property `{k}` must have a description", tool.name);
+        assert_eq!(tool.parameters.get("type").and_then(|v| v.as_str()), Some("object"), "tool `{}` must use object schema", tool.name);
+        assert!(tool.parameters.get("additionalProperties").is_none(), "strict=false tool `{}` should omit redundant additionalProperties", tool.name);
+        let props = tool.parameters.get("properties").and_then(|v| v.as_object()).expect("tool schema properties object");
+        assert!(!props.contains_key("reason"), "tool `{}` must NOT carry a `reason` property", tool.name);
+        if let Some(req) = tool.parameters.get("required").and_then(|v| v.as_array()) {
+            for r in req {
+                let key = r.as_str().expect("required entry string");
+                assert!(props.contains_key(key), "tool `{}` required key `{key}` missing from properties", tool.name);
+            }
+        }
+        for (k, v) in props {
+            if let Some(desc) = v.get("description").and_then(|d| d.as_str()) {
                 for jargon in banned_jargon {
                     assert!(!desc.contains(jargon), "found banned jargon `{jargon}` in tool `{}` prop `{k}`", tool.name);
                 }
             }
         }
     }
+
+    // Measure exact wire-serialized static overhead (realistic macOS paths) and enforce permanent leanness guards.
+    let (ws, pr, cs, ps, ca, ex, ep) = (
+        "/Users/dev/workspace/app",
+        "/Users/dev/.local/share/mochi/projects/app/convs/c1/probes",
+        "/Users/dev/.local/share/mochi/projects/app/convs/c1/scratch",
+        "/Users/dev/.local/share/mochi/projects/app/scratch",
+        "/Users/dev/.local/share/mochi/projects/app/convs/c1/assets",
+        "/Users/dev/.local/share/mochi/extensions",
+        "/Users/dev/.local/share/mochi/projects/app/convs/c1/ephemeral",
+    );
+    let rows: [(&str, String, Vec<mochi::openai_types::ToolDefinition>); 6] = [
+        ("Specifier (interactive)", specifier_system_prompt("", ws, pr, cs, ps, ca, ex, ep, true, false, None), specifier_tools(false, true)),
+        ("Specifier (headless)", specifier_system_prompt("", ws, pr, cs, ps, ca, ex, ep, true, true, None), specifier_tools(true, true)),
+        ("Hardener", hardener_system_prompt(ws, pr, cs, ps, ex, ep, None), hardener_tools()),
+        ("Executor", executor_system_prompt("", "api", "[]", cs, ps, ca, ex, ep, true, None), executor_tools(true)),
+        ("SystemEnhancer", system_enhancer_system_prompt("", ws, ex, ep, true, None), system_enhancer_tools(true)),
+        ("WebResearchAgent", web_research_system_prompt(), worker_web_tools()),
+    ];
+    for (label, prompt, tools) in &rows {
+        let p_b = prompt.len();
+        let t_b = serde_json::to_string(tools).unwrap().len();
+        let tot = p_b + t_b;
+        eprintln!("OVERHEAD|{label}|prompt={p_b}|tools_cnt={}|tools={t_b}|total={tot}|est_tok={}", tools.len(), tot.div_ceil(4));
+    }
+    let sched_b = serde_json::to_string(&schedule_tool_def()).unwrap().len();
+    let web_b = serde_json::to_string(&parent_web_research_tools()).unwrap().len();
+    eprintln!("TOOL_BYTES|schedule={sched_b} (~{} tok)|web_research={web_b} (~{} tok)", sched_b.div_ceil(4), web_b.div_ceil(4));
+    assert!(sched_b <= 620, "schedule tool exceeded 620 bytes: {sched_b}");
+    assert!(web_b <= 400, "web_research tool exceeded 400 bytes: {web_b}");
+    let spec_int_tot = rows[0].1.len() + serde_json::to_string(&rows[0].2).unwrap().len();
+    assert!(spec_int_tot <= 5_800, "Specifier (interactive) static overhead exceeded 5,800 B: {spec_int_tot}");
+    let exec_tot = rows[3].1.len() + serde_json::to_string(&rows[3].2).unwrap().len();
+    assert!(exec_tot <= 3_100, "Executor static overhead exceeded 3,100 B: {exec_tot}");
+    let hard_tot = rows[2].1.len() + serde_json::to_string(&rows[2].2).unwrap().len();
+    assert!(hard_tot <= 1_800, "Hardener static overhead exceeded 1,800 B: {hard_tot}");
 }
 
 #[test]
@@ -324,10 +388,16 @@ fn prompts_strip_think_and_format_contracts() -> Result<()> {
     assert_eq!(strip_think_tags("a<think>b</think>c"), "ac");
     let v = extract_json_value("<think>hmm</think>\n```json\n[1,2]\n```")?;
     assert_eq!(v.as_array().map(|a| a.len()), Some(2));
-    let orch_p = companion_system_prompt("Linear", ".", ".mochi/cs", ".mochi/ps", ".mochi/ca", ".mochi/ext", ".mochi/eph", true, false, Some(".mochi/comp_full.jsonl"));
-    assert!(orch_p.contains("trade-offs") && orch_p.contains("Funnel") && orch_p.contains("Laddering") && orch_p.contains("Saturation"));
-    let exec_p = executor_system_prompt("Linear", "[]", ".mochi/sp", ".mochi/csp", ".mochi/a", ".mochi/ext", ".mochi/eph", true, 5, Some(".mochi/exec_full.jsonl"));
-    assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("Read-only Probe contracts") && exec_p.contains("mochi probe run") && exec_p.contains("5 consecutive failures"));
+    let spec_p = specifier_system_prompt("Linear", ".", ".mochi/probes", ".mochi/cs", ".mochi/ps", ".mochi/ca", ".mochi/ext", ".mochi/eph", true, false, Some(".mochi/spec_full.jsonl"));
+    assert!(spec_p.contains("trade-offs") && spec_p.contains("publish_probe") && spec_p.contains("message_hardener") && spec_p.contains(".mochi/spec_full.jsonl") && spec_p.contains("Linear"));
+    let hard_p = hardener_system_prompt(".", ".mochi/probes", ".mochi/cs", ".mochi/ps", ".mochi/ext", ".mochi/eph", Some(".mochi/hard_full.jsonl"));
+    assert!(hard_p.contains("Probe pass == Task pass") && hard_p.contains("False accept") && hard_p.contains("False reject") && hard_p.contains(".mochi/hard_full.jsonl"));
+    let exec_p = executor_system_prompt("Linear", "api", "[]", ".mochi/cs", ".mochi/ps", ".mochi/a", ".mochi/ext", ".mochi/eph", true, Some(".mochi/exec_full.jsonl"));
+    assert!(exec_p.contains(".mochi/exec_full.jsonl") && exec_p.contains("Probe contract:") && exec_p.contains("mochi probe run") && exec_p.contains("update_steps"));
+    let web_p = web_research_system_prompt();
+    assert!(web_p.contains("web_search") && web_p.contains("web_fetch") && web_p.contains("ASD-STE100"));
+    let enh_p = system_enhancer_system_prompt("Linear", ".", ".mochi/ext", ".mochi/eph", true, Some(".mochi/enh_full.jsonl"));
+    assert!(enh_p.contains("mochi_agents") && enh_p.contains("specifier") && enh_p.contains("hardener") && enh_p.contains("executor") && enh_p.contains(".mochi/enh_full.jsonl"));
     Ok(())
 }
 
@@ -341,42 +411,69 @@ impl CloneBackend for RecordingClone {
 }
 
 #[tokio::test]
-async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Result<()> {
+async fn specifier_clone_personalization_history_ledger_and_tui_card() -> Result<()> {
     let dir = tempdir()?;
-    let cfg = MochiConfig::for_workspace(dir.path());
+    let mut cfg = MochiConfig::for_workspace(dir.path());
+    cfg.web_research_enabled = true;
     let llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?","reason":"clarify specific clutter pain points before planning"}"#),
-        ResponseItem::function_call("call_1", "ask_question", r#"{"question":"I remember you dislike heavy Notion sidebars—should this stay a single clean screen like Linear, or allow collapsible views?","options":["Single clean screen","Collapsible sidebar"],"multi_select":false,"note_prompt":"Why does this layout feel better to you?","reason":"confirm layout structure preference with user"}"#),
-        ResponseItem::function_call("call_2", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?","reason":"clarify missed-day visual treatment"}"#),
+        ResponseItem::function_call("call_0", "ask_question", r#"{"question":"What parts of Notion feel cluttered for your workflow?","options":["Nested databases","Sidebars"],"multi_select":true,"note_prompt":"Why does Notion slow you down?"}"#),
+        ResponseItem::function_call("call_1", "ask_question", r#"{"question":"How should missed days feel visually?","options":["Subtle gray dot","Rolling consistency %"],"multi_select":false,"note_prompt":"Why does that feel better to you?"}"#),
     ]));
     let clone = Arc::new(RecordingClone { seen_prompts: Mutex::new(Vec::new()) });
-    let mut orch = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, Some(clone.clone()));
+    let mut spec = Specifier::new(cfg.clone(), UserSettings::default(), Arc::clone(&llm) as Arc<dyn LlmClient>)?
+        .with_clone(clone.clone());
 
-    let q = orch.handle_user_message("Clean and minimal, not like Notion", None, None).await?.question.expect("expected question");
-    assert!(q.question.contains("Linear"));
+    let q = spec.run_user_message("Clean and minimal, not like Notion", &[]).await?.question.expect("expected question");
+    assert!(q.question.contains("Notion"));
     assert!(q.note_prompt.contains("Why"));
     assert!(q.clone_prediction.as_deref().unwrap().contains("Linear"));
-    assert_eq!(orch.ask_call_index(), 2);
-    // Single-thread Responses API history: [user_msg, function_call(call_0), function_call_output(call_0:clone), function_call(call_1)]
-    assert_eq!(orch.history().len(), 4);
-    assert!(matches!(&orch.history()[1], ResponseItem::FunctionCall { call_id, name, .. } if call_id == "call_0" && name == "ask_question"));
-    assert!(matches!(&orch.history()[2], ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "call_0"));
-    assert!(!cfg.ledger_path().exists(), "Companion must NEVER write ledger.json");
-    // Verify Call #2 continues Call #1's exact KV-cache-hot prefix + native Responses function_call_output + sticky session_id!
+    // Single-thread Responses API history: [developer_sys, user_msg, function_call(call_0)]
+    assert_eq!(spec.history().len(), 3);
+    assert!(matches!(&spec.history()[2], ResponseItem::FunctionCall { call_id, name, .. } if call_id == "call_0" && name == "ask_question"));
+    assert!(!cfg.ledger_path().exists(), "Specifier must not write ledger.json before Probes are published");
+
+    // Verify Clone received the drafted question WITH numbered options (1:1 SFT match)!
     {
-        let calls: Vec<_> = llm.recorded_calls().into_iter().filter(|c| !c.session_id.as_deref().unwrap_or("").contains("intent_tracker")).collect();
+        let seen = clone.seen_prompts.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("What parts of Notion feel cluttered"));
+        assert!(seen[0].contains("[1] Nested databases"));
+        assert!(seen[0].contains("[2] Sidebars"));
+    }
+
+    let mut store = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
+    let ans = UserAnswer {
+        selected: vec!["Sidebars".into()],
+        custom: None,
+        note: Some("Fits my 1-screen focus without switching panes".into()),
+    };
+    let summary = spec.ingest_user_answer(
+        &q, &ans,
+        Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
+    ).await?;
+    assert!(!cfg.ledger_path().exists(), "Ledger is reconciled when Probes are published");
+    assert_eq!(store.count()?, 1);
+    assert_eq!(summary.turn_no, 1);
+    assert_eq!(summary.note.as_deref(), Some("Fits my 1-screen focus without switching panes"));
+    assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
+
+    // Reloading Specifier from disk & continuing preserves exact KV-cache prefix + sticky session_id!
+    let mut spec_reloaded = Specifier::new(cfg.clone(), UserSettings::default(), Arc::clone(&llm) as Arc<dyn LlmClient>)?;
+    assert_eq!(spec_reloaded.history().len(), 4);
+    let q2 = spec_reloaded.continue_after_answer(None).await?.question.expect("expected follow-up question");
+    assert!(q2.question.contains("missed days"));
+    assert_eq!(spec_reloaded.history().len(), 5);
+
+    {
+        let calls = llm.recorded_calls();
         assert_eq!(calls.len(), 2);
         let tnames: Vec<&str> = calls[0].tools.iter().map(|t| t.name.as_str()).collect();
-        assert!(tnames.contains(&"ask_question"));
-        assert!(tnames.contains(&"ask_project_fact"));
-        assert!(tnames.contains(&"commit_probe_plan"));
-        assert!(tnames.contains(&"dispatch_direct_executor"));
-        assert!(tnames.contains(&"bash"));
-        assert!(tnames.contains(&"mark_prunable"));
-        assert!(tnames.contains(&"manage_extension"));
-        assert!(tnames.contains(&"schedule"));
-        assert!(!tnames.contains(&"forward_to_specifier"), "forward_to_specifier must be eradicated");
-        assert!(calls[0].tools.iter().all(|t| t.strict == mochi::openai_types::schema_is_openai_strict(&t.parameters)));
+        for expected in ["plan", "bash", "mark_prunable", "ask_question", "message_hardener", "publish_probe", "remove_probe", "message_executor", "check_status", "manage_extension", "schedule", "web_research"] {
+            assert!(tnames.contains(&expected), "missing specifier tool `{expected}` in {tnames:?}");
+        }
+        for deleted in ["ask_project_fact", "commit_probe_plan", "dispatch_direct_executor", "forward_to_specifier"] {
+            assert!(!tnames.contains(&deleted), "deleted tool `{deleted}` must not exist in specifier tools");
+        }
         assert_eq!(calls[0].tools.len(), calls[1].tools.len());
         assert!(calls[0].instructions.is_some());
         assert_eq!(calls[0].instructions, calls[1].instructions);
@@ -388,37 +485,21 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
         for (a, b) in req1.iter().zip(req2.iter()) {
             assert_eq!(a, b, "Call #2 must preserve Call #1's exact Responses KV prefix");
         }
-        assert!(matches!(req2.last().unwrap(), ResponseItem::FunctionCallOutput { call_id, output } if call_id == "call_0" && output.contains("[AskQuestion#0]: ")));
-    }
-    // Step 2: verify Clone received the DRAFTED direct question WITH numbered options (1:1 SFT match)!
-    {
-        let seen = clone.seen_prompts.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert!(seen[0].contains("What parts of Notion feel cluttered"));
-        assert!(seen[0].contains("[1] Nested databases"));
-        assert!(seen[0].contains("[2] Sidebars"));
+        assert!(matches!(req2.last().unwrap(), ResponseItem::FunctionCallOutput { call_id, output } if call_id == "call_0" && output.contains("[From: User | answer]") && output.contains("Sidebars")));
     }
 
-    let mut store = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
-    let ans = UserAnswer::from_choice("Single clean screen", Some("Fits my 1-screen focus without switching panes".into()));
-    let summary = orch.ingest_user_answer(
-        &q, &ans,
-        Some((&mut store, &BasisEmbedder)), Some(&cfg.training_jsonl_path()), "habit-tracker", "chat-1",
+    // Hydrating specifier.jsonl recovers visible bubbles + the still-unanswered q2!
+    let (visible, pending_q) = hydrate_specifier_chat(&cfg.specifier_transcript_path());
+    assert!(visible.iter().any(|(is_user, txt, _)| *is_user && txt.contains("Clean and minimal")));
+    assert!(visible.iter().any(|(is_user, txt, _)| *is_user && txt.contains("Sidebars") && txt.contains("[Note: Fits my 1-screen focus")));
+    assert_eq!(pending_q.expect("unanswered q2 recovered").question, q2.question);
+
+    let s2 = spec_reloaded.ingest_user_answer(
+        &q2,
+        &UserAnswer { selected: vec!["Subtle gray dot".into()], custom: None, note: None },
+        None, None, "habit-tracker", "chat-1",
     ).await?;
-    assert!(!cfg.ledger_path().exists(), "Ledger is reconciled when Probes are committed");
-    assert_eq!(store.count()?, 1);
-    assert_eq!(summary.turn_no, 1);
-    assert_eq!(summary.note.as_deref(), Some("Fits my 1-screen focus without switching panes"));
-    assert_eq!(DEFAULT_CLONE_MODEL, "mlx-community/Qwen3.5-2B-OptiQ-4bit");
-
-    // Reloading Companion & calling draft_next_question does NOT duplicate user history & preserves turn count
-    let mut orch_reloaded = Companion::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
-    assert_eq!(orch_reloaded.history().len(), 5);
-    let q2 = orch_reloaded.draft_next_question().await?;
-    assert!(q2.question.contains("missed days"));
-    assert_eq!(orch_reloaded.history().len(), 6);
-    let s2 = orch_reloaded.ingest_user_answer(&q2, &UserAnswer::from_choice("Subtle gray dot", None), None, None, "habit-tracker", "chat-1").await?;
-    assert_eq!(s2.turn_no, 2);
+    assert_eq!(s2.turn_no, 1);
 
     // Dynamic context budget uses OpenRouter model context * ratio, or explicit override
     let mut budget_cfg = cfg.clone();
@@ -467,11 +548,11 @@ async fn companion_two_step_clone_personalization_and_multi_turn_history() -> Re
     assert!(bad_errs.iter().any(|e| e.contains("@stake must be an integer 1..=10")));
     assert!(bad_errs.iter().any(|e| e.contains("missing required '@summary'")));
 
-    // TUI Inline Question Card Tab Note Box focus & typing (Codex pattern: Note lives inside Question Card)
+    // TUI Inline Question Card Tab Note Box focus & typing (Note lives inside Question Card)
     let mut ui = AppState::from_config(&cfg, &UserSettings::default(), dir.path().join("cfg.json"));
     ui.wizard.active = false;
     assert_eq!(ui.chat_focus, mochi::tui_state::ChatFocus::Composer);
-    ui.apply_update(mochi::tui_state::UiUpdate::QuestionReady(mochi::companion::ClarifyingQuestion {
+    ui.apply_update(mochi::tui_state::UiUpdate::QuestionReady(ClarifyingQuestion {
         question: "Typography preference?".into(),
         options: vec!["Crisp sans".into(), "Monospace".into()],
         multi_select: false,
@@ -497,17 +578,13 @@ fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -
         "Single screen", "Sidebars distract me while checking off daily tasks", &[])?;
     record_escalation_verdict(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "judge",
         "Linear-style zero clutter check", true, "Clean hierarchy with zero extra badges")?;
-    record_contradiction_resolution(Some((&mut store, &BasisEmbedder)), &jsonl, "habit-tracker", "appeal",
-        "Auth wall vs offline CLI", "Probe expected login token while ledger requires offline first",
-        "Drop auth wall", "Local single-user CLI has zero reason for login")?;
 
     let bd = dataset_breakdown(&jsonl)?;
-    assert_eq!(bd.total, 3);
-    assert_eq!(bd.companion_qa, 1);
+    assert_eq!(bd.total, 2);
+    assert_eq!(bd.specifier_qa, 1);
     assert_eq!(bd.escalation_verdict, 1);
-    assert_eq!(bd.contradiction_resolution, 1);
-    assert_eq!(bd.with_causal_think, 3);
-    assert_eq!(store.count()?, 3);
+    assert_eq!(bd.with_causal_think, 2);
+    assert_eq!(store.count()?, 2);
 
     let raw = fs::read_to_string(&jsonl)?;
     let first_line: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap())?;
@@ -523,7 +600,7 @@ fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -
     assert!(out.status.success(), "train_clone.py --dry-run failed: {}", String::from_utf8_lossy(&out.stderr));
     let dry_json = String::from_utf8_lossy(&out.stdout);
     assert!(dry_json.contains("mlx-community/Qwen3.5-2B-OptiQ-4bit"));
-    assert!(dry_json.contains("\"with_causal_think\": 3"));
+    assert!(dry_json.contains("\"with_causal_think\": 2"));
     let helper_check = std::process::Command::new("python3")
         .env("HTTPS_PROXY", "http://127.0.0.1:8080")
         .args(["-c", "import sys; sys.path.insert(0, 'clone'); import train_clone as tc; \
@@ -538,76 +615,101 @@ fn causal_chain_clone_data_covers_all_three_sources_and_passes_train_dry_run() -
 }
 
 #[tokio::test]
-async fn specifier_adjudicates_and_circuit_breaker_trips() -> Result<()> {
-    struct NoopAdj;
-    #[async_trait]
-    impl SpecifierAdjudicator for NoopAdj {
-        async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
-    }
-    let mut cb = CircuitBreaker::new(5);
-    for expected in 1..=4 {
-        assert!(matches!(cb.record_outcome("p", "r", false, "err"), CircuitState::Closed { streak } if streak == expected));
-    }
-    assert!(matches!(cb.record_outcome("p", "r", false, "e5"), CircuitState::Tripped { streak: 5, .. }));
-    let rejected = cb.adjudicate_appeal(&Appeal {
-        probe_name: "p".into(), request_id: "r".into(), is_executor_fault: true,
-        flaw_description: "bug".into(), tried_and_failed: vec!["x".into()],
-        commands_run: vec![], observed_evidence: String::new(),
-        logical_proof: "valid proof text".into(), requested_resolution: String::new(),
-    }, &NoopAdj).await?;
-    assert!(matches!(rejected, AppealResolution::RejectedExecutorFault { .. }));
+async fn hardener_session_plan_gate_steps_breaker_and_envelope_framing() -> Result<()> {
+    use mochi::agent_runtime::{BreakerAction, PlanGate, RejectedCallBreaker, StepChecklist, StepItem, StepStatus};
+    use mochi::envelope::{Sender, format_executor_message, format_message, format_user_message, parse_envelope};
+    use mochi::hardener::HardenerSession;
+    use mochi::session::SessionStore;
 
-    // Stateful SpecifierSession actually edits probes/p/{probe.rs,public/r1.json} on disk via bash, compiles & validates it!
-    let dir = tempdir()?;
-    let cfg = MochiConfig::for_workspace(dir.path());
-    let probes_dir = cfg.probes_dir();
-    fs::create_dir_all(&probes_dir)?;
-    let fixed_src = r####"//! @id: p-fixed
-//! @summary: Fixed probe after valid Executor appeal
-//! @rationale: Specifier fixed faulty expectation on disk
-//! @context: Core adjudication test
-//! @stake: 6
-use std::io::Read;
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--describe") {
-        println!("{}", r#"{"name":"p","spec_code":"observed contains ok:true"}"#);
-    } else if args.get(1).map(String::as_str) == Some("--check") {
-        let mut s = String::new();
-        let _ = std::io::stdin().read_to_string(&mut s);
-        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
-        if obs.contains("\"ok\":true") { println!("ok"); } else { eprintln!("missing ok:true"); std::process::exit(1); }
-    }
-}
-"####;
-    let p_dir = probes_dir.join("p");
-    let edit_cmd = format!(
-        "mkdir -p {d}/public && cat <<'EOF' > {d}/probe.rs\n{fixed_src}EOF\ncat <<'EOF' > {d}/adapter\n#!/usr/bin/env python3\nimport json,sys,pathlib\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({{'id':r['id'],'ok':True,'output':{{}}}}),flush=True); break\n print(json.dumps({{'id':r['id'],'ok':True,'output':{{'ok':pathlib.Path('ready.txt').is_file()}}}}),flush=True)\nEOF\nchmod +x {d}/adapter\nprintf '%s' '{{\"action\":\"run\",\"payload\":{{}},\"expected\":{{\"ok\":true}}}}' > {d}/public/r1.json",
-        d = p_dir.display()
-    );
+    // 1. Minimal 1-line sender framing + round-trip parse (stripping trailing Freehand meter).
+    let u_msg = format_user_message("Ship the parser fix", 1_700_000_000_000, Some("[Turn 1/64 | Context 100/128,000 (auto-cut @ 96,000) | Cost $0.0000 | Time 0s]"));
+    let parsed_u = parse_envelope(&u_msg).expect("parse user envelope");
+    assert_eq!(parsed_u.from, "User");
+    assert!(parsed_u.time_utc.as_deref().is_some_and(|t| t.ends_with('Z')));
+    assert_eq!(parsed_u.body, "Ship the parser fix");
+
+    let e_msg = format_executor_message("api_check", "passed", Some("yes"), "All 4 cases passed.");
+    let parsed_e = parse_envelope(&e_msg).expect("parse executor envelope");
+    assert_eq!(parsed_e.from, "Executor");
+    assert_eq!(parsed_e.detail.as_deref(), Some("probe: api_check | status: passed | merged: yes"));
+    assert_eq!(parsed_e.body, "All 4 cases passed.");
+    assert!(parse_envelope("plain text without header").is_none());
+    assert!(format_message(Sender::Hardener, None, "Tighten private cases.", None).starts_with("[From: Hardener]\n"));
+
+    // 2. PlanGate blocks other tools before Turn-1 `plan`, writes markdown plan, and recovers from transcript.
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws)?;
+    let store = SessionStore::new(data);
+    let proj = store.ensure_project(&ws)?;
+    let conv = store.create_conversation(&proj.id, Some("Hardener Test"))?;
+    let mut cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
+    cfg.sandbox_enabled = false;
+
+    let mut gate = PlanGate::new("executor", &cfg.conv_scratchpad_dir(), "api_check");
+    assert!(!gate.is_submitted());
+    assert!(gate.check_tool_allowed("bash").is_some());
+    assert!(gate.check_tool_allowed("plan").is_none());
+    assert!(gate.check_tool_allowed("mark_prunable").is_none());
+    assert!(gate.check_tool_allowed("update_steps").is_none());
+    assert!(gate.check_tool_allowed("ask_question").is_none());
+    assert!(!gate.handle_plan_call(r#"{"plan":"   "}"#).0);
+    assert!(gate.handle_plan_call(r#"{"plan":"1. Read code\n2. Fix bug"}"#).0);
+    assert!(gate.is_submitted() && gate.check_tool_allowed("bash").is_none());
+    assert!(fs::read_to_string(gate.plan_path())?.contains("Read code"));
+
+    let mut tx = Transcript::new("SYS", None)?;
+    tx.push(ResponseItem::function_call("p1", "plan", r#"{"plan":"ok"}"#))?;
+    assert!(PlanGate::from_transcript("executor", &cfg.conv_scratchpad_dir(), "api_check", &tx).is_submitted());
+
+    // 3. StepChecklist & RejectedCallBreaker.
+    let cl = StepChecklist::new();
+    assert!(!cl.handle_tool_call("{bad json").0);
+    assert!(cl.handle_tool_call(r#"{"steps":[{"title":"Inspect","status":"done"},{"title":"Patch","status":"in_progress"}]}"#).0);
+    assert_eq!(cl.snapshot().len(), 2);
+    let compact = cl.format_compact();
+    assert!(compact.contains("● Inspect") && compact.contains("◐ Patch"), "got: {compact}");
+
+    let mut brk = RejectedCallBreaker::default();
+    assert_eq!(brk.record_rejected("done", r#"{"summary":"x"}"#), BreakerAction::None);
+    assert!(matches!(brk.record_rejected("done", r#"{"summary":"x"}"#), BreakerAction::InjectRedirect(_)));
+    for _ in 0..3 { let _ = brk.record_rejected("done", r#"{"summary":"x"}"#); }
+    assert!(matches!(brk.record_rejected("done", r#"{"summary":"x"}"#), BreakerAction::Abort(m) if m.contains("6 repeated")));
+    brk.record_progress();
+    assert_eq!(brk.record_rejected("done", r#"{"summary":"x"}"#), BreakerAction::None);
+
+    // 4. HardenerSession runs `update_steps` + `bash`, emits step updates, increments turns, and resets cleanly.
     let llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("sp_1", "bash", serde_json::json!({"command": edit_cmd, "timeout_sec": 10, "reason": "update probe on disk after valid appeal"}).to_string()),
-        ResponseItem::function_call("sp_2", "adjudicate_appeal", r#"{"resolution":"probe_fixed","explanation":"fixed on disk","question":null,"contradiction":null,"guidance":null,"smoke_observed":{"r1":{"ok":true}}}"#),
-        ResponseItem::function_call("sp_3", "adjudicate_appeal", r#"{"resolution":"reject_appeal","explanation":null,"question":null,"contradiction":null,"guidance":"Prove why count cannot be 1","smoke_observed":null}"#),
+        mochi::llm::MockReply::from(vec![
+            ResponseItem::function_call("st_1", "update_steps", r#"{"steps":[{"title":"Audit edge cases","status":"in_progress"}]}"#),
+            ResponseItem::function_call("sh_1", "bash", r#"{"command":"echo hardener-check","timeout_sec":5}"#),
+        ]),
+        mochi::llm::MockReply::from("Add a private boundary case for empty input."),
     ]));
-    let spec = ProbeHub::new().adjudicator(cfg, llm);
-    let appeal = Appeal {
-        probe_name: "p".into(), request_id: "r1".into(), is_executor_fault: false,
-        flaw_description: "wrong".into(), tried_and_failed: vec!["tried".into()],
-        commands_run: vec!["mochi probe run".into()], observed_evidence: "mismatch".into(),
-        logical_proof: "contradiction proven".into(), requested_resolution: "fix probe".into(),
+    type StepLog = Vec<(String, Vec<StepItem>)>;
+    let seen_steps: Arc<Mutex<StepLog>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_steps);
+    let step_cb = move |slug: &str, items: Vec<StepItem>| {
+        seen_clone.lock().unwrap().push((slug.to_string(), items));
     };
-    let res = spec.adjudicate(&appeal).await?;
-    match res {
-        AppealResolution::ProbeFixed { explanation, updated_probe } => {
-            assert_eq!(explanation, "fixed on disk");
-            let up = updated_probe.expect("compiled probe returned");
-            assert_eq!(up.name, "p");
-            assert!(up.probe_source_hash.is_some());
-        }
-        other => panic!("expected ProbeFixed, got {other:?}"),
+    let step_ref: mochi::hardener::HardenerStepsCb<'_> = &step_cb;
+    let mut hardener = HardenerSession::new(cfg.clone(), Arc::clone(&llm) as Arc<dyn LlmClient>, None);
+    let (slug, reply) = hardener.send("Review probe api-check", false, Some("api-check"), Some(step_ref)).await?;
+    assert_eq!(slug, "api-check");
+    assert!(reply.contains("private boundary case"));
+    assert_eq!(hardener.turns_since_publish(), 1);
+    assert_eq!(hardener.active_slug(), Some("api-check"));
+    {
+        let recorded = seen_steps.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "api-check");
+        assert_eq!(recorded[0].1[0].status, StepStatus::InProgress);
     }
-    assert!(matches!(spec.adjudicate(&appeal).await?, AppealResolution::RejectAppeal { guidance } if guidance.contains("Prove")));
+    hardener.reset();
+    assert_eq!(hardener.turns_since_publish(), 0);
+    assert!(hardener.active_slug().is_none());
+    assert!(hardener.checklist().snapshot().is_empty());
     Ok(())
 }
 
@@ -618,7 +720,7 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     fs::write(&probe_path, "{\"name\":\"ro\"}")?;
     let hashes = snapshot_probe_hashes(std::slice::from_ref(&probe_path))?;
     let pol = SandboxPolicy::disabled(dir.path());
-    let drv = mochi::freehand::FreehandDriver::new(dir.path(), 5, 10_000, 0.75, pol.clone(), None, Some(hashes));
+    let drv = mochi::agent_runtime::FreehandDriver::new(dir.path(), 5, 10_000, 0.75, pol.clone(), None, Some(hashes));
     assert!(drv.exec_bash_parallel(&[("echo ok".into(), 5)]).await.is_ok());
     assert!(drv.exec_bash_parallel(&[(format!("echo tampered > '{}'", probe_path.display()), 5)]).await.is_err());
 
@@ -669,7 +771,7 @@ async fn shell_timeout_probe_tamper_and_transcript_rollback() -> Result<()> {
     );
     let mut sub_tx = Transcript::new("SYS", Some(dir.path().join(".mochi/sub_prune.jsonl")))?;
     sub_tx.push(ResponseItem::user("req"))?;
-    sub_tx.push(ResponseItem::function_call("c_big", "bash", r#"{"command":"cat x","timeout_sec":5,"reason":"read x"}"#))?;
+    sub_tx.push(ResponseItem::function_call("c_big", "bash", r#"{"command":"cat x","timeout_sec":5}"#))?;
     sub_tx.push(ResponseItem::function_call_output("c_big", "z".repeat(10_000)))?;
     assert_eq!(sub_tx.mark_prunable("m_big", &["c_big".into()], Some("distilled".into())), 1);
     let mut meter = mochi::llm::ResourceMeter::new(64, 100_000);
@@ -847,7 +949,7 @@ async fn bash_preserves_normal_outputs_verbatim_and_keeps_oversized_strictly_inl
     assert!(res.stdout.contains("line-0200: payload-alpha-beta"), "middle lines must never be truncated for normal outputs");
     assert!(!res.stdout.contains("omitted") && !res.stdout.contains("truncated"));
 
-    // 2) Fast oversized ~90 KiB output (<=2s & >32 KiB) triggers Fast-Output Budget Guard strictly inline (zero spill files)!
+    // 2) Oversized ~90 KiB UTF-8 output (>64 KiB inline limit) truncates strictly inline (head+tail, zero spill files)!
     let big_file = dir.path().join("huge.txt");
     let mut big_body = String::new();
     for i in 0..1600 {
@@ -861,19 +963,10 @@ async fn bash_preserves_normal_outputs_verbatim_and_keeps_oversized_strictly_inl
     fs::write(&big_file, &big_body)?;
     let big_res = run_bash_sandboxed(dir.path(), "cat huge.txt", 5, 10, &pol, None).await?;
     assert_eq!(big_res.exit_code, Some(0));
-    assert!(big_res.withheld_budget, "fast >32 KiB output must engage Fast-Output Budget Guard");
-    assert!(big_res.stdout.is_empty(), "withheld fast dump must not flood stdout");
-    assert!(big_res.stderr.contains("Output withheld:") && big_res.stderr.contains("targeted filtering"), "must return inline filter nudge: {}", big_res.stderr);
+    assert!(big_res.stdout.contains("row-0000:"), "head preserved");
+    assert!(big_res.stdout.contains("row-1599:"), "tail preserved");
+    assert!(big_res.stdout.contains("omitted ") && big_res.stdout.contains("targeted filtering"), "must truncate strictly inline: {}", big_res.stdout);
     assert!(!scratch.join("cmd_outputs").exists(), "bash must NEVER create cmd_outputs spill files");
-
-    // 3) Slow oversized ~90 KiB output (>2s) bypasses Fast-Output Budget Guard and returns inline head+tail safely across UTF-8!
-    let slow_res = run_bash_sandboxed(dir.path(), "sleep 2.1 && cat huge.txt", 10, 15, &pol, None).await?;
-    assert_eq!(slow_res.exit_code, Some(0));
-    assert!(!slow_res.withheld_budget, "slow >2s command must NOT be withheld");
-    assert!(slow_res.stdout.contains("row-0000:"), "head preserved");
-    assert!(slow_res.stdout.contains("row-1599:"), "tail preserved");
-    assert!(slow_res.stdout.contains("omitted ") && slow_res.stdout.contains("targeted filtering"), "must truncate strictly inline: {}", slow_res.stdout);
-    assert!(!scratch.join("cmd_outputs").exists(), "slow bash must NEVER create cmd_outputs spill files");
     Ok(())
 }
 
@@ -884,28 +977,33 @@ async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -
     tx.push(ResponseItem::user("fix streaming bug"))?;
     tx.push(ResponseItem::function_call("c_read1", "bash", r#"{"command":"rg -n think","timeout_sec":5}"#))?;
     tx.push_tagged_tool_output("c_read1", &"a".repeat(12_000), None)?;
-    tx.push(ResponseItem::user("[WebResearch wr-1 done]:\nSummary of issues."))?;
+    tx.push(ResponseItem::user("[From: WebResearch | id: wr-1 | status: done]\nSummary of issues."))?;
 
     // 1. Invalid / empty / self call_ids are explicitly rejected in tool output.
     assert!(tx.apply_mark_prunable("m_empty", &[], None).starts_with("rejected:"));
     assert!(tx.apply_mark_prunable("m_bad", &["c999".into()], None).starts_with("rejected:"));
     assert!(tx.apply_mark_prunable("m_self", &["m_self".into()], None).starts_with("rejected:"));
 
-    // 2. Mixed valid + unknown marks the valid one and explicitly reports the rejected ID.
+    // 2. Mixed valid + unknown marks the valid one and reports the rejected ID via preview.
+    let (valid_ids, already_ids, rejected_ids) = tx.preview_mark_prunable("m_tail", &["c1".into(), "c999".into()]);
+    assert_eq!(valid_ids, vec!["c_read1".to_string()]);
+    assert!(already_ids.is_empty());
+    assert_eq!(rejected_ids, vec!["c999".to_string()]);
     tx.push(ResponseItem::function_call(
         "m_tail",
         "mark_prunable",
         r#"{"call_ids":["c1","c999"],"note":"parser entry at L42"}"#,
     ))?;
     let ack = tx.apply_mark_prunable("m_tail", &["c1".into(), "c999".into()], Some("parser entry at L42".into()));
-    assert!(ack.contains("ok (1 marked, 1 pending") && ack.contains("rejected unknown: c999"), "got: {ack}");
+    assert_eq!(ack, "ok");
+    assert_eq!(tx.pending_marked_count(), 1);
     tx.push(ResponseItem::function_call_output("m_tail", ack))?;
     // Re-marking an already-marked ID is explicitly rejected instead of returning ok.
     let re_ack = tx.apply_mark_prunable("m_dup", &["c1".into()], None);
     assert!(re_ack.starts_with("rejected:") && re_ack.contains("already marked: c1"), "got: {re_ack}");
 
     // 3. GC prunes c1 AND collects `m_tail` (zero duplicate note / zero few-shot `mark_prunable` pileup),
-    // while appending a 1-line cue at the tail so the transcript does NOT end back on `[WebResearch wr-1 done]`.
+    // while appending a 1-line cue at the tail so the transcript does NOT end back on `[From: WebResearch ...]`.
     let pruned = tx.collect_marked_if_optimal(0.25, 12, false)?.expect("12KB waste must prune");
     assert!(pruned.tokens_saved > 2_000);
     assert!(
@@ -913,7 +1011,7 @@ async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -
         "housekeeping mark_prunable must be collected so it never duplicates notes or creates a few-shot loop"
     );
     assert!(
-        matches!(tx.items.last(), Some(ResponseItem::Message { role: mochi::llm::MessageRole::User, content }) if content.contains("continue with next step")),
+        matches!(tx.items.last(), Some(ResponseItem::Message { role: mochi::llm::MessageRole::User, content }) if content.contains("; continue.")),
         "standalone tail prune with kept items after cut must append a 1-line continuation cue; got: {:?}",
         tx.items.last()
     );
@@ -923,7 +1021,7 @@ async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -
     );
 
     // 4. When standalone `mark_prunable` prunes the entire tail (zero kept items after cut_k),
-    // ONLY the single `[Pruned ...: <note>]` sits at the tail (no duplicate note, no extra cue).
+    // ONLY the single `[From: System | pruned]` note sits at the tail (no duplicate note, no extra cue).
     tx.push(ResponseItem::function_call("c_next", "bash", r#"{"command":"python3 repro.py","timeout_sec":5}"#))?;
     tx.push_tagged_tool_output("c_next", &"b".repeat(12_000), None)?;
     tx.push(ResponseItem::function_call("m_next", "mark_prunable", r#"{"call_ids":["c2"],"note":"repro ok"}"#))?;
@@ -936,7 +1034,7 @@ async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -
         "housekeeping mark_prunable (`m_next`) must be collected cleanly"
     );
     assert!(
-        matches!(tx.items.last(), Some(ResponseItem::Message { role: mochi::llm::MessageRole::User, content }) if content.contains("repro ok") && !content.contains("continue with next step")),
+        matches!(tx.items.last(), Some(ResponseItem::Message { role: mochi::llm::MessageRole::User, content }) if content.contains("repro ok") && !content.contains("; continue.")),
         "pure tail prune puts the note once at the tail with zero duplication; got: {:?}",
         tx.items.last()
     );
@@ -944,13 +1042,14 @@ async fn mark_prunable_rejects_invalid_ids_and_preserves_tail_turn_across_gc() -
 }
 
 #[tokio::test]
-async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Result<()> {
-    use mochi::tool_guard::{GuardAgent, GuardContext};
-    use mochi::web_research::{WebResearchManager, WebToolkit, handle_web_research_call_guarded};
+async fn web_research_lifecycle_validation_and_follow_up() -> Result<()> {
+    use mochi::web_research::{WebResearchManager, WebToolkit, handle_web_research_call};
 
     let dir = tempdir()?;
-    let cfg = MochiConfig::for_workspace(dir.path());
-    let mock_llm = Arc::new(MockLlmClient::new(vec!["Final synthesized report."]));
+    let mock_llm = Arc::new(MockLlmClient::new(vec![
+        "Final synthesized report.",
+        "Follow-up streaming schema verified.",
+    ]));
     let tk = WebToolkit::new(dir.path().to_path_buf(), 0, None);
     let mut mgr = WebResearchManager::new(
         Arc::clone(&mock_llm) as Arc<dyn LlmClient>,
@@ -958,173 +1057,75 @@ async fn web_research_rejects_running_poll_and_completed_duplicate_spawn() -> Re
         tk,
         Some(dir.path().join("research")),
     );
-    let gctx = GuardContext { contract_toml: "test task".into(), ..Default::default() };
 
-    // 1. First spawn succeeds and signals dispatched_ok == true.
-    let spawn1 = serde_json::json!({
-        "objective": "Check DeepSeek R1 streaming spec", "why": "Need exact tool-call streaming format",
-        "known_facts": [], "hypotheses": [], "artifacts": [],
-        "requirements": ["Cite official docs"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]
-    }).to_string();
-    let res1 = handle_web_research_call_guarded(
-        GuardAgent::Specifier,
-        &cfg,
-        mock_llm.as_ref(),
-        &gctx,
+    // 1. Empty prompt on spawn fails closed with dispatched == false.
+    let res_empty = handle_web_research_call(&mut mgr, "web_research", r#"{"action":"spawn","prompt":"   "}"#).expect("handled");
+    assert!(!res_empty.dispatched && !res_empty.ok && res_empty.output.contains("non-empty `prompt`"));
+
+    // 2. Valid spawn dispatches and returns `wr-1`.
+    let res1 = handle_web_research_call(
         &mut mgr,
-        "web_research_spawn",
-        &spawn1,
+        "web_research",
+        r#"{"action":"spawn","prompt":"Check DeepSeek R1 streaming tool-call format from official docs."}"#,
     )
-    .await
     .expect("handled");
-    assert!(res1.dispatched && !res1.blocked && res1.output == "ok (wr-1)", "unexpected: ({}, {})", res1.dispatched, res1.output);
+    assert!(res1.dispatched && res1.ok && res1.output == "wr-1", "unexpected: ({}, {}, {})", res1.dispatched, res1.ok, res1.output);
 
-    // 2. Duplicate spawn with equivalent whitespace/casing while running OR completed MUST reject with dispatched_ok == false!
     let done_notif = mgr.wait_for_next().await.expect("worker finishes");
     assert_eq!(done_notif.research_id, "wr-1");
     assert!(done_notif.ok);
+    assert!(done_notif.report.contains("Final synthesized report."));
 
-    let spawn_dup = serde_json::json!({
-        "objective": "  check  deepseek r1   streaming spec ", "why": "Same query repeated",
-        "known_facts": [], "hypotheses": [], "artifacts": [],
-        "requirements": ["Cite official docs"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Bullet list with official URLs", "done_when": ["Streaming schema verified"]
-    }).to_string();
-    let calls_before_dup = mock_llm.recorded_calls().len();
-    let res_dup = handle_web_research_call_guarded(
-        GuardAgent::Specifier,
-        &cfg,
-        mock_llm.as_ref(),
-        &gctx,
+    // 3. Unknown research_id on send and kill rejects cleanly with zero extra LLM calls.
+    let calls_before_bad = mock_llm.recorded_calls().len();
+    let res_bad = handle_web_research_call(
         &mut mgr,
-        "web_research_spawn",
-        &spawn_dup,
+        "web_research",
+        r#"{"action":"send","research_id":"wr-99","message":"Check missing schema fields."}"#,
     )
-    .await
     .expect("handled");
-    assert!(!res_dup.dispatched && res_dup.blocked, "completed duplicate spawn must NOT report dispatched=true");
-    assert!(res_dup.output.contains("duplicate") && res_dup.output.contains("wr-1"), "got: {}", res_dup.output);
-    assert_eq!(
-        mock_llm.recorded_calls().len(),
-        calls_before_dup,
-        "duplicate web_research_spawn must reject at Stage 1 (0ms) with ZERO Stage-2 calls"
-    );
+    assert!(!res_bad.dispatched && !res_bad.ok && res_bad.output.contains("unknown research_id"));
+    assert_eq!(mock_llm.recorded_calls().len(), calls_before_bad);
 
-    // 3. Unknown research_id on send and kill rejects at Stage 1 (0ms) with dispatched_ok == false.
-    let send_bad = serde_json::json!({
-        "research_id": "wr-99",
-        "objective": "Check additional schema fields", "rationale": "Need missing field details",
-        "new_facts": [], "requirements": ["Return missing field details"], "prohibitions": []
-    }).to_string();
-    let res_bad = handle_web_research_call_guarded(
-        GuardAgent::Specifier,
-        &cfg,
-        mock_llm.as_ref(),
-        &gctx,
-        &mut mgr,
-        "web_research_send",
-        &send_bad,
-    )
-    .await
-    .expect("handled");
-    assert!(!res_bad.dispatched && res_bad.blocked && res_bad.output.contains("unknown research_id"));
-    assert_eq!(
-        mock_llm.recorded_calls().len(),
-        calls_before_dup,
-        "unknown research_id send must reject at Stage 1 (0ms) with ZERO Stage-2 calls"
-    );
+    let res_kill_bad = handle_web_research_call(&mut mgr, "web_research", r#"{"action":"kill","research_id":"wr-99"}"#).expect("handled");
+    assert!(!res_kill_bad.dispatched && !res_kill_bad.ok && res_kill_bad.output.contains("wr-99"));
+    assert_eq!(mock_llm.recorded_calls().len(), calls_before_bad);
 
-    let kill_bad = serde_json::json!({
-        "research_id": "wr-99",
-        "reason": "no longer needed for verification"
-    }).to_string();
-    let res_kill = handle_web_research_call_guarded(
-        GuardAgent::Specifier,
-        &cfg,
-        mock_llm.as_ref(),
-        &gctx,
+    // 4. Follow-up `web_research(action=send)` resumes completed `wr-1` with preserved history, then `action=kill` cleans up.
+    let res_follow = handle_web_research_call(
         &mut mgr,
-        "web_research_kill",
-        &kill_bad,
+        "web_research",
+        r#"{"action":"send","research_id":"wr-1","message":"Also verify delta index ordering."}"#,
     )
-    .await
     .expect("handled");
-    assert!(!res_kill.dispatched && res_kill.blocked && res_kill.output.contains("wr-99"));
-    assert_eq!(mock_llm.recorded_calls().len(), calls_before_dup);
+    assert!(res_follow.dispatched && res_follow.ok && res_follow.output == "ok");
+    let done2 = mgr.wait_for_next().await.expect("follow-up finishes");
+    assert_eq!(done2.research_id, "wr-1");
+    assert!(done2.ok && done2.report.contains("Follow-up streaming schema verified."));
+    assert_eq!(mock_llm.recorded_calls().len(), 2);
+    assert!(mock_llm.recorded_calls()[1].input.len() >= 3, "follow-up must retain prior worker history");
+
+    let res_kill_ok = handle_web_research_call(&mut mgr, "web_research", r#"{"action":"kill","research_id":"wr-1"}"#).expect("handled");
+    assert!(!res_kill_ok.dispatched && res_kill_ok.ok && res_kill_ok.output == "ok");
+    assert!(!mgr.has_slot("wr-1"));
     Ok(())
 }
 
 #[test]
-fn all_agent_tools_satisfy_openai_strict_schema_invariant() {
-    use mochi::fast_path::direct_executor_tools;
-    use mochi::openai_types::schema_is_openai_strict;
-    use mochi::research::research_tools;
-    use mochi::scheduler::schedule_tool_def;
-    use mochi::tools::{
-        companion_tools, executor_tools, exploiter_tools, specifier_adjudicate_tools,
-        specifier_tools, system_enhancer_tools,
-    };
-    use mochi::web_research::{parent_web_research_tools, worker_web_tools};
+fn reasoning_paired_gc_ranges_and_resource_meter() -> Result<()> {
+    use mochi::agent_runtime::FreehandDriver;
 
-    let suites: Vec<(&str, Vec<mochi::openai_types::ToolDefinition>)> = vec![
-        ("companion_interactive", companion_tools(false, true)),
-        ("companion_headless", companion_tools(true, true)),
-        ("specifier", specifier_tools()),
-        ("specifier_adjudicate", specifier_adjudicate_tools()),
-        ("exploiter", exploiter_tools()),
-        ("executor", executor_tools()),
-        ("system_enhancer", system_enhancer_tools(true)),
-        ("project_fact", research_tools()),
-        ("web_research_parent_companion", parent_web_research_tools(true)),
-        ("web_research_parent_worker", parent_web_research_tools(false)),
-        ("web_research_worker", worker_web_tools()),
-        ("direct_executor", direct_executor_tools()),
-        ("schedule_parent", vec![schedule_tool_def(true)]),
-        ("schedule_worker", vec![schedule_tool_def(false)]),
-    ];
-    let mut total = 0usize;
-    for (suite, tools) in suites {
-        for t in tools {
-            total += 1;
-            assert!(
-                t.strict && schema_is_openai_strict(&t.parameters),
-                "tool `{suite}.{}` MUST satisfy OpenAI strict schema invariant (strict={}, params={})",
-                t.name,
-                t.strict,
-                t.parameters
-            );
-        }
-    }
-    assert!(total >= 30, "expected >=30 tool definitions across all 8 agents, got {total}");
-}
-
-#[test]
-fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()> {
-    use mochi::agent_runtime::ContextGate;
-    use mochi::freehand::FreehandDriver;
-    use mochi::llm::ResourceMeter;
-    use mochi::sandbox::SandboxPolicy;
-    use mochi::tool_guard::GuardAgent;
-    use mochi::transcript::Transcript;
-
-    // 1. ResourceMeter shows compact count-only unmarked stats and caps the prune gate at 64k on large windows.
-    let mut meter = ResourceMeter::new(64, 100_000).with_compaction_ratio(0.75); // cut = 75,000, gate = 60,000
-    assert_eq!(meter.context_gate_threshold(), 60_000);
-    let big_meter = ResourceMeter::new(64, 800_000).with_compaction_ratio(0.75); // cut = 600,000, gate capped at 64,000
-    assert_eq!(big_meter.context_gate_threshold(), 64_000);
+    // 1. ResourceMeter shows compact count-only unmarked stats with zero handle spam.
+    let mut meter = ResourceMeter::new(64, 100_000).with_compaction_ratio(0.75);
+    assert_eq!(meter.compaction_threshold(), 75_000);
     meter.turn = 6;
     meter.live_outputs = 7;
     meter.live_output_tokens = 8_000;
     meter.context_tokens = 20_000;
     let m_low = meter.format();
-    assert!(m_low.contains("7 unmarked (~8,000 tok)") && !m_low.contains("c1,c2") && !m_low.contains("WARN"), "got: {m_low}");
+    assert!(m_low.contains("7 unmarked (~8,000 tok)") && !m_low.contains("c1,c2"), "got: {m_low}");
 
-    meter.context_tokens = 62_000; // >= 60,000 gate
-    let m_high = meter.format();
-    assert!(m_high.contains("WARN: prune gate (62,000/60,000 tok; 7 unmarked, ~8,000 tok)") && m_high.contains("call mark_prunable NOW"), "got: {m_high}");
-
-    // 2. True 3-part live_prunable_stats() + reasoning-paired GC + ContextGate enforcement.
+    // 2. True 3-part live_prunable_stats() + reasoning-paired GC + range validation.
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let mut tx = Transcript::new("system prompt", None)?;
@@ -1135,8 +1136,8 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
         content: None,
         encrypted_content: None,
     })?;
-    tx.push(ResponseItem::function_call("call_a1", "bash", serde_json::json!({"command": "a".repeat(2_000), "reason": "step a1"}).to_string()))?;
-    tx.push(ResponseItem::function_call("call_a2", "bash", serde_json::json!({"command": "b".repeat(2_000), "reason": "step a2"}).to_string()))?;
+    tx.push(ResponseItem::function_call("call_a1", "bash", serde_json::json!({"command": "a".repeat(2_000)}).to_string()))?;
+    tx.push(ResponseItem::function_call("call_a2", "bash", serde_json::json!({"command": "b".repeat(2_000)}).to_string()))?;
     tx.push_tagged_tool_output("call_a1", &"X".repeat(8_000), None)?;
     tx.push_tagged_tool_output("call_a2", &"Y".repeat(8_000), None)?;
     // Turn B..D (3 single-call turns each with paired Reasoning + large bash/output)
@@ -1148,7 +1149,7 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
             content: None,
             encrypted_content: None,
         })?;
-        tx.push(ResponseItem::function_call(&cid, "bash", serde_json::json!({"command": "c".repeat(2_000), "reason": "step b"}).to_string()))?;
+        tx.push(ResponseItem::function_call(&cid, "bash", serde_json::json!({"command": "c".repeat(2_000)}).to_string()))?;
         tx.push_tagged_tool_output(&cid, &"Z".repeat(8_000), None)?;
     }
 
@@ -1161,8 +1162,9 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
     );
 
     // Partial prune of Turn A (only c1 marked, c2 stays live): rs_a MUST be preserved!
-    tx.push(ResponseItem::function_call("mk1", "mark_prunable", r#"{"call_ids":["c1"],"note":null}"#))?;
-    let ack1 = tx.apply_mark_prunable_json("mk1", r#"{"call_ids":["c1"],"note":null}"#);
+    tx.push(ResponseItem::function_call("mk1", "mark_prunable", r#"{"call_ids":["c1"]}"#))?;
+    let ack1 = tx.apply_mark_prunable_json("mk1", r#"{"call_ids":["c1"]}"#);
+    assert_eq!(ack1, "ok");
     tx.push(ResponseItem::function_call_output("mk1", ack1))?;
     let _ = tx.collect_marked_if_optimal(0.15, 8, true)?;
     assert!(
@@ -1170,43 +1172,24 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
         "Reasoning block MUST be kept while sibling call_a2 is still live"
     );
 
-    // ContextGate arms at >=80% of compaction_threshold (set tight threshold so current ~14k tok is ~86%).
-    let mut gate_meter = ResourceMeter::new(64, 22_000).with_compaction_ratio(0.75); // cut = 16,500; 80% = 13,200
-    tx.sync_meter(&mut gate_meter);
-    assert!(gate_meter.context_tokens >= 13_200, "test setup needs >=80% context, got {}", gate_meter.context_tokens);
-    let mut cg = ContextGate::new(GuardAgent::Executor);
-    cg.before_llm_turn(&mut tx, &mut gate_meter)?;
-    assert!(cg.is_armed(), "ContextGate must arm at >=80% with >=4 live outputs and >=6k reclaimable tok");
-    assert!(
-        tx.items.last().unwrap().text().contains("Event: Context Pressure"),
-        "ContextGate must emit one Context Pressure envelope listing live [cN] handles"
-    );
-
-    let llm = MockLlmClient::new(Vec::<&str>::new());
-    // Exploratory/mutating tools are blocked at Stage 1 (0ms, 0 LLM calls); terminal & prune tools stay allowed!
-    let blk = cg.check_tool_allowed(&llm, "bash").expect("bash must be blocked when ContextGate is armed");
-    assert!(blk.contains("Blocked [context_prune_required]"), "got: {blk}");
-    assert!(cg.check_tool_allowed(&llm, "plan").is_some());
-    assert!(cg.check_tool_allowed(&llm, "mark_prunable").is_none());
-    assert!(cg.check_tool_allowed(&llm, "done").is_none());
-    assert!(cg.check_tool_allowed(&llm, "publish_probe").is_none());
-    assert_eq!(llm.recorded_calls().len(), 0, "ContextGate must use 0 LLM/Decision calls");
-
-    // Now mark c2-c5 via inclusive range syntax (also verify reversed/hostile ranges reject cleanly!) ->
-    // record_pruned disarms gate -> maybe_gc_or_compact sweeps IMMEDIATELY (force=true)
-    // and drops ALL paired Reasoning blocks (rs_a, rs_b1..b3) without hitting emergency_compact!
+    // Reversed/hostile ranges reject cleanly; inclusive range `c1-c5` marks remaining c2..c5 cleanly!
     assert!(tx.apply_mark_prunable("mk_rev", &["c5-c2".into()], None).starts_with("rejected:"));
     assert!(tx.apply_mark_prunable("mk_huge", &["c1-c9999999".into()], None).starts_with("rejected:"));
     tx.push(ResponseItem::function_call("mk2", "mark_prunable", r#"{"call_ids":["c1-c5"],"note":"kept summary"}"#))?;
     let ack2 = tx.apply_mark_prunable_json("mk2", r#"{"call_ids":["c1-c5"],"note":"kept summary"}"#);
-    assert!(ack2.starts_with("ok (4 marked"), "range overlapping already-GC'd c1 must mark remaining c2..c5 cleanly: {ack2}");
+    assert_eq!(ack2, "ok", "range overlapping already-GC'd c1 must mark remaining c2..c5 cleanly: {ack2}");
+    assert_eq!(tx.pending_marked_count(), 4);
     tx.push(ResponseItem::function_call_output("mk2", ack2))?;
-    cg.record_pruned(&gate_meter);
-    assert!(!cg.is_armed(), "ContextGate must disarm after mark_prunable");
 
-    let drv = FreehandDriver::new(dir.path(), 10, 22_000, 0.75, SandboxPolicy::from_config(&cfg), None, None);
+    // At >= compaction_threshold (16k * 0.75 = 12k), maybe_gc_or_compact sweeps IMMEDIATELY (force=true)
+    // and drops ALL paired Reasoning blocks (rs_a, rs_b1..b3) without hitting emergency_compact!
+    let mut gate_meter = ResourceMeter::new(64, 16_000).with_compaction_ratio(0.75);
+    tx.sync_meter(&mut gate_meter);
+    assert!(gate_meter.context_tokens >= 12_000, "test setup needs >=12k context, got {}", gate_meter.context_tokens);
+    let llm = MockLlmClient::new(Vec::<&str>::new());
+    let drv = FreehandDriver::new(dir.path(), 10, 16_000, 0.75, SandboxPolicy::from_config(&cfg), None, None);
     let (pruned, compacted) = drv.maybe_gc_or_compact(&mut tx, &gate_meter, &llm)?;
-    assert!(pruned.is_some(), "maybe_gc_or_compact MUST sweep immediately at >=80% threshold");
+    assert!(pruned.is_some(), "maybe_gc_or_compact MUST sweep immediately at compaction threshold");
     assert!(compacted.is_none(), "immediate sweep must prevent lossy emergency_compact");
     assert!(
         !tx.items.iter().any(|it| matches!(it, ResponseItem::Reasoning { .. })),
@@ -1220,7 +1203,6 @@ fn context_gate_reasoning_paired_gc_and_three_tier_resource_meter() -> Result<()
 #[tokio::test]
 async fn pillar3_web_research_failed_query_retryable_and_underscore_plugin_skills_discovered() -> Result<()> {
     use mochi::ext_router::ExtensionsStore;
-    use mochi::protocol::DelegationPacket;
     use mochi::skills::discover_skills;
     use mochi::web_research::{WebResearchManager, WebToolkit};
 
@@ -1229,10 +1211,10 @@ async fn pillar3_web_research_failed_query_retryable_and_underscore_plugin_skill
     let data = tmp.path().join("data");
     fs::create_dir_all(&ws)?;
 
-    // 1. Failed web_search query must NOT poison `queries_run` dedup so retries aren't falsely blocked!
+    // 1. Failed web_search query must stay retryable (never falsely blocked as duplicate)!
     let mock_llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("q1", "web_search", r#"{"query":"alpha retryable query","reason":"first attempt"}"#),
-        ResponseItem::function_call("q2", "web_search", r#"{"query":"alpha retryable query","reason":"retry after transient failure"}"#),
+        ResponseItem::function_call("q1", "web_search", r#"{"query":"alpha retryable query"}"#),
+        ResponseItem::function_call("q2", "web_search", r#"{"query":"alpha retryable query"}"#),
         ResponseItem::assistant("Done after retry."),
     ]));
     // Disable all search backends (independent of host config.json) so web_search deterministically returns an error with zero network calls.
@@ -1251,7 +1233,7 @@ async fn pillar3_web_research_failed_query_retryable_and_underscore_plugin_skill
         tk,
         Some(tmp.path().join("research")),
     );
-    let _rid = mgr.spawn_packet(&DelegationPacket::simple("retry test", "verify failed query not poisoned", "report", "done"), mochi::envelope::Entity::Specifier)?;
+    let _rid = mgr.spawn("retry test: verify failed query not poisoned")?;
     let notif = mgr.wait_for_next().await.expect("worker finishes");
     assert!(notif.ok);
     let calls = mock_llm.recorded_calls();
@@ -1408,60 +1390,8 @@ fn transcript_gc_prevents_zero_prune_and_parallel_batch_corruption() -> Result<(
 }
 
 #[test]
-fn circuit_breaker_dedup_identical_streaks_workspace_edit_and_reset_probe() {
-    let mut cb = CircuitBreaker::new(3);
-    let mut last_state = CircuitState::Closed { streak: 0 };
-    for _ in 0..11 {
-        last_state = cb.record_outcome("p1", "r1", false, "expected 42, got 0");
-    }
-    match last_state {
-        CircuitState::Tripped { streak, history } => {
-            assert_eq!(streak, 11);
-            assert_eq!(history, vec!["11x identical: expected 42, got 0".to_string()]);
-        }
-        other => panic!("expected Tripped, got {other:?}"),
-    }
-    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 11);
-    assert_eq!(cb.identical_no_edit_streak(None), 11);
-    assert_eq!(cb.identical_no_edit_streak(Some("other")), 0);
-
-    // Distinct failure appends cleanly and resets identical_no_edit_streak to 1.
-    match cb.record_outcome("p1", "r1", false, "segfault") {
-        CircuitState::Tripped { streak, history } => {
-            assert_eq!(streak, 12);
-            assert_eq!(history, vec!["11x identical: expected 42, got 0".to_string(), "#12: segfault".to_string()]);
-        }
-        other => panic!("expected Tripped, got {other:?}"),
-    }
-    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 1);
-
-    for _ in 0..3 { let _ = cb.record_outcome("p1", "r2", false, "same err"); }
-    for _ in 0..2 { let _ = cb.record_outcome("p2", "r1", false, "other err"); }
-    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 3);
-    assert_eq!(cb.identical_no_edit_streak(Some("p2")), 2);
-    assert_eq!(cb.identical_no_edit_streak(None), 3);
-
-    // Editing workspace resets identical_no_edit_streak across all keys, without wiping total streak.
-    cb.note_workspace_edited();
-    assert_eq!(cb.identical_no_edit_streak(None), 0);
-    assert!(matches!(cb.record_outcome("p1", "r2", false, "same err"), CircuitState::Tripped { streak: 4, .. }));
-    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 1);
-
-    // `reset_probe` clears every request streak for that probe while preserving other probes.
-    cb.reset_probe("p1");
-    assert_eq!(cb.identical_no_edit_streak(Some("p1")), 0);
-    assert!(matches!(cb.record_outcome("p1", "r1", false, "fresh"), CircuitState::Closed { streak: 1 }));
-    assert!(matches!(cb.record_outcome("p2", "r1", false, "other err"), CircuitState::Tripped { streak: 3, .. }));
-}
-
-#[test]
 fn probe_meta_baseline_already_passing_and_prompt_contracts() -> Result<()> {
-    use mochi::envelope::Entity;
     use mochi::ledger::ProbeMeta;
-    use mochi::prompts::{
-        executor_system_prompt, exploiter_system_prompt, peers_legend,
-        specifier_adjudicate_prompt, specifier_adjudicate_system_prompt, specifier_system_prompt,
-    };
 
     // Legacy meta.json without `baseline_already_passing` deserializes cleanly as `false`.
     let legacy: ProbeMeta = serde_json::from_str(r#"{"id":"p","summary":"check"}"#)?;
@@ -1471,75 +1401,17 @@ fn probe_meta_baseline_already_passing_and_prompt_contracts() -> Result<()> {
     let rt: ProbeMeta = serde_json::from_str(&serde_json::to_string(&reg)?)?;
     assert!(rt.baseline_already_passing);
 
-    // Prompt contracts: unwrap clarity, mandatory stderr, FastPathExecutor legend, appeal toolset, <3800B Specifier.
-    let spec = specifier_system_prompt("", "/ws", "api", "/p/api", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
-    assert!(spec.len() < 3_800, "specifier_system_prompt exceeded 3800 bytes: {}", spec.len());
-    assert!(spec.contains("observed = adapter[\"output\"]") && spec.contains("never double-wrapped"));
-    assert!(spec.contains("stderr") && spec.contains("never silent exit 1"));
-    assert!(spec.contains("/tmp") && spec.contains("vary `payload`"));
+    // Lean 5-agent prompt contracts: unwrap clarity, mandatory stderr, worktree isolation, zero deleted legacy tools.
+    let spec = specifier_system_prompt("", "/ws", "/p", "/cs", "/ps", "/ca", "/e", "/ep", true, false, None);
+    assert!(spec.len() < 3_500, "specifier_system_prompt exceeded 3500 bytes: {}", spec.len());
+    assert!(spec.contains("unwrapped `output`") && spec.contains("stderr"));
+    assert!(spec.contains("/tmp") && spec.contains("private/") && spec.contains("git worktree"));
 
-    let expl = exploiter_system_prompt("/ws", "api", "/p/api", "/cs", "/ps", "/e", "/ep", None);
-    assert!(expl.contains("observed = adapter[\"output\"]") && expl.contains("{\"id\",\"ok\",\"output\"}"));
-    assert!(expl.contains("case `payload`") && expl.contains("static default repo"));
+    let hard = hardener_system_prompt("/ws", "/p", "/cs", "/ps", "/e", "/ep", None);
+    assert!(hard.contains("Probe pass == Task pass") && hard.contains("private/") && hard.contains("update_steps"));
 
-    let exec = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/e", "/ep", true, 5, None);
-    assert!(exec.contains("observed = adapter[\"output\"]") && exec.contains("submit_appeal"));
-
-    let fp = peers_legend(Entity::FastPathExecutor);
-    assert!(!fp.contains("submit_appeal") && !fp.contains("ProbeUpdate") && !fp.contains("mochi probe run"));
-    assert!(fp.contains("done"));
-
-    let adj_sys = specifier_adjudicate_system_prompt("", "/ws", "api", "/p/api", "/ps", "/cs", "/ca", None);
-    assert!(adj_sys.contains("adjudicate_appeal") && adj_sys.contains("never call `plan` or `publish_probe`"));
-    let appeal = Appeal {
-        probe_name: "api".into(), request_id: "r1".into(), is_executor_fault: false,
-        flaw_description: "err".into(), tried_and_failed: vec![], commands_run: vec![],
-        observed_evidence: "obs".into(), logical_proof: "proof".into(), requested_resolution: "fix".into(),
-    };
-    let adj_msg = specifier_adjudicate_prompt(&appeal, "/p");
-    assert!(adj_msg.contains("never call `plan` or `publish_probe`"));
-    Ok(())
-}
-
-#[test]
-fn context_gate_disarms_on_compaction_and_zero_live_outputs_and_unarmed_prune() -> Result<()> {
-    use mochi::agent_runtime::ContextGate;
-    use mochi::llm::MockLlmClient;
-    use mochi::tool_guard::GuardAgent;
-
-    let llm = MockLlmClient::new(Vec::<mochi::llm::MockReply>::new());
-    let mut tx = Transcript::new("SYS", None)?;
-    let mut meter = ResourceMeter::new(50, 100_000);
-    let mut gate = ContextGate::new(GuardAgent::Executor);
-
-    // Voluntary prune while unarmed must NOT push out next_trigger_tokens!
-    meter.context_tokens = 20_000;
-    meter.live_outputs = 3;
-    meter.live_output_tokens = 8_000;
-    gate.record_pruned(&meter);
-
-    // At the normal gate threshold (48k), gate MUST still arm (not suppressed by earlier voluntary prune).
-    meter.context_tokens = meter.context_gate_threshold() + 1_000;
-    meter.live_outputs = 4;
-    meter.live_output_tokens = 10_000;
-    gate.before_llm_turn(&mut tx, &mut meter)?;
-    assert!(gate.check_tool_allowed(&llm, "bash").is_some(), "gate must block bash once armed");
-    assert!(gate.check_tool_allowed(&llm, "mark_prunable").is_none(), "mark_prunable must always stay allowed");
-
-    // Emergency compaction disarms the gate immediately (zero deadlock!).
-    gate.reset_after_compaction();
-    assert!(gate.check_tool_allowed(&llm, "bash").is_none(), "reset_after_compaction must disarm gate");
-
-    // Re-arm, then drop live_outputs to 0 -> before_llm_turn auto-disarms cleanly!
-    meter.context_tokens = meter.context_gate_threshold() + 1_000;
-    meter.live_outputs = 4;
-    meter.live_output_tokens = 10_000;
-    gate.before_llm_turn(&mut tx, &mut meter)?;
-    assert!(gate.check_tool_allowed(&llm, "bash").is_some());
-    meter.context_tokens = meter.context_gate_threshold() + 1_000;
-    meter.live_outputs = 0;
-    meter.live_output_tokens = 0;
-    gate.before_llm_turn(&mut tx, &mut meter)?;
-    assert!(gate.check_tool_allowed(&llm, "bash").is_none(), "live_outputs == 0 must auto-disarm gate");
+    let exec = executor_system_prompt("", "api", "[]", "/cs", "/ps", "/ca", "/e", "/ep", true, None);
+    assert!(exec.contains("git worktree") && exec.contains("private#N") && exec.contains("mochi probe run") && exec.contains("done"));
+    assert!(!exec.contains("submit_appeal"), "deleted submit_appeal must not appear in executor prompt");
     Ok(())
 }

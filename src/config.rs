@@ -5,10 +5,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, fs, path::{Path, PathBuf}};
 
-pub const DEFAULT_COMPANION_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free"; pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
+pub const DEFAULT_SPECIFIER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_EXECUTOR_MODEL: &str = "meta/muse-ember-1.1:free"; pub const DEFAULT_DECIDER_MODEL: &str = "perplexity/pplx-decider-v1.3:free";
 pub const DEFAULT_RESEARCH_MODEL: &str = "nvidia/nemotron-3.5-lightning:free"; pub const FREELLMAPI_MODEL: &str = "auto";
-pub const OPENCODE_COMPANION_MODEL: &str = "nemotron-3.5-super-vl-free"; pub const OPENCODE_SPECIFIER_MODEL: &str = "nemotron-3.5-super-vl-free";
+pub const OPENCODE_SPECIFIER_MODEL: &str = "nemotron-3.5-super-vl-free";
 pub const OPENCODE_EXECUTOR_MODEL: &str = "muse-ember-1.1-free"; pub const OPENCODE_DECIDER_MODEL: &str = "jev-1.13-free";
 pub const OPENCODE_RESEARCH_MODEL: &str = "nemotron-3.5-lightning-free"; pub const DEFAULT_FREELLMAPI_URL: &str = "http://127.0.0.1:31415";
 pub const DEFAULT_CLONE_MODEL: &str = "mlx-community/Qwen3.5-2B-OptiQ-4bit"; pub const DEFAULT_WEB_SEARCH_PORT: u16 = 18991;
@@ -20,8 +20,8 @@ pub const PERSONA_WRITING_GUIDE: &str = "Standing preferences applied to every c
 
 struct ProviderSpec { id: &'static str, prefix: &'static str, label: &'static str, env_var: &'static str, models: [&'static str; 5] }
 const PROVIDER_SPECS: [ProviderSpec; 3] = [
-    ProviderSpec { id: "opencode", prefix: "opencode:", label: "OpenCode", env_var: "OPENCODE_API_KEY", models: [OPENCODE_COMPANION_MODEL, OPENCODE_SPECIFIER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_DECIDER_MODEL, OPENCODE_RESEARCH_MODEL] },
-    ProviderSpec { id: "openrouter", prefix: "openrouter:", label: "OpenRouter", env_var: "OPENROUTER_API_KEY", models: [DEFAULT_COMPANION_MODEL, DEFAULT_SPECIFIER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_RESEARCH_MODEL] },
+    ProviderSpec { id: "opencode", prefix: "opencode:", label: "OpenCode", env_var: "OPENCODE_API_KEY", models: [OPENCODE_SPECIFIER_MODEL, OPENCODE_SPECIFIER_MODEL, OPENCODE_EXECUTOR_MODEL, OPENCODE_DECIDER_MODEL, OPENCODE_RESEARCH_MODEL] },
+    ProviderSpec { id: "openrouter", prefix: "openrouter:", label: "OpenRouter", env_var: "OPENROUTER_API_KEY", models: [DEFAULT_SPECIFIER_MODEL, DEFAULT_SPECIFIER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_RESEARCH_MODEL] },
     ProviderSpec { id: "freellmapi", prefix: "freellmapi:", label: "FreeLLMApi", env_var: "FREELLMAPI_API_KEY", models: [FREELLMAPI_MODEL; 5] },
 ];
 fn provider_spec(provider: &str) -> &'static ProviderSpec { let p = provider.trim(); PROVIDER_SPECS.iter().find(|s| p.eq_ignore_ascii_case(s.id)).unwrap_or(&PROVIDER_SPECS[1]) }
@@ -32,10 +32,10 @@ pub enum DeciderKind { #[default] Decision, Llm }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ModelRole { Companion = 0, Specifier = 1, Executor = 2, Decider = 3, Research = 4, SystemEnhancer = 5 }
-const ROLE_META: [(&str, &str); 6] = [("Companion", "companion"), ("Specifier", "specifier"), ("Executor", "executor"), ("Decider", "decider"), ("Research", "research"), ("Enhancer", "enhancer")];
+pub enum ModelRole { Specifier = 0, Hardener = 1, Executor = 2, Decider = 3, Research = 4 }
+const ROLE_META: [(&str, &str); 5] = [("Specifier", "specifier"), ("Hardener", "hardener"), ("Executor", "executor"), ("Decider", "decider"), ("Research", "research")];
 impl ModelRole {
-    pub const ALL: [ModelRole; 6] = [Self::Companion, Self::Specifier, Self::Executor, Self::Decider, Self::Research, Self::SystemEnhancer];
+    pub const ALL: [ModelRole; 5] = [Self::Specifier, Self::Hardener, Self::Executor, Self::Decider, Self::Research];
     pub fn index(self) -> usize { self as usize } pub fn from_index(idx: usize) -> Self { Self::ALL[idx.min(Self::ALL.len() - 1)] }
     pub fn label(self) -> &'static str { ROLE_META[self as usize].0 } pub fn key(self) -> &'static str { ROLE_META[self as usize].1 }
 }
@@ -93,7 +93,7 @@ pub fn validate_model_id(model: &str) -> Result<(), ConfigError> {
     if t.is_empty() || t.chars().any(char::is_whitespace) { return Err(ConfigError::Invalid(format!("invalid model ID '{model}' (must be non-empty without whitespace)"))); }
     Ok(())
 }
-fn validate_models(models: [&str; 7]) -> Result<(), ConfigError> { for m in models { validate_model_id(m)?; } Ok(()) }
+fn validate_models(models: [&str; 6]) -> Result<(), ConfigError> { for m in models { validate_model_id(m)?; } Ok(()) }
 pub fn is_opencode_url(endpoint: &str) -> bool {
     url::Url::parse(endpoint).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("opencode.ai") || h.to_ascii_lowercase().ends_with(".opencode.ai"))).unwrap_or(false)
 }
@@ -111,25 +111,33 @@ pub fn mask_api_key(key: &str) -> String {
 /// Named preset set of per-role `(provider, model)` assignments for 1-step switching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProfile {
-    pub companion_model: String, pub specifier_model: String, pub executor_model: String,
-    pub decider_model: String, #[serde(default)] pub decider_kind: DeciderKind,
-    pub research_model: String, #[serde(default)] pub enhancer_model: String,
+    #[serde(default = "d_spec")] pub specifier_model: String,
+    #[serde(default)] pub hardener_model: String,
+    #[serde(default = "d_exec")] pub executor_model: String,
+    #[serde(default = "d_decider")] pub decider_model: String,
+    #[serde(default)] pub decider_kind: DeciderKind,
+    #[serde(default = "d_research")] pub research_model: String,
 }
 impl ModelProfile {
     #[cfg(any(test, feature = "test-support"))]
     fn for_provider(prov: &str) -> Self {
-        let [c, s, e, d, r] = provider_spec(prov).models;
+        let [s, h, e, d, r] = provider_spec(prov).models;
         let f = |m| format_model_ref(prov, m);
-        let spec = f(s);
-        Self { companion_model: f(c), specifier_model: spec.clone(), executor_model: f(e), decider_model: f(d), research_model: f(r), enhancer_model: spec, decider_kind: DeciderKind::Decision }
+        Self { specifier_model: f(s), hardener_model: f(h), executor_model: f(e), decider_model: f(d), decider_kind: DeciderKind::Decision, research_model: f(r) }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn openrouter_default() -> Self { Self::for_provider("openrouter") }
     #[cfg(any(test, feature = "test-support"))]
     pub fn freellmapi_default() -> Self { Self::for_provider("freellmapi") }
-    pub fn effective_enhancer_model(&self) -> &str { let t = self.enhancer_model.trim(); if t.is_empty() { &self.specifier_model } else { t } }
+    pub fn effective_hardener_model(&self) -> &str { let t = self.hardener_model.trim(); if t.is_empty() { &self.specifier_model } else { t } }
     pub fn model_for(&self, role: ModelRole) -> &str {
-        match role { ModelRole::Companion => &self.companion_model, ModelRole::Specifier => &self.specifier_model, ModelRole::Executor => &self.executor_model, ModelRole::Decider => &self.decider_model, ModelRole::Research => &self.research_model, ModelRole::SystemEnhancer => self.effective_enhancer_model() }
+        match role {
+            ModelRole::Specifier => &self.specifier_model,
+            ModelRole::Hardener => self.effective_hardener_model(),
+            ModelRole::Executor => &self.executor_model,
+            ModelRole::Decider => &self.decider_model,
+            ModelRole::Research => &self.research_model,
+        }
     }
     pub fn providers_used(&self, fallback: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
@@ -147,50 +155,50 @@ pub struct UserSettings {
     #[serde(default)] pub freellmapi_url: Option<String>, #[serde(default = "d_true")] pub freellmapi_search_enabled: bool,
     #[serde(default)] pub rustxng_enabled: bool,
     #[serde(skip)] pub auth: AuthStore, #[serde(skip)] pub auth_path: Option<PathBuf>,
-    #[serde(default = "d_companion")] pub companion_model: String,
-    #[serde(default = "d_spec")] pub specifier_model: String, #[serde(default = "d_exec")] pub executor_model: String,
+    #[serde(default = "d_spec")] pub specifier_model: String,
+    #[serde(default)] pub hardener_model: String,
+    #[serde(default = "d_exec")] pub executor_model: String,
     #[serde(default = "d_decider")] pub decider_model: String, #[serde(default)] pub decider_kind: DeciderKind,
-    #[serde(default = "d_research")] pub research_model: String, #[serde(default)] pub enhancer_model: String,
+    #[serde(default = "d_research")] pub research_model: String,
     #[serde(default)] pub active_profile: Option<String>, #[serde(default)] pub profiles: BTreeMap<String, ModelProfile>,
     #[serde(default)] pub extensions: ExtensionsSettings,
     #[serde(default = "d_ws_port")] pub web_search_port: u16, #[serde(default)] pub web_search_url: Option<String>,
     #[serde(default = "d_clone_model")] pub clone_model: String, #[serde(default)] pub clone_adapter: Option<String>,
     #[serde(default = "d_clone_url")] pub clone_url: String, #[serde(default = "d_dim")] pub embed_dim: usize,
-    #[serde(default = "d_conf")] pub confidence_threshold: f32, #[serde(default = "d_cb")] pub circuit_breaker_threshold: usize,
+    #[serde(default = "d_conf")] pub confidence_threshold: f32,
     #[serde(default = "d_ctx_ratio")] pub context_budget_ratio: f32, #[serde(default)] pub context_limit_override: Option<usize>,
     #[serde(default = "d_turns")] pub max_specifier_turns: usize, #[serde(default = "d_turns")] pub max_executor_turns: usize,
-    #[serde(default = "d_harden")] pub max_hardening_rounds: usize,
     #[serde(default)] pub max_timeout_sec: Option<u64>, #[serde(default)] pub allow_network: bool,
     #[serde(default)] pub clone_tune: crate::clone_trainer::CloneTuneConfig,
 }
 impl fmt::Debug for UserSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UserSettings").field("provider", &self.provider).field("companion_model", &self.companion_model)
-            .field("specifier_model", &self.specifier_model).field("executor_model", &self.executor_model)
-            .field("decider_model", &self.decider_model).field("research_model", &self.research_model)
-            .field("enhancer_model", &self.enhancer_model).field("keys", &"[redacted]").finish_non_exhaustive()
+        f.debug_struct("UserSettings").field("provider", &self.provider)
+            .field("specifier_model", &self.specifier_model).field("hardener_model", &self.effective_hardener_model())
+            .field("executor_model", &self.executor_model).field("decider_model", &self.decider_model)
+            .field("research_model", &self.research_model).field("keys", &"[redacted]").finish_non_exhaustive()
     }
 }
 fn d_true() -> bool { true } fn d_prov() -> String { "openrouter".into() } fn d_ws_port() -> u16 { DEFAULT_WEB_SEARCH_PORT }
-fn d_companion() -> String { DEFAULT_COMPANION_MODEL.into() } fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
+fn d_spec() -> String { DEFAULT_SPECIFIER_MODEL.into() } fn d_exec() -> String { DEFAULT_EXECUTOR_MODEL.into() }
 fn d_decider() -> String { DEFAULT_DECIDER_MODEL.into() } fn d_research() -> String { DEFAULT_RESEARCH_MODEL.into() }
 fn d_clone_model() -> String { DEFAULT_CLONE_MODEL.into() } fn d_clone_url() -> String { DEFAULT_CLONE_URL.into() }
-fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD } fn d_cb() -> usize { 5 }
-fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 512 } fn d_harden() -> usize { 3 }
+fn d_dim() -> usize { 256 } fn d_conf() -> f32 { DEFAULT_CONFIDENCE_THRESHOLD }
+fn d_ctx_ratio() -> f32 { 0.80 } fn d_turns() -> usize { 512 }
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
             provider: d_prov(), exa_api_key: None, exa_enabled: true,
             tinyfish_api_key: None, tinyfish_enabled: true, firecrawl_api_key: None, firecrawl_enabled: None,
             freellmapi_url: None, freellmapi_search_enabled: true, rustxng_enabled: false,
-            auth: AuthStore::default(), auth_path: None, companion_model: d_companion(), specifier_model: d_spec(),
+            auth: AuthStore::default(), auth_path: None, specifier_model: d_spec(), hardener_model: d_spec(),
             executor_model: d_exec(), decider_model: d_decider(), decider_kind: DeciderKind::Decision,
-            research_model: d_research(), enhancer_model: d_spec(), active_profile: None, profiles: BTreeMap::new(),
+            research_model: d_research(), active_profile: None, profiles: BTreeMap::new(),
             extensions: ExtensionsSettings::default(), web_search_port: d_ws_port(), web_search_url: None,
             clone_model: d_clone_model(), clone_adapter: None, clone_url: d_clone_url(), embed_dim: d_dim(),
-            confidence_threshold: d_conf(), circuit_breaker_threshold: d_cb(), context_budget_ratio: d_ctx_ratio(),
+            confidence_threshold: d_conf(), context_budget_ratio: d_ctx_ratio(),
             context_limit_override: None, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
-            max_hardening_rounds: d_harden(), max_timeout_sec: None, allow_network: false, clone_tune: Default::default(),
+            max_timeout_sec: None, allow_network: false, clone_tune: Default::default(),
         }
     }
 }
@@ -228,12 +236,24 @@ impl UserSettings {
     }
     pub fn responses_endpoint(&self) -> String { self.responses_endpoint_for(&self.provider) }
     pub fn authenticated_providers(&self) -> Vec<String> { Self::ALL_PROVIDERS.into_iter().filter(|p| self.has_credential_for(p)).map(str::to_string).collect() }
-    pub fn effective_enhancer_model(&self) -> &str { let t = self.enhancer_model.trim(); if t.is_empty() { &self.specifier_model } else { t } }
+    pub fn effective_hardener_model(&self) -> &str { let t = self.hardener_model.trim(); if t.is_empty() { &self.specifier_model } else { t } }
     pub fn model_for_role(&self, role: ModelRole) -> &str {
-        match role { ModelRole::Companion => &self.companion_model, ModelRole::Specifier => &self.specifier_model, ModelRole::Executor => &self.executor_model, ModelRole::Decider => &self.decider_model, ModelRole::Research => &self.research_model, ModelRole::SystemEnhancer => self.effective_enhancer_model() }
+        match role {
+            ModelRole::Specifier => &self.specifier_model,
+            ModelRole::Hardener => self.effective_hardener_model(),
+            ModelRole::Executor => &self.executor_model,
+            ModelRole::Decider => &self.decider_model,
+            ModelRole::Research => &self.research_model,
+        }
     }
     pub fn set_model_for_role(&mut self, role: ModelRole, model_ref: String) {
-        match role { ModelRole::Companion => self.companion_model = model_ref, ModelRole::Specifier => self.specifier_model = model_ref, ModelRole::Executor => self.executor_model = model_ref, ModelRole::Decider => self.decider_model = model_ref, ModelRole::Research => self.research_model = model_ref, ModelRole::SystemEnhancer => self.enhancer_model = model_ref }
+        match role {
+            ModelRole::Specifier => self.specifier_model = model_ref,
+            ModelRole::Hardener => self.hardener_model = model_ref,
+            ModelRole::Executor => self.executor_model = model_ref,
+            ModelRole::Decider => self.decider_model = model_ref,
+            ModelRole::Research => self.research_model = model_ref,
+        }
     }
     pub fn current_as_profile(&self) -> ModelProfile {
         let norm = |m: &str| {
@@ -241,13 +261,12 @@ impl UserSettings {
             format_model_ref(p, bare)
         };
         ModelProfile {
-            companion_model: norm(&self.companion_model),
             specifier_model: norm(&self.specifier_model),
+            hardener_model: norm(self.effective_hardener_model()),
             executor_model: norm(&self.executor_model),
             decider_model: norm(&self.decider_model),
             decider_kind: self.decider_kind,
             research_model: norm(&self.research_model),
-            enhancer_model: norm(self.effective_enhancer_model()),
         }
     }
     fn is_active_profile(&self, canon: &str) -> bool { self.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(canon)) }
@@ -267,10 +286,12 @@ impl UserSettings {
         let key = name.trim().to_ascii_lowercase(); self.available_profiles().into_iter().find(|(k, _)| k.to_ascii_lowercase() == key)
     }
     fn apply_profile_models(&mut self, prof: &ModelProfile) {
-        self.companion_model = prof.companion_model.clone(); self.specifier_model = prof.specifier_model.clone();
-        self.executor_model = prof.executor_model.clone(); self.decider_model = prof.decider_model.clone();
-        self.decider_kind = prof.decider_kind; self.research_model = prof.research_model.clone();
-        self.enhancer_model = prof.effective_enhancer_model().to_string();
+        self.specifier_model = prof.specifier_model.clone();
+        self.hardener_model = prof.effective_hardener_model().to_string();
+        self.executor_model = prof.executor_model.clone();
+        self.decider_model = prof.decider_model.clone();
+        self.decider_kind = prof.decider_kind;
+        self.research_model = prof.research_model.clone();
         let prov = parse_model_ref(&self.executor_model, &self.provider).0.to_string();
         self.provider = prov;
     }
@@ -310,17 +331,17 @@ impl UserSettings {
         if self.is_active_profile(&canon) && let Some((n, p)) = self.profiles.iter().next().map(|(k, v)| (k.clone(), v.clone())) { self.apply_profile_models(&p); self.active_profile = Some(n); }
         Ok(canon)
     }
-    pub fn default_models_for(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) { let [c, s, e, d, r] = provider_spec(provider).models; (c, s, e, d, r) }
+    pub fn default_models_for(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) { let [s, h, e, d, r] = provider_spec(provider).models; (s, h, e, d, r) }
     pub fn apply_provider_defaults(&mut self, provider: &str) {
         let prov = normalize_provider(provider); self.provider = prov.to_string();
-        let (o, s, e, d, r) = Self::default_models_for(prov);
-        self.companion_model = format_model_ref(prov, o); self.specifier_model = format_model_ref(prov, s);
+        let (s, h, e, d, r) = Self::default_models_for(prov);
+        self.specifier_model = format_model_ref(prov, s); self.hardener_model = format_model_ref(prov, h);
         self.executor_model = format_model_ref(prov, e); self.decider_model = format_model_ref(prov, d);
-        self.research_model = format_model_ref(prov, r); self.enhancer_model = format_model_ref(prov, s); self.sync_active_profile_from_current();
+        self.research_model = format_model_ref(prov, r); self.sync_active_profile_from_current();
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !matches!(self.provider.as_str(), "openrouter" | "opencode" | "freellmapi") { return Err(ConfigError::Invalid(format!("unsupported provider '{}' (supported: 'openrouter', 'opencode', 'freellmapi')", self.provider))); }
-        validate_models([&self.companion_model, &self.specifier_model, &self.executor_model, &self.decider_model, &self.research_model, self.effective_enhancer_model(), &self.clone_model])?;
+        validate_models([&self.specifier_model, self.effective_hardener_model(), &self.executor_model, &self.decider_model, &self.research_model, &self.clone_model])?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid(format!("confidence_threshold must be 0.0..=1.0, got {}", self.confidence_threshold))); }
         if self.embed_dim < 32 { return Err(ConfigError::Invalid(format!("embed_dim must be >= 32, got {}", self.embed_dim))); }
         if matches!(self.max_timeout_sec, Some(0)) { return Err(ConfigError::Invalid("max_timeout_sec must be >= 1".into())); }
@@ -339,7 +360,7 @@ impl UserSettings {
         if res.is_ok() {
             crate::system_log::emit(None, None, crate::system_log::SystemEventKind::SettingsChanged {
                 field: "user_settings".into(), old_summary: String::new(), source: path.as_ref().display().to_string(),
-                new_summary: format!("provider={} profile={} companion={} executor={}", self.provider, self.active_profile_name(), self.companion_model, self.executor_model),
+                new_summary: format!("provider={} profile={} specifier={} executor={}", self.provider, self.active_profile_name(), self.specifier_model, self.executor_model),
             });
         }
         res
@@ -375,14 +396,14 @@ pub struct MochiConfig {
     pub executor_transcript_override: Option<PathBuf>, pub extra_allowed_paths: Vec<PathBuf>, pub sandbox_enabled: bool,
     pub allow_network: bool, pub project_allow_network: bool,
     pub rag_db_path: PathBuf, pub rag_index_path: PathBuf, pub training_jsonl_path: PathBuf,
-    pub companion_model: String, pub specifier_model: String, pub executor_model: String, pub decider_model: String,
-    pub decider_kind: DeciderKind, pub research_model: String, pub enhancer_model: String,
+    pub specifier_model: String, pub hardener_model: String, pub executor_model: String, pub decider_model: String,
+    pub decider_kind: DeciderKind, pub research_model: String,
     pub web_search_port: u16, pub web_search_url: Option<String>, pub web_research_enabled: bool,
     pub clone_model: String, pub clone_adapter: Option<String>, pub responses_url: String, pub clone_url: String,
-    pub confidence_threshold: f32, pub circuit_breaker_threshold: usize,
+    pub confidence_threshold: f32,
     pub context_budget_ratio: f32, pub context_limit_override: Option<usize>,
     pub max_timeout_sec: u64, pub max_specifier_turns: usize, pub max_executor_turns: usize,
-    pub max_hardening_rounds: usize, pub persona_path: PathBuf, pub extensions_settings: ExtensionsSettings,
+    pub persona_path: PathBuf, pub extensions_settings: ExtensionsSettings,
 }
 impl MochiConfig {
     pub fn for_workspace(workspace: impl AsRef<Path>) -> Self {
@@ -394,24 +415,25 @@ impl MochiConfig {
             executor_transcript_override: None, extra_allowed_paths: Vec::new(), sandbox_enabled: true, allow_network: false, project_allow_network: false,
             rag_db_path: state_dir.join("rag.db"), rag_index_path: state_dir.join("rag.usearch"),
             training_jsonl_path: state_dir.join("clone_training.jsonl"), state_dir, persona_path: UserSettings::persona_file_path(), workspace_dir: root,
-            companion_model: d_companion(), specifier_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(),
-            decider_kind: DeciderKind::Decision, research_model: d_research(), enhancer_model: d_spec(),
+            specifier_model: d_spec(), hardener_model: d_spec(), executor_model: d_exec(), decider_model: d_decider(),
+            decider_kind: DeciderKind::Decision, research_model: d_research(),
             web_search_port: d_ws_port(), web_search_url: None,
             web_research_enabled: !matches!(std::env::var("MOCHI_NO_WEB").as_deref(), Ok("1" | "true" | "TRUE" | "yes")),
             clone_model: d_clone_model(), clone_adapter: None, responses_url: DEFAULT_OPENROUTER_URL.into(), clone_url: d_clone_url(),
-            confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, circuit_breaker_threshold: d_cb(), context_budget_ratio: d_ctx_ratio(),
+            confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD, context_budget_ratio: d_ctx_ratio(),
             context_limit_override: None, max_timeout_sec: 300, max_specifier_turns: d_turns(), max_executor_turns: d_turns(),
-            max_hardening_rounds: d_harden(), extensions_settings: ExtensionsSettings::default(),
+            extensions_settings: ExtensionsSettings::default(),
         }
     }
     pub fn with_settings(mut self, s: &UserSettings) -> Self {
-        self.responses_url = s.responses_endpoint(); self.companion_model = s.companion_model.clone(); self.specifier_model = s.specifier_model.clone();
-        self.executor_model = s.executor_model.clone(); self.decider_model = s.decider_model.clone(); self.decider_kind = s.decider_kind;
-        self.research_model = s.research_model.clone(); self.enhancer_model = s.effective_enhancer_model().to_string(); self.web_search_port = s.web_search_port;
+        self.responses_url = s.responses_endpoint(); self.specifier_model = s.specifier_model.clone();
+        self.hardener_model = s.effective_hardener_model().to_string(); self.executor_model = s.executor_model.clone();
+        self.decider_model = s.decider_model.clone(); self.decider_kind = s.decider_kind;
+        self.research_model = s.research_model.clone(); self.web_search_port = s.web_search_port;
         self.web_search_url = s.web_search_url.clone(); self.clone_model = s.clone_model.clone(); self.clone_adapter = s.clone_adapter.clone();
-        self.clone_url = s.clone_url.clone(); self.confidence_threshold = s.confidence_threshold; self.circuit_breaker_threshold = s.circuit_breaker_threshold;
+        self.clone_url = s.clone_url.clone(); self.confidence_threshold = s.confidence_threshold;
         self.context_budget_ratio = s.context_budget_ratio; self.context_limit_override = s.context_limit_override; self.max_specifier_turns = s.max_specifier_turns;
-        self.max_executor_turns = s.max_executor_turns; self.max_hardening_rounds = s.max_hardening_rounds; self.extensions_settings = s.extensions.clone();
+        self.max_executor_turns = s.max_executor_turns; self.extensions_settings = s.extensions.clone();
         self.max_timeout_sec = s.max_timeout_sec.filter(|&sec| sec >= 1).unwrap_or(300);
         self.allow_network = s.allow_network || self.project_allow_network;
         self
@@ -421,13 +443,13 @@ impl MochiConfig {
         let spec = provider_spec(prov);
         if bare.eq_ignore_ascii_case("profile") { return; }
         if bare.eq_ignore_ascii_case("default") {
-            let [c, s, e, d, r] = spec.models;
-            (self.companion_model, self.specifier_model, self.executor_model, self.decider_model, self.research_model, self.enhancer_model) =
-                (format_model_ref(prov, c), format_model_ref(prov, s), format_model_ref(prov, e), format_model_ref(prov, d), format_model_ref(prov, r), format_model_ref(prov, s));
+            let [s, h, e, d, r] = spec.models;
+            (self.specifier_model, self.hardener_model, self.executor_model, self.decider_model, self.research_model) =
+                (format_model_ref(prov, s), format_model_ref(prov, h), format_model_ref(prov, e), format_model_ref(prov, d), format_model_ref(prov, r));
             return;
         }
         let full = format_model_ref(prov, bare);
-        for dst in [&mut self.companion_model, &mut self.specifier_model, &mut self.executor_model, &mut self.research_model, &mut self.enhancer_model] { *dst = full.clone(); }
+        for dst in [&mut self.specifier_model, &mut self.hardener_model, &mut self.executor_model, &mut self.research_model] { *dst = full.clone(); }
         self.decider_model = if self.decider_kind == DeciderKind::Llm { full } else { format_model_ref(prov, spec.models[3]) };
     }
     pub fn effective_context_budget(&self, model_context_len: Option<usize>) -> usize {
@@ -448,15 +470,18 @@ impl MochiConfig {
         self
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
-        validate_models([&self.companion_model, &self.specifier_model, &self.executor_model, &self.decider_model, &self.research_model, &self.enhancer_model, &self.clone_model])?;
+        validate_models([&self.specifier_model, &self.hardener_model, &self.executor_model, &self.decider_model, &self.research_model, &self.clone_model])?;
         if !(0.0..=1.0).contains(&self.confidence_threshold) { return Err(ConfigError::Invalid("confidence_threshold must be between 0.0 and 1.0".into())); }
-        if self.circuit_breaker_threshold == 0 || self.max_timeout_sec == 0 { return Err(ConfigError::Invalid("circuit_breaker_threshold and max_timeout_sec must be >= 1".into())); }
+        if self.max_timeout_sec == 0 { return Err(ConfigError::Invalid("max_timeout_sec must be >= 1".into())); }
         Ok(())
     }
     pub fn rag_db_path(&self) -> PathBuf { self.rag_db_path.clone() } pub fn rag_index_path(&self) -> PathBuf { self.rag_index_path.clone() }
     pub fn training_jsonl_path(&self) -> PathBuf { self.training_jsonl_path.clone() } pub fn ledger_path(&self) -> PathBuf { self.conversation_dir.join("ledger.json") }
-    pub fn companion_transcript_path(&self) -> PathBuf { self.conversation_dir.join("companion.jsonl") } pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations/research") }
-    pub fn fact_agent_transcript_path(&self) -> PathBuf { if self.project_id.is_some() { self.project_data_dir.join("project_fact.jsonl") } else { self.state_dir.join("project_fact.jsonl") } }
+    pub fn specifier_transcript_path(&self) -> PathBuf { self.conversation_dir.join("specifier.jsonl") }
+    pub fn hardener_transcript_path(&self, slug: &str) -> PathBuf {
+        self.conversation_dir.join(format!("subconversations/hardeners/{}.jsonl", sanitize_slug(slug)))
+    }
+    pub fn research_dir(&self) -> PathBuf { self.conversation_dir.join("subconversations/research") }
     pub fn project_session_id(&self, role: &str, instance: &str) -> String { format!("mochi:{}:project:{role}:{instance}", self.project_id.as_deref().unwrap_or(&self.project_name)) }
     pub fn project_scratchpad_dir(&self) -> PathBuf { self.project_data_dir.join("scratchpad") } pub fn conv_scratchpad_dir(&self) -> PathBuf { self.conversation_dir.join("scratchpad") }
     pub fn conv_assets_dir(&self) -> PathBuf { self.conversation_dir.join("assets") } pub fn tool_outputs_dir(&self) -> PathBuf { crate::tool_output::tool_outputs_dir(&self.conversation_dir) } pub fn ephemeral_extensions_dir(&self) -> PathBuf { self.conv_scratchpad_dir().join("extensions") }

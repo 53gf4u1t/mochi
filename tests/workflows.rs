@@ -3,33 +3,57 @@ mod common;
 use anyhow::Result;
 use async_trait::async_trait;
 use common::BasisEmbedder;
-use mochi::bg_worker::{BgMsg, SharedRag, resolve_user_escalation};
+use mochi::agent_runtime::{ProbeTamperError, StepStatus};
 use mochi::cache::SpecCache;
-use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
-use mochi::clone::{CloneBackend, CloneJudge, ConfidenceDecision};
+use mochi::clone::{
+    CloneBackend, CloneJudge, ConfidenceDecision, SharedRag, resolve_judge_escalation,
+};
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::embedder::Embedder;
 use mochi::executor::{ExecutorEvent, ExecutorLoop, ExecutorOutcome};
-use mochi::llm::{MockLlmClient, ResponseItem};
-use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
+use mochi::executor_pool::{ExecutorPool, FinalizeOutcome, PoolEvent, SendOutcome};
+use mochi::llm::{LlmClient, MockLlmClient, MockReply, ResponseItem};
+use mochi::probe::{CaseVisibility, CheckKind, ProbeRequest, ProbeSpec, SubjectiveEvaluator};
 use mochi::probe_runner::ProbeRunner;
 use mochi::rag::RagStore;
 use mochi::rust_probe::load_rust_probe_caged;
-use mochi::tui_state::PendingEscalation;
+use mochi::specifier::{Specifier, SpecifierEvent};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 
-struct CountingCloneBackend { calls: AtomicUsize }
+struct CountingCloneBackend {
+    calls: Arc<AtomicUsize>,
+}
+
+impl CountingCloneBackend {
+    fn new() -> (Self, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (Self { calls: Arc::clone(&calls) }, calls)
+    }
+}
+
 #[async_trait]
 impl CloneBackend for CountingCloneBackend {
     async fn predict(&self, _system: &str, _user: &str) -> Result<String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(r#"{"passed":true,"reasoning":"matches user taste"}"#.into())
     }
+}
+
+fn set_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn write_habit_adapter(path: &Path) -> Result<()> {
@@ -56,22 +80,23 @@ for line in sys.stdin:
     print(json.dumps({"id": req["id"], "ok": True, "output": {"items": list(items), "count": len(items)}, "metadata": {"rv": 1}}), flush=True)
 "#,
     )?;
+    set_executable(path)?;
     Ok(())
 }
 
-struct BugFixingSpecifier { appeals_seen: AtomicUsize, fixed_probe_dir: PathBuf, bin_dir: PathBuf }
-#[async_trait]
-impl SpecifierAdjudicator for BugFixingSpecifier {
-    async fn adjudicate(&self, appeal: &Appeal) -> Result<AppealResolution> {
-        self.appeals_seen.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(appeal.request_id, "check_after_add");
-        write_count_probe_folder(&self.fixed_probe_dir, 1)?;
-        let fixed = load_rust_probe_caged(&self.fixed_probe_dir, &self.bin_dir, None, true)?;
-        Ok(AppealResolution::ProbeFixed {
-            explanation: "Adding 1 habit makes count == 1, not 0".into(),
-            updated_probe: Some(Box::new(fixed)),
-        })
-    }
+fn write_placeholder_probe_rs(probe_dir: &Path, id: &str) -> Result<()> {
+    fs::create_dir_all(probe_dir)?;
+    fs::write(
+        probe_dir.join("probe.rs"),
+        format!("//! @id: {id}\n//! @summary: Verify {id}\nfn main() {{}}\n"),
+    )?;
+    let adapter = probe_dir.join("adapter");
+    fs::write(
+        &adapter,
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  rid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{\"id\":\"%s\",\"ok\":true,\"output\":{}}\\n' \"$rid\"\n  case \"$line\" in *'\"action\":\"finalize\"'*) exit 0;; esac\ndone\n",
+    )?;
+    set_executable(&adapter)?;
+    Ok(())
 }
 
 fn write_count_probe_folder(probe_dir: &Path, expected: usize) -> Result<()> {
@@ -79,7 +104,7 @@ fn write_count_probe_folder(probe_dir: &Path, expected: usize) -> Result<()> {
     let rs = r####"//! @id: habit-count
 //! @summary: Adding one habit sets count to expected
 //! @rationale: Verify stateful habit counter
-//! @context: Circuit breaker appeal test
+//! @context: Executor blocked & probe fix workflow test
 //! @stake: 5
 use std::io::{self, Read};
 fn main() {
@@ -102,12 +127,6 @@ fn main() {
         format!(r#"{{"action":"add","payload":{{"name":"hydrate"}},"expected":{{"count":{expected}}},"timeout_sec":5,"stake":5}}"#),
     )?;
     Ok(())
-}
-
-struct NoopSpec;
-#[async_trait]
-impl SpecifierAdjudicator for NoopSpec {
-    async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
 }
 
 #[tokio::test]
@@ -144,7 +163,8 @@ fn main() {
     let emb = BasisEmbedder;
     let mut store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
     store.add_message(&emb, "global", "default", "Minimal linear habit layout", "PASS", "Crisp single-column layout", "seed")?;
-    let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Likes minimalism", 0.75);
+    let (backend, _) = CountingCloneBackend::new();
+    let judge = CloneJudge::new(store, emb, backend, "Likes minimalism", 0.75);
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, dir.path());
     let mut spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
 
@@ -164,23 +184,26 @@ async fn workflow_rag_escalation_feedback_and_contradiction() -> Result<()> {
     let cfg = MochiConfig::for_workspace(dir.path());
     let emb = BasisEmbedder;
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
-    let judge = CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Local-first preference", 0.75);
+    let (b1, _) = CountingCloneBackend::new();
+    let judge = CloneJudge::new(store, emb, b1, "Local-first preference", 0.75);
 
     assert!(matches!(judge.judge("Require user login auth screen", "", &Value::Null, true).await?, ConfidenceDecision::EscalateToUser { .. }));
     let mut store2 = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
     mochi::clone_data::record_escalation_verdict(Some((&mut store2, &BasisEmbedder)), &cfg.training_jsonl_path(), "global", "judge", "Require user login auth screen", false, "Zero login wall")?;
-    let judge2 = CloneJudge::new(store2, BasisEmbedder, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Local-first preference", 0.75);
+    let (b2, _) = CountingCloneBackend::new();
+    let judge2 = CloneJudge::new(store2, BasisEmbedder, b2, "Local-first preference", 0.75);
     assert!(matches!(judge2.judge("Add login auth modal", "", &Value::Null, true).await?, ConfidenceDecision::TrustedVerdict { .. }));
 
     let mut store3 = RagStore::open(cfg.rag_db_path(), BasisEmbedder.dim())?;
     mochi::clone_data::record_escalation_verdict(Some((&mut store3, &BasisEmbedder)), &cfg.training_jsonl_path(), "global", "judge", "Add login auth screen for sync", true, "Sync needs auth")?;
-    let judge3 = CloneJudge::new(store3, BasisEmbedder, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Local-first preference", 0.75);
+    let (b3, _) = CountingCloneBackend::new();
+    let judge3 = CloneJudge::new(store3, BasisEmbedder, b3, "Local-first preference", 0.75);
     assert!(matches!(judge3.judge("User login auth gate", "", &Value::Null, true).await?, ConfidenceDecision::EscalateToUser { .. }));
     Ok(())
 }
 
 #[tokio::test]
-async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<()> {
+async fn workflow_executor_blocked_probe_fix_steps_and_self_pruning() -> Result<()> {
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     fs::create_dir_all(cfg.probes_dir())?;
@@ -191,44 +214,64 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
         probe_dir.join("adapter"),
         "#!/usr/bin/env python3\nimport json, sys\ncount = 0\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('op') == 'finalize':\n        print(json.dumps({'id': req['id'], 'ok': True, 'output': {'reset': True}, 'metadata': {}}), flush=True)\n        break\n    if req.get('action') == 'add': count += 1\n    print(json.dumps({'id': req['id'], 'ok': True, 'output': {'count': count}, 'metadata': {}}), flush=True)\n",
     )?;
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
-    let probe = load_rust_probe_caged(&probe_dir, &bin_dir, None, true)?;
+    set_executable(&probe_dir.join("adapter"))?;
+    let buggy_probe = load_rust_probe_caged(&probe_dir, &bin_dir, None, true)?;
 
-    let llm = MockLlmClient::new([
-        mochi::llm::MockReply(vec![
-            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-            ResponseItem::function_call("b0", "bash", r#"{"command":"echo inspect_probe_ok","timeout_sec":10,"reason":"inspect read-only probe and adapter"}"#),
+    // Run 1: Executor submits Turn-1 plan + update_steps, runs buggy probe, and reports a plain-text blocker to Specifier.
+    let llm1 = MockLlmClient::new([
+        MockReply(vec![
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"Inspect adapter and run habit_buggy_probe."}"#),
+            ResponseItem::function_call("st1", "update_steps", r#"{"steps":[{"title":"Verify habit count probe","status":"in_progress"}]}"#),
+            ResponseItem::function_call("b0", "bash", r#"{"command":"echo inspect_probe_ok","timeout_sec":10}"#),
         ]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b1", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 1"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 2"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b3", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 3"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b4", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 4"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b5", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe attempt 5"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("a1", "submit_appeal", r#"{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":true,"summary":"my bug in adapter","tried_and_failed":["retry adapter run"],"commands_run":["mochi probe run"],"observed_evidence":"my code failed with wrong count","flaw_analysis":"my code failed to increment properly","requested_resolution":"fix my code directly"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("a2", "submit_appeal", r#"{"probe_name":"habit_buggy_probe","request_id":"check_after_add","is_executor_fault":false,"summary":"Probe expects count==0 after 1 add","tried_and_failed":["Verified add increments count to 1"],"commands_run":["mochi probe run"],"observed_evidence":"expected count=0, got {\"count\":1}","flaw_analysis":"Adding 1 item implies count==1, contradicting probe expectation count==0","requested_resolution":"Update probe check to expect count==1"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b6", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"verify fixed probe passes"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b7", "bash", r#"{"command":"python3 -c \"print('x'*4000)\"","timeout_sec":5,"reason":"generate large output for prune test"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("mp1", "mark_prunable", r#"{"call_ids":["b7"],"note":"discarded verbose output"}"#)]),
-        mochi::llm::MockReply(vec![
-            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::function_call("d1", "done", r#"{"summary":"Passed probes after appeal & automatic KV GC","reason":"all probe checks passed cleanly after probe fix"}"#),
+        MockReply(vec![ResponseItem::function_call("b1", "bash", r#"{"command":"mochi probe run","timeout_sec":30}"#)]),
+        MockReply::from("Probe defect: adding 1 habit increments count to 1, but check_after_add expects count==0."),
+    ]);
+
+    let mut events1 = Vec::new();
+    let mut exec1 = ExecutorLoop::new(&cfg, &llm1, vec![buggy_probe], None)
+        .with_readonly_probe_paths(vec![probe_dir.clone()]);
+    let out1 = exec1.run("Build habit adapter", &mut |ev| events1.push(ev)).await?;
+    assert!(
+        matches!(out1, ExecutorOutcome::Blocked { ref message, turns: 3, .. } if message.contains("count==0")),
+        "expected Blocked escalation on buggy probe, got {out1:?}"
+    );
+    assert!(events1.iter().any(|e| matches!(
+        e,
+        ExecutorEvent::StepsUpdated { steps } if steps.len() == 1 && steps[0].status == StepStatus::InProgress
+    )));
+
+    // Specifier fixes the defective Probe expectation to count == 1 and resumes Executor on its persisted transcript.
+    write_count_probe_folder(&probe_dir, 1)?;
+    let fixed_probe = load_rust_probe_caged(&probe_dir, &bin_dir, None, true)?;
+
+    let llm2 = MockLlmClient::new([
+        MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30}"#)]),
+        MockReply(vec![ResponseItem::function_call("b3", "bash", r#"{"command":"python3 -c \"print('x'*8000)\"","timeout_sec":5}"#)]),
+        MockReply(vec![ResponseItem::function_call("mp1", "mark_prunable", r#"{"call_ids":["b3"],"note":"discarded verbose output"}"#)]),
+        MockReply(vec![
+            ResponseItem::function_call("st2", "update_steps", r#"{"steps":[{"title":"Verify habit count probe","status":"done"}]}"#),
+            ResponseItem::function_call("d1", "done", r#"{"summary":"Passed fixed habit_buggy_probe after automatic KV GC."}"#),
         ]),
     ]);
 
-    let specifier = BugFixingSpecifier { appeals_seen: AtomicUsize::new(0), fixed_probe_dir: probe_dir.clone(), bin_dir };
-    let mut events = Vec::new();
-    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &specifier).with_readonly_probe_paths(vec![probe_dir]);
-    let outcome = exec.run("Build habit adapter", &mut |ev| events.push(ev)).await?;
+    let mut events2 = Vec::new();
+    let mut exec2 = ExecutorLoop::new(&cfg, &llm2, vec![fixed_probe], None)
+        .with_readonly_probe_paths(vec![probe_dir]);
+    let out2 = exec2.run("Updated probe to expect count==1. Re-run and finish.", &mut |ev| events2.push(ev)).await?;
 
-    assert!(matches!(outcome, ExecutorOutcome::Done { turns: 12, self_prunes: 1, .. }));
-    assert_eq!(specifier.appeals_seen.load(Ordering::SeqCst), 1);
-    assert!(events.iter().any(|e| matches!(e, ExecutorEvent::CircuitTripped { streak: 5, .. })));
-    assert!(events.iter().any(|e| matches!(e, ExecutorEvent::SelfPruned { .. })));
-    for call in llm.recorded_calls().iter().skip(1) {
+    assert!(
+        matches!(out2, ExecutorOutcome::Passed { turns: 4, self_prunes: 1, .. }),
+        "expected Passed with 1 self-prune, got {out2:?}"
+    );
+    assert!(events2.iter().any(|e| matches!(e, ExecutorEvent::ProbeFinished { passed: true, .. })));
+    assert!(events2.iter().any(|e| matches!(e, ExecutorEvent::SelfPruned { .. })));
+    for call in llm2.recorded_calls().iter().skip(1) {
         let last_item = call.input.last().unwrap();
-        let is_tool_meter = last_item.is_function_call_output() && last_item.text().contains("[Turn ") && last_item.text().contains("Cost $0.0000");
-        let is_pruned_note = last_item.text().contains("Event: Prune Summary");
+        let is_tool_meter = last_item.is_function_call_output()
+            && last_item.text().contains("[Turn ")
+            && last_item.text().contains("Cost $0.0000");
+        let is_pruned_note = last_item.text().contains("[From: System | pruned]");
         assert!(is_tool_meter || is_pruned_note, "unexpected trailing item: {last_item:?}");
     }
     Ok(())
@@ -236,9 +279,6 @@ async fn workflow_executor_circuit_breaker_appeal_and_self_pruning() -> Result<(
 
 #[tokio::test]
 async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktree_wip() -> Result<()> {
-    use mochi::worktree::run_parallel_worktrees;
-    use std::process::Command;
-
     let dir = tempdir()?;
     let ws = dir.path();
     assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
@@ -249,71 +289,108 @@ async fn workflow_judge_high_stake_escalation_caches_verdict_and_resumes_worktre
     let mut cfg = MochiConfig::for_workspace(ws);
     cfg.conversation_id = Some("conv-wip-1".into());
     let taste_dir = cfg.probes_dir().join("taste_probe");
-    fs::create_dir_all(&taste_dir)?;
+    write_placeholder_probe_rs(&taste_dir, "taste-probe")?;
     write_habit_adapter(&taste_dir.join("adapter"))?;
 
     let emb = BasisEmbedder;
     let store = RagStore::open(cfg.rag_db_path(), emb.dim())?;
-    let judge: Arc<dyn mochi::probe::SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, CountingCloneBackend { calls: AtomicUsize::new(0) }, "Minimal", 0.75));
+    let (backend, clone_calls) = CountingCloneBackend::new();
+    let judge: Arc<dyn SubjectiveEvaluator> = Arc::new(CloneJudge::new(store, emb, backend, "Minimal", 0.75));
     let probe = ProbeSpec {
         name: "taste_probe".into(),
-        summary: None, context: None, spec_code: String::new(), probe_dir: Some(taste_dir), probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![],
+        summary: None, context: None, spec_code: String::new(), probe_dir: Some(taste_dir.clone()),
+        probe_source_path: Some(taste_dir.join("probe.rs")), probe_binary: None, probe_source_hash: None, constraints: vec![],
         requests: vec![ProbeRequest {
             id: "hero_vibe".into(), spec_code: "judge hero vibe".into(), action: "add".into(),
-            payload: serde_json::json!({"name": "hero"}), expected: Value::Null, visibility: mochi::probe::CaseVisibility::Public, intermediate_cleanup: None,
-            timeout_sec: 5, timeout_ms: None, stake: 9,
+            payload: serde_json::json!({"name": "hero"}), expected: Value::Null, visibility: CaseVisibility::Public,
+            intermediate_cleanup: None, timeout_sec: 5, timeout_ms: None, stake: 9,
             check: CheckKind::Subjective { rubric: "Unseen futuristic neon theme".into(), context: "hero".into() },
         }],
     };
 
-    // Run 1: Executor writes partial_work.txt inside its worktree, then pauses on Judge EscalatedToUser!
-    let llm1 = Arc::new(MockLlmClient::new([
-        mochi::llm::MockReply(vec![
-            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-            ResponseItem::function_call("b1", "bash", r#"{"command":"echo wip_saved > partial_work.txt","timeout_sec":5,"reason":"write partial deliverable to worktree"}"#),
+    // Run 1 writes partial_work.txt in its worktree and pauses on Judge escalation;
+    // Run 2 resumes the preserved WIP branch and finishes via SpecCache hit!
+    let llm = Arc::new(MockLlmClient::new([
+        MockReply(vec![
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"Write partial work and run taste_probe."}"#),
+            ResponseItem::function_call("b1", "bash", r#"{"command":"echo wip_saved > partial_work.txt","timeout_sec":5}"#),
         ]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30,"reason":"run probe to trigger subjective judge check"}"#)]),
+        MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run","timeout_sec":30}"#)]),
+        MockReply(vec![ResponseItem::function_call("d1", "done", r#"{"summary":"Verified taste via cached user verdict."}"#)]),
     ]));
-    let r1 = run_parallel_worktrees(&cfg, llm1, vec![(None, probe.clone())], Some(Arc::clone(&judge)), Arc::new(NoopSpec), "Verify taste", 1, None, None, None).await?;
-    let (esc_q, esc_c, esc_key) = match &r1[0].outcome {
-        ExecutorOutcome::EscalatedToUser { kind, probe_name, request_id, question, contradiction, cache_key, .. } => {
-            assert_eq!(kind, "judge"); assert_eq!(probe_name, "taste_probe"); assert_eq!(request_id, "hero_vibe");
-            assert!(cache_key.is_some(), "escalated Judge check must include cache_key");
-            (question.clone(), contradiction.clone(), cache_key.clone())
+
+    let mut pool = ExecutorPool::new(
+        cfg.clone(),
+        UserSettings::default(),
+        Arc::clone(&llm) as Arc<dyn LlmClient>,
+        None,
+        1,
+    )
+    .with_evaluator(Some(Arc::clone(&judge)));
+    pool.spawn_or_update("taste_probe", probe, taste_dir, "Verify taste".into())?;
+
+    let mut escalated = None;
+    let mut preserved = None;
+    while let Some(ev) = pool.recv_event().await {
+        if let PoolEvent::ExecutorEscalated { probe_name, escalation, preserved_branch, .. } = ev {
+            assert_eq!(probe_name, "taste_probe");
+            assert_eq!(escalation.probe_name, "taste_probe");
+            assert_eq!(escalation.request_id, "hero_vibe");
+            assert!(escalation.cache_key.is_some(), "escalated Judge check must include cache_key");
+            preserved = preserved_branch;
+            escalated = Some(escalation);
         }
-        other => panic!("expected Judge EscalatedToUser, got {other:?}"),
-    };
+    }
+    let esc = escalated.expect("expected PoolEvent::ExecutorEscalated");
+    assert!(preserved.is_some(), "paused worktree WIP branch must be preserved");
     assert!(!ws.join("partial_work.txt").exists(), "not merged yet while paused");
+    assert_eq!(clone_calls.load(Ordering::SeqCst), 1, "Clone called once for initial guess before escalation");
 
-    // User replies naturally -> decider LLM parses PASS, caches into SpecCache, emits direct ResumeExecutor!
-    let decider = MockLlmClient::new([ResponseItem::function_call("dv1", "decide_verdict", r#"{"passed":true,"reasoning":"Looks super crisp"}"#)]);
-    let (btx, mut brx) = tokio::sync::mpsc::unbounded_channel();
+    // User replies naturally -> decider classifies PASS, caches into SpecCache, and resumes ExecutorPool WIP branch!
+    let decider = MockLlmClient::new([
+        ResponseItem::function_call("dv1", "decide_verdict", r#"{"passed":true,"reasoning":"Looks super crisp"}"#),
+    ]);
     let shared_rag: SharedRag = Arc::new(Mutex::new(None));
-    let esc = PendingEscalation { kind: "judge".into(), probe_name: "taste_probe".into(), request_id: "hero_vibe".into(), question: esc_q, contradiction: esc_c, cache_key: esc_key, media_paths: vec![] };
-    let msg = resolve_user_escalation(&cfg, &UserSettings::default(), &decider, &shared_rag, "conv-wip-1", &esc, "Looks super crisp, ship it!", "Matches my Linear vibe", Some(&btx)).await;
-    assert!(msg.contains("PASS"));
-    assert!(matches!(brx.try_recv().unwrap(), BgMsg::ResumeExecutor { probe_name, .. } if probe_name == "taste_probe"));
+    let (passed, note, summary) = resolve_judge_escalation(
+        &cfg, &UserSettings::default(), &decider, &shared_rag, "conv-wip-1",
+        &esc, "Looks super crisp, ship it!", "Matches my Linear vibe",
+    ).await;
+    assert!(passed && summary.contains("PASS") && note.contains("PASS"));
 
-    // Run 2: Resumes the exact preserved WIP branch (partial_work.txt intact!), short-circuits in 0 LLM turns via SpecCache PASS, merges cleanly!
-    let llm2 = Arc::new(MockLlmClient::new(Vec::<&str>::new()));
-    let r2 = run_parallel_worktrees(&cfg, Arc::clone(&llm2) as Arc<dyn mochi::llm::LlmClient>, vec![(None, probe)], Some(judge), Arc::new(NoopSpec), "Resume", 1, None, None, None).await?;
-    assert!(r2[0].merged && r2[0].merge_conflict.is_none());
-    assert!(matches!(r2[0].outcome, ExecutorOutcome::Done { turns: 0, .. }), "Judge PASS resume must finish in 0 extra LLM turns");
-    assert_eq!(llm2.recorded_calls().len(), 0, "must not wake Executor LLM when SpecCache already makes all probes PASS");
+    assert_eq!(pool.send_message("taste_probe", &note)?, SendOutcome::DeliveredResumed);
+
+    let mut saw_cache_hit = false;
+    let mut finished_ok = false;
+    while let Some(ev) = pool.recv_event().await {
+        match ev {
+            PoolEvent::ExecutorEvent { event: ExecutorEvent::ProbeFinished { passed: true, cache_hits: 1, .. }, .. } => {
+                saw_cache_hit = true;
+            }
+            PoolEvent::ExecutorFinished { probe_name, passed: true, merged: true, conflict: None, turns, .. } => {
+                assert_eq!(probe_name, "taste_probe");
+                assert_eq!(turns, 1, "resumed WIP Executor should finish immediately on done via SpecCache");
+                finished_ok = true;
+            }
+            other => {
+                if let PoolEvent::ExecutorFailed { error, .. } = other {
+                    panic!("resumed Executor failed unexpectedly: {error}");
+                }
+            }
+        }
+    }
+    assert!(saw_cache_hit, "resumed Judge verification must hit SpecCache");
+    assert!(finished_ok, "resumed WIP Executor must pass and merge cleanly");
+    assert_eq!(clone_calls.load(Ordering::SeqCst), 1, "SpecCache PASS must avoid re-calling Clone backend");
     assert_eq!(fs::read_to_string(ws.join("partial_work.txt"))?.trim(), "wip_saved");
     Ok(())
 }
 
 #[tokio::test]
-async fn workflow_freehand_specifier_creates_rust_probe_and_self_prunes() -> Result<()> {
-    use mochi::companion::Companion;
-    use mochi::probe_hub::PlanEvent;
-    use std::sync::Arc;
-
+async fn workflow_freehand_specifier_hardener_executor_and_self_pruning() -> Result<()> {
     let dir = tempdir()?;
     let mut cfg = MochiConfig::for_workspace(dir.path());
-    cfg.max_hardening_rounds = 0; // focus this test on Companion -> Specifier v1 authoring & self-pruning
-    let probe_dir = dir.path().join(".mochi/probes/smoke_rs_probe");
+    cfg.extensions_settings.auto_evolve = false;
+    let probe_dir = cfg.probes_dir().join("smoke_rs_probe");
     let probe_src = probe_dir.join("probe.rs");
     let good_rust_src = r####"//! @id: smoke-rust-probe
 //! @summary: Zero-dependency compiled Rust probe check
@@ -338,76 +415,116 @@ fn main() {
         d = probe_dir.display(), rs = probe_src.display()
     );
     let fix_cmd = format!("rm -f {}/Cargo.toml", probe_dir.display());
-    let plan_args = serde_json::json!({
-        "upsert_probes": [{
-            "probe_name": "smoke_rs_probe", "stake": 9,
-            "objective": "Verify zero-dependency Rust probe check", "why": "Fast compile and deterministic check",
-            "known_facts": [], "hypotheses": [], "artifacts": [],
-            "requirements": ["Compile zero-dependency Rust probe"], "non_goals": [],
-            "expected_output": "Compiled probe binary", "done_when": ["smoke_rs_probe.rs compiles and passes --describe"]
-        }],
-        "remove_probes": [],
-        "prohibitions": [],
-        "summary": "Planned smoke_rs_probe covering all requirements"
-    }).to_string();
-    let mock = Arc::new(MockLlmClient::new([
-        // Companion commits probe plan directly
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("c_plan", "commit_probe_plan", plan_args)),
-        // Per-Probe Specifier runs Turn-1 plan + 2 parallel bash calls, marks noisy output prunable, writes bad metadata -> Turn-2 plan + rejected -> fixes -> publishes valid v1:
-        mochi::llm::MockReply(vec![
-            mochi::llm::ResponseItem::function_call("sp1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-            mochi::llm::ResponseItem::function_call("s_ls1", "bash", serde_json::json!({"command": "echo inspect_ok", "timeout_sec": 5, "reason": "check workspace readiness"}).to_string()),
-            mochi::llm::ResponseItem::function_call("s_ls2", "bash", serde_json::json!({"command": "python3 -c \"print('parallel_ok ' + 'z'*4000)\"", "timeout_sec": 5, "reason": "inspect parallel output"}).to_string()),
-        ]),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_mark", "mark_prunable", r#"{"call_ids":["s_ls2"],"note":"parallel check done","reason":"noisy output no longer needed"}"#)),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10, "reason": "write initial probe source"}).to_string())),
-        mochi::llm::MockReply(vec![
-            mochi::llm::ResponseItem::function_call("sp2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            mochi::llm::ResponseItem::function_call("s_pub1", "publish_probe", r#"{"summary":"Premature v1 with bad metadata","baseline_already_passing":false,"smoke_observed":{"r1":{"ok":true}}}"#),
-        ]),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 10, "reason": "fix probe metadata headers"}).to_string())),
-        mochi::llm::MockReply::from(mochi::llm::ResponseItem::function_call("s_pub2", "publish_probe", r#"{"summary":"Fixed metadata and compiled smoke_rs_probe.rs","baseline_already_passing":false,"smoke_observed":{"r1":{"ok":true}}}"#)),
-    ]));
 
-    let mut comp = Companion::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn mochi::llm::LlmClient>, None)
-        .with_headless(true);
-    let mut events = Vec::new();
-    let (summary, probes) = comp
-        .run_headless_plan(
-            "Turn #1: User chose zero-dependency Rust probe checks (Note: fast compile).",
-            |e| events.push(e),
-        )
+    let mock = Arc::new(
+        MockLlmClient::new(Vec::<MockReply>::new())
+            .with_responses_for(":specifier:", [
+                // Turn 1: plan + 2 parallel bash calls (one noisy for self-prune test)
+                MockReply(vec![
+                    ResponseItem::function_call("sp1", "plan", r#"{"plan":"Inspect workspace, author smoke_rs_probe, consult Hardener, and publish."}"#),
+                    ResponseItem::function_call("s_ls1", "bash", r#"{"command":"echo inspect_ok","timeout_sec":5}"#),
+                    ResponseItem::function_call("s_ls2", "bash", r#"{"command":"python3 -c \"print('parallel_ok ' + 'z'*8000)\"","timeout_sec":5}"#),
+                ]),
+                // Turn 2: mark noisy output prunable + write probe folder with forbidden Cargo.toml
+                MockReply(vec![
+                    ResponseItem::function_call("s_mark", "mark_prunable", r#"{"call_ids":["s_ls2"],"note":"parallel check done"}"#),
+                    ResponseItem::function_call("s_bad", "bash", serde_json::json!({"command": bad_cmd, "timeout_sec": 10}).to_string()),
+                ]),
+                // Turn 3 (after automatic KV-cache GC): premature publish_probe BEFORE consulting Hardener -> Gate 2 rejects!
+                MockReply::from(ResponseItem::function_call(
+                    "s_pub0", "publish_probe",
+                    r#"{"probe_name":"smoke_rs_probe","stake":9,"smoke_observed":{"r1":{"ok":true}},"baseline_already_passing":false}"#,
+                )),
+                // Turn 4: consult Hardener via message_hardener
+                MockReply::from(ResponseItem::function_call(
+                    "s_hard", "message_hardener",
+                    r#"{"message":"Review smoke_rs_probe checking ready.txt via adapter."}"#,
+                )),
+                // Turn 5: publish_probe with Cargo.toml present -> Gate 4 rejects ("NOT a Cargo crate")!
+                MockReply::from(ResponseItem::function_call(
+                    "s_pub1", "publish_probe",
+                    r#"{"probe_name":"smoke_rs_probe","stake":9,"smoke_observed":{"r1":{"ok":true}},"baseline_already_passing":false}"#,
+                )),
+                // Turn 6: remove Cargo.toml
+                MockReply::from(ResponseItem::function_call(
+                    "s_fix", "bash", serde_json::json!({"command": fix_cmd, "timeout_sec": 10}).to_string(),
+                )),
+                // Turn 7: publish_probe succeeds and immediately spawns worktree Executor!
+                MockReply::from(ResponseItem::function_call(
+                    "s_pub2", "publish_probe",
+                    r#"{"probe_name":"smoke_rs_probe","stake":9,"smoke_observed":{"r1":{"ok":true}},"baseline_already_passing":false}"#,
+                )),
+                // Turn 8: brief user update while Executor runs in background
+                MockReply::from("Published smoke_rs_probe; executor is creating ready.txt."),
+                // Turn 9: final confirmation once Executor passes and merges
+                MockReply::from("smoke_rs_probe verified and merged cleanly."),
+            ])
+            .with_responses_for(":hardener:", [
+                MockReply::from("Reviewed smoke_rs_probe. Ensure Cargo.toml is removed; baseline falsification looks solid."),
+            ])
+            .with_responses_for(":executor:", [
+                MockReply(vec![
+                    ResponseItem::function_call("ep1", "plan", r#"{"plan":"Create ready.txt and verify smoke_rs_probe."}"#),
+                    ResponseItem::function_call("eb1", "bash", r#"{"command":"touch ready.txt && mochi probe run","timeout_sec":30}"#),
+                ]),
+                MockReply::from(ResponseItem::function_call("ed1", "done", r#"{"summary":"Created ready.txt and verified smoke_rs_probe passes."}"#)),
+            ]),
+    );
+
+    let events: Arc<Mutex<Vec<SpecifierEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = Arc::clone(&events);
+    let mut spec = Specifier::new(cfg.clone(), UserSettings::default(), Arc::clone(&mock) as Arc<dyn LlmClient>)?
+        .with_event_callback(Arc::new(move |ev| ev_sink.lock().unwrap().push(ev)));
+
+    let mut final_out = spec
+        .run_user_message("Create ready.txt and verify it with a zero-dependency Rust probe.", &[])
         .await?;
-    assert!(summary.contains("smoke_rs_probe"));
-    assert_eq!(probes.len(), 1);
-    assert_eq!(probes[0].1.name, "smoke_rs_probe");
-    assert!(probes[0].1.probe_binary.is_some());
-    // Verify Companion saw [Existing Probes], Specifier ran BOTH same-turn parallel bash calls, and received LEDGER VALIDATION FAILED!
-    assert!(events.iter().any(|e| matches!(e, PlanEvent::Finished { probes_found: 1, .. })));
-    let calls: Vec<_> = mock.recorded_calls().into_iter().filter(|c| !c.session_id.as_deref().unwrap_or("").contains("intent_tracker")).collect();
-    assert!(calls[0].tools.iter().any(|t| t.name == "bash"), "Unified Companion has offline read-only bash");
-    assert!(calls[0].input[0].text().contains("[Message from: User |"));
-    assert!(!calls[0].input[0].text().contains("[Existing Probes: none]"));
-    let p2_turn2_in = &calls[2].input;
-    assert!(p2_turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "s_ls1")));
-    assert!(p2_turn2_in.iter().any(|it| matches!(it, mochi::llm::ResponseItem::FunctionCallOutput { call_id, output } if call_id == "s_ls2" && output.contains("parallel_ok"))));
-    assert!(calls[5].input.last().unwrap().text().contains("NOT a Cargo crate"));
+    while let Some(ev) = spec.wait_next_pool_event().await {
+        if let Some(out) = spec.handle_background_event(ev, None).await? {
+            final_out = out;
+        }
+    }
+
+    assert!(final_out.assistant_text.contains("smoke_rs_probe"));
+    assert_eq!(final_out.probes_total, 1);
+    assert_eq!(final_out.probes_passed, 1);
+    assert!(final_out.self_prunes >= 1, "expected automatic KV-cache self-prune");
+    assert!(final_out.walkthrough.is_some(), "expected WalkthroughReport after all probes passed");
+    assert!(dir.path().join("ready.txt").is_file(), "Executor worktree merge must land ready.txt in workspace");
+
+    let recorded_events = events.lock().unwrap().clone();
+    assert!(recorded_events.iter().any(|e| matches!(e, SpecifierEvent::HardenerReply { .. })));
+    assert!(recorded_events.iter().any(|e| matches!(e, SpecifierEvent::ProbePublished { probe_name, is_update: false } if probe_name == "smoke_rs_probe")));
+    assert!(recorded_events.iter().any(|e| matches!(e, SpecifierEvent::ExecutorFinished { probe_name, passed: true, merged: true, .. } if probe_name == "smoke_rs_probe")));
+    assert!(recorded_events.iter().any(|e| matches!(e, SpecifierEvent::WalkthroughReady(_))));
+
+    // Verify Specifier wire contracts: RO bash, [From: User |], parallel bash outputs, Hardener gate, and Cargo.toml rejection
+    let spec_calls: Vec<_> = mock
+        .recorded_calls()
+        .into_iter()
+        .filter(|c| c.session_id.as_deref().unwrap_or("").contains(":specifier:"))
+        .collect();
+    assert!(spec_calls[0].tools.iter().any(|t| t.name == "bash"), "Unified Specifier has RO workspace bash");
+    assert!(spec_calls[0].input[0].text().contains("[From: User |"));
+    let turn2_in = &spec_calls[1].input;
+    assert!(turn2_in.iter().any(|it| matches!(it, ResponseItem::FunctionCallOutput { call_id, .. } if call_id == "s_ls1")));
+    assert!(turn2_in.iter().any(|it| matches!(it, ResponseItem::FunctionCallOutput { call_id, output } if call_id == "s_ls2" && output.contains("parallel_ok"))));
+    assert!(spec_calls[3].input.last().unwrap().text().contains("Consult Hardener"));
+    assert!(spec_calls[5].input.last().unwrap().text().contains("NOT a Cargo crate"));
+
     // Programmatic LivingLedger reconciliation from runtime-managed meta.json
     let ledger = mochi::ledger::LivingLedger::load(cfg.ledger_path())?;
     assert_eq!(ledger.requirements.len(), 1);
-    assert_eq!(ledger.requirements[0].id, "smoke_rs_probe");
+    assert_eq!(ledger.requirements[0].id, "smoke-rust-probe");
     assert_eq!(ledger.requirements[0].probe_name.as_deref(), Some("smoke_rs_probe"));
     assert_eq!(ledger.requirements[0].stake, 9);
     assert!(ledger.requirements[0].is_high_stake());
+    assert_eq!(ledger.requirements[0].status, mochi::ledger::RequirementStatus::Pass);
     Ok(())
 }
 
 #[tokio::test]
 async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<()> {
-    use mochi::worktree::run_parallel_worktrees;
-    use std::process::Command;
-    use std::sync::Arc;
-
     let dir = tempdir()?;
     let ws = dir.path();
     assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
@@ -416,31 +533,60 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
     assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(ws).status()?.success());
 
     let cfg = MochiConfig::for_workspace(ws);
-    let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-    ];
+    let alpha_dir = cfg.probes_dir().join("probe_alpha");
+    let beta_dir = cfg.probes_dir().join("probe_beta");
+    write_placeholder_probe_rs(&alpha_dir, "probe-alpha")?;
+    write_placeholder_probe_rs(&beta_dir, "probe-beta")?;
+
+    let alpha_spec = ProbeSpec {
+        name: "probe_alpha".into(), summary: None, context: None, spec_code: String::new(),
+        probe_dir: Some(alpha_dir.clone()), probe_source_path: Some(alpha_dir.join("probe.rs")),
+        probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![],
+    };
+    let beta_spec = ProbeSpec {
+        name: "probe_beta".into(), summary: None, context: None, spec_code: String::new(),
+        probe_dir: Some(beta_dir.clone()), probe_source_path: Some(beta_dir.join("probe.rs")),
+        probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![],
+    };
 
     // Per-session deterministic mock queues so both parallel worktree Executors run concurrently with zero FIFO race!
-    let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
-    let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
-    let llm: Arc<dyn mochi::llm::LlmClient> = Arc::new(
+    let llm: Arc<dyn LlmClient> = Arc::new(
         MockLlmClient::new(Vec::<Vec<ResponseItem>>::new())
             .with_responses_for("probe_alpha", [
-                vec![p1.clone(), ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha deliverable"}"#)],
-                vec![p2.clone(), ResponseItem::function_call("d1", "done", r#"{"summary":"alpha done cleanly","reason":"alpha.txt created and verified in worktree"}"#)],
+                vec![
+                    ResponseItem::function_call("p1", "plan", r#"{"plan":"Create alpha.txt."}"#),
+                    ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5}"#),
+                ],
+                vec![ResponseItem::function_call("d1", "done", r#"{"summary":"alpha done cleanly"}"#)],
             ])
             .with_responses_for("probe_beta", [
-                vec![p1, ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta deliverable"}"#)],
-                vec![p2, ResponseItem::function_call("d2", "done", r#"{"summary":"beta done cleanly","reason":"beta.txt created and verified in worktree"}"#)],
+                vec![
+                    ResponseItem::function_call("p2", "plan", r#"{"plan":"Create beta.txt."}"#),
+                    ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5}"#),
+                ],
+                vec![ResponseItem::function_call("d2", "done", r#"{"summary":"beta done cleanly"}"#)],
             ]),
     );
 
-    let results = run_parallel_worktrees(
-        &cfg, llm, probes, None, Arc::new(NoopSpec), "Create independent files in parallel worktrees", 2, None, None, None,
-    ).await?;
-    assert_eq!(results.len(), 2);
-    assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()));
+    let mut pool = ExecutorPool::new(cfg.clone(), UserSettings::default(), llm, None, 2).with_evaluator(None);
+    pool.spawn_or_update("probe_alpha", alpha_spec, alpha_dir, "Create alpha.txt".into())?;
+    pool.spawn_or_update("probe_beta", beta_spec, beta_dir, "Create beta.txt".into())?;
+
+    let mut finished = Vec::new();
+    let mut failed = Vec::new();
+    while let Some(ev) = pool.recv_event().await {
+        match ev {
+            PoolEvent::ExecutorFinished { probe_name, passed, merged, conflict, .. } => {
+                finished.push((probe_name, passed, merged, conflict));
+            }
+            PoolEvent::ExecutorFailed { probe_name, error } => failed.push((probe_name, error)),
+            _ => {}
+        }
+    }
+    assert!(failed.is_empty(), "executor failures: {failed:#?}");
+    assert_eq!(finished.len(), 2);
+    assert!(finished.iter().all(|(_, passed, merged, conflict)| *passed && *merged && conflict.is_none()), "{finished:?}");
+    assert!(matches!(pool.finalize_all("Create independent files in parallel worktrees").await?, FinalizeOutcome::Verified(_)));
     assert!(ws.join("alpha.txt").exists());
     assert!(ws.join("beta.txt").exists());
 
@@ -454,10 +600,6 @@ async fn workflow_parallel_git_worktree_executors_merge_and_cleanup() -> Result<
 
 #[tokio::test]
 async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Result<()> {
-    use mochi::worktree::run_parallel_worktrees;
-    use std::process::Command;
-    use std::sync::Arc;
-
     let dir = tempdir()?;
     let ws = dir.path();
     assert!(Command::new("git").args(["init", "-q"]).current_dir(ws).status()?.success());
@@ -466,50 +608,87 @@ async fn workflow_parallel_worktree_conflict_resolved_by_merger_executor() -> Re
     assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(ws).status()?.success());
 
     let cfg = MochiConfig::for_workspace(ws);
-    let probes = vec![
-        (None, ProbeSpec { name: "probe_one".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_two".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-    ];
+    let one_dir = cfg.probes_dir().join("probe_one");
+    let two_dir = cfg.probes_dir().join("probe_two");
+    write_placeholder_probe_rs(&one_dir, "probe-one")?;
+    write_placeholder_probe_rs(&two_dir, "probe-two")?;
 
-    // 2 sequential worktrees (max_parallel=1 so mock turn order is deterministic) both edit shared.txt -> merge conflict
-    // -> Merger Executor runs automatically to reconcile both changes and call done!
-    let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
-    let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
-    let llm = Arc::new(MockLlmClient::new([
-        vec![p1.clone(), ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > shared.txt","timeout_sec":5,"reason":"write alpha to shared.txt"}"#)],
-        vec![p2.clone(), ResponseItem::function_call("d1", "done", r#"{"summary":"one done cleanly","reason":"alpha written to shared.txt in worktree"}"#)],
-        vec![p1.clone(), ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > shared.txt","timeout_sec":5,"reason":"write beta to shared.txt"}"#)],
-        vec![p2.clone(), ResponseItem::function_call("d2", "done", r#"{"summary":"two done cleanly","reason":"beta written to shared.txt in worktree"}"#)],
-        // Merger Executor turns:
-        vec![p1, ResponseItem::function_call("b3", "bash", r#"{"command":"printf 'alpha\nbeta\n' > shared.txt","timeout_sec":5,"reason":"merge alpha and beta lines"}"#)],
-        vec![p2, ResponseItem::function_call("d3", "done", r#"{"summary":"merged alpha and beta cleanly","reason":"resolved conflict in shared.txt preserving both lines"}"#)],
-    ]));
+    let one_spec = ProbeSpec {
+        name: "probe_one".into(), summary: None, context: None, spec_code: String::new(),
+        probe_dir: Some(one_dir.clone()), probe_source_path: Some(one_dir.join("probe.rs")),
+        probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![],
+    };
+    let two_spec = ProbeSpec {
+        name: "probe_two".into(), summary: None, context: None, spec_code: String::new(),
+        probe_dir: Some(two_dir.clone()), probe_source_path: Some(two_dir.join("probe.rs")),
+        probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![],
+    };
 
-    let results = run_parallel_worktrees(
-        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>, probes, None, Arc::new(NoopSpec), "Combine alpha and beta into shared.txt", 1, None, None, None,
-    ).await?;
-    assert_eq!(results.len(), 2);
-    assert!(results.iter().all(|r| r.merged && r.merge_conflict.is_none()), "Merger Executor must resolve conflict: {results:?}");
+    // Both worktrees branch off initial HEAD concurrently (brief sleep guarantees both allocate before either merges)
+    // and edit shared.txt -> merge conflict -> finalize_all runs Merger Executor to reconcile both changes!
+    let llm = Arc::new(
+        MockLlmClient::new(Vec::<Vec<ResponseItem>>::new())
+            .with_responses_for("probe_one", [
+                vec![
+                    ResponseItem::function_call("p1", "plan", r#"{"plan":"Write alpha to shared.txt."}"#),
+                    ResponseItem::function_call("b1", "bash", r#"{"command":"sleep 0.25 && echo alpha > shared.txt","timeout_sec":5}"#),
+                ],
+                vec![ResponseItem::function_call("d1", "done", r#"{"summary":"one done cleanly"}"#)],
+            ])
+            .with_responses_for("probe_two", [
+                vec![
+                    ResponseItem::function_call("p2", "plan", r#"{"plan":"Write beta to shared.txt."}"#),
+                    ResponseItem::function_call("b2", "bash", r#"{"command":"sleep 0.25 && echo beta > shared.txt","timeout_sec":5}"#),
+                ],
+                vec![ResponseItem::function_call("d2", "done", r#"{"summary":"two done cleanly"}"#)],
+            ])
+            .with_responses_for("merger", [
+                vec![
+                    ResponseItem::function_call("pm", "plan", r#"{"plan":"Reconcile alpha and beta in shared.txt."}"#),
+                    ResponseItem::function_call("bm", "bash", r#"{"command":"printf 'alpha\nbeta\n' > shared.txt","timeout_sec":5}"#),
+                ],
+                vec![ResponseItem::function_call("dm", "done", r#"{"summary":"merged alpha and beta cleanly"}"#)],
+            ]),
+    );
+
+    let mut pool = ExecutorPool::new(cfg.clone(), UserSettings::default(), Arc::clone(&llm) as Arc<dyn LlmClient>, None, 2)
+        .with_evaluator(None);
+    pool.spawn_or_update("probe_one", one_spec, one_dir, "Write alpha to shared.txt".into())?;
+    pool.spawn_or_update("probe_two", two_spec, two_dir, "Write beta to shared.txt".into())?;
+
+    let mut saw_conflict = false;
+    while let Some(ev) = pool.recv_event().await {
+        if let PoolEvent::ExecutorFinished { passed: true, merged: false, conflict: Some(_), .. } = ev {
+            saw_conflict = true;
+        }
+    }
+    assert!(saw_conflict, "concurrent edits to shared.txt must trigger a merge conflict for Merger Executor");
+
+    let fin = pool.finalize_all("Combine alpha and beta into shared.txt").await?;
+    assert!(matches!(fin, FinalizeOutcome::Verified(_)), "Merger Executor must resolve conflict cleanly: {fin:?}");
     let merged_txt = fs::read_to_string(ws.join("shared.txt"))?;
     assert!(merged_txt.contains("alpha") && merged_txt.contains("beta"), "reconciled file missing content: {merged_txt:?}");
-    // Verify Merger Executor ran with the conflicting branch context and deleted wip branches after merge
-    let calls = llm.recorded_calls();
-    assert_eq!(calls.len(), 6);
-    assert!(format!("{:?}", calls[4].input).contains("probe_two"), "Merger Executor must receive conflicting branch name");
+
+    let merger_calls: Vec<_> = llm
+        .recorded_calls()
+        .into_iter()
+        .filter(|c| c.session_id.as_deref().unwrap_or("").contains("merger"))
+        .collect();
+    assert_eq!(merger_calls.len(), 2, "Merger Executor should run 2 turns");
+    assert!(format!("{:?}", merger_calls[0].input).contains("mochi/wip-"), "Merger Executor must receive conflicting wip branch");
+
     let branches = String::from_utf8_lossy(&Command::new("git").args(["-C", &ws.display().to_string(), "branch"]).output()?.stdout).to_string();
     assert!(!branches.contains("mochi/wip-"), "merged wip branches must be cleaned up, got: {branches}");
     Ok(())
 }
 
 #[tokio::test]
-async fn workflow_anti_spin_gate_json_notice_and_probe_tamper_fail_closed() -> Result<()> {
-    // Part A (B2 Option 1): `--json` emits RuntimeNotice on CircuitBreaker trip, anti-spin gate blocks
-    // 5th identical unchanged `mochi probe run --json` at `threshold * 2 = 4`, and a real workspace edit unlocks it!
+async fn workflow_executor_loop_breaker_recovery_and_probe_tamper_fail_closed() -> Result<()> {
+    // Part A: RejectedCallBreaker redirects after 3 identical failing bash calls, and a real fix recovers cleanly.
     let dir = tempdir()?;
     let ws = dir.path();
     fs::write(ws.join("answer.txt"), "0\n")?;
-    let mut cfg = MochiConfig::for_workspace(ws);
-    cfg.circuit_breaker_threshold = 2;
+    let cfg = MochiConfig::for_workspace(ws);
     fs::create_dir_all(cfg.probes_dir())?;
     let probe_dir = cfg.probes_dir().join("ans_probe");
     fs::create_dir_all(probe_dir.join("public"))?;
@@ -518,7 +697,7 @@ async fn workflow_anti_spin_gate_json_notice_and_probe_tamper_fail_closed() -> R
         probe_dir.join("probe.rs"),
         r####"//! @id: ans-probe
 //! @summary: Verify answer.txt holds 42
-//! @rationale: Anti-spin gate integration test
+//! @rationale: Loop breaker and tamper fail-closed integration test
 //! @stake: 5
 use std::io::{self, Read};
 fn main() {
@@ -537,35 +716,32 @@ fn main() {
         probe_dir.join("adapter"),
         "#!/usr/bin/env python3\nimport json, os, sys\nws = os.environ.get('MOCHI_WORKSPACE', os.getcwd())\nfor l in sys.stdin:\n r = json.loads(l)\n if r.get('op') == 'finalize': print(json.dumps({'id': r['id'], 'ok': True, 'output': {}}), flush=True); break\n v = int(open(os.path.join(ws, 'answer.txt')).read().strip())\n print(json.dumps({'id': r['id'], 'ok': True, 'output': {'val': v}}), flush=True)\n",
     )?;
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    set_executable(&probe_dir.join("adapter"))?;
     let probe = load_rust_probe_caged(&probe_dir, &bin_dir, None, true)?;
 
     let llm = MockLlmClient::new([
-        mochi::llm::MockReply(vec![
-            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-            ResponseItem::function_call("b1", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"baseline check 1"}"#),
+        MockReply(vec![
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"Update answer.txt to 42 and verify ans_probe."}"#),
+            ResponseItem::function_call("b1", "bash", r#"{"command":"false","timeout_sec":5}"#),
         ]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 2 trips breaker"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b3", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 3"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b4", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 4 hits anti-spin threshold"}"#)]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("b5", "bash", r#"{"command":"mochi probe run --json","timeout_sec":30,"reason":"check 5 must hit anti-spin gate"}"#)]),
-        mochi::llm::MockReply(vec![
-            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::function_call("b6", "bash", r#"{"command":"printf '42\n' > answer.txt && mochi probe run","timeout_sec":30,"reason":"fix workspace and verify probe unlocks"}"#),
-        ]),
-        mochi::llm::MockReply(vec![ResponseItem::function_call("d1", "done", r#"{"summary":"Updated answer.txt to 42 and verified ans_probe passes"}"#)]),
+        MockReply(vec![ResponseItem::function_call("b2", "bash", r#"{"command":"false","timeout_sec":5}"#)]),
+        MockReply(vec![ResponseItem::function_call("b3", "bash", r#"{"command":"false","timeout_sec":5}"#)]),
+        MockReply(vec![ResponseItem::function_call("b4", "bash", r#"{"command":"printf '42\n' > answer.txt && mochi probe run","timeout_sec":30}"#)]),
+        MockReply(vec![ResponseItem::function_call("d1", "done", r#"{"summary":"Updated answer.txt to 42 and verified ans_probe passes."}"#)]),
     ]);
     let mut events = Vec::new();
-    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe.clone()], None, &NoopSpec).with_readonly_probe_paths(vec![probe_dir.clone()]);
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None)
+        .with_readonly_probe_paths(vec![probe_dir.clone()]);
     let outcome = exec.run("Make answer.txt contain 42", &mut |ev| events.push(ev)).await?;
-    assert!(matches!(outcome, ExecutorOutcome::Done { .. }), "expected Done after edit unlocked anti-spin gate, got {outcome:?}");
-
+    assert!(matches!(outcome, ExecutorOutcome::Passed { .. }), "expected Passed after recovering from loop redirect, got {outcome:?}");
     let all_inputs: String = llm.recorded_calls().iter().flat_map(|c| c.input.iter()).map(|it| it.text()).collect::<Vec<_>>().join("\n");
-    assert!(all_inputs.contains("CIRCUIT_BREAKER_TRIPPED") && all_inputs.contains("Event: Runtime Notice"), "--json trip must inject RuntimeNotice envelope");
-    assert!(all_inputs.contains("ANTI-SPIN GATE"), "5th unchanged failing probe run must be structurally blocked by ANTI-SPIN GATE");
+    assert!(
+        all_inputs.contains("Same failing `bash` command repeated 3 times"),
+        "3rd identical failing bash call must inject RejectedCallBreaker redirect"
+    );
+    assert_eq!(fs::read_to_string(ws.join("answer.txt"))?.trim(), "42");
 
-    // Part B (A2.1): ProbeTamperError must fail closed inside ExecutorLoop (never swallowed into bash output or soft done rejection)!
+    // Part B: ProbeTamperError must fail closed inside ExecutorLoop (never swallowed into bash output or soft done rejection)!
     let dir2 = tempdir()?;
     let ws2 = dir2.path();
     fs::write(ws2.join("answer.txt"), "42\n")?;
@@ -579,28 +755,24 @@ fn main() {
     fs::copy(probe_dir.join("adapter"), pdir2.join("adapter"))?;
     let probe2 = load_rust_probe_caged(&pdir2, &cfg2.cache_dir.join("probe_bins"), None, false)?;
 
-    // Tamper probe.rs right before `done` (simulating out-of-band tamper): `try_finalize_done` MUST propagate `ProbeTamperError` as `Err`!
+    // Tamper probe.rs right before `done` (simulating out-of-band tamper): `ExecutorLoop` MUST propagate `ProbeTamperError` as `Err`!
     let pdir2_hook = pdir2.clone();
     struct TamperingMock {
-        calls: std::sync::atomic::AtomicUsize,
+        calls: AtomicUsize,
         pdir: PathBuf,
     }
     #[async_trait]
-    impl mochi::llm::LlmClient for TamperingMock {
+    impl LlmClient for TamperingMock {
         async fn respond(&self, _req: mochi::llm::ResponseRequest<'_>) -> Result<mochi::llm::ModelResponse> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             let output = match n {
                 0 => vec![
-                    ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-                    ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok","timeout_sec":5,"reason":"recon"}"#),
+                    ResponseItem::function_call("p1", "plan", r#"{"plan":"Verify probe integrity."}"#),
+                    ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok","timeout_sec":5}"#),
                 ],
                 _ => {
-                    // Unauthorized modification to probe.rs outside ProbeWriteGuard
                     let _ = fs::write(self.pdir.join("probe.rs"), "// TAMPERED\nfn main() {}\n");
-                    vec![
-                        ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-                        ResponseItem::function_call("d1", "done", r#"{"summary":"Attempting done after unauthorized probe tamper"}"#),
-                    ]
+                    vec![ResponseItem::function_call("d1", "done", r#"{"summary":"Attempting done after unauthorized probe tamper."}"#)]
                 }
             };
             Ok(mochi::llm::ModelResponse {
@@ -609,17 +781,18 @@ fn main() {
             })
         }
         async fn decide_batch(
-            &self, _model: &str, _state: serde_json::Value, questions: &[mochi::llm::DecisionChoice<'_>], _session_id: Option<&str>,
+            &self, _model: &str, _state: Value, questions: &[mochi::llm::DecisionChoice<'_>], _session_id: Option<&str>,
         ) -> Result<Option<mochi::llm::DecisionBatch>> {
             Ok(Some(mochi::llm::DecisionBatch::from_scores(questions.iter().map(|q| (q.id.to_string(), 0.99)).collect())))
         }
     }
     let t_llm = TamperingMock { calls: AtomicUsize::new(0), pdir: pdir2_hook };
-    let mut exec2 = ExecutorLoop::new(&cfg2, &t_llm, vec![probe2], None, &NoopSpec).with_readonly_probe_paths(vec![pdir2]);
+    let mut exec2 = ExecutorLoop::new(&cfg2, &t_llm, vec![probe2], None)
+        .with_readonly_probe_paths(vec![pdir2]);
     let tamper_err = exec2.run("Verify tamper fail-closed", &mut |_| {}).await.expect_err("unauthorized probe tamper MUST fail closed");
     assert!(
-        tamper_err.downcast_ref::<mochi::freehand::ProbeTamperError>().is_some()
-            || tamper_err.to_string().contains("PROBE INTEGRITY VIOLATION"),
+        tamper_err.downcast_ref::<ProbeTamperError>().is_some()
+            || tamper_err.to_string().contains("tampered with read-only probe"),
         "expected ProbeTamperError, got: {tamper_err:#}"
     );
     Ok(())

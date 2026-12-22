@@ -328,7 +328,7 @@ pub async fn run_ext_cli(action: Option<ExtCommands>, ws: &Path, cfg_dir: &Path,
             let chain = ProviderChainClient::from_settings(&settings, None).ok_or_else(|| anyhow::anyhow!("No LLM provider configured. Run `mochi setup` first."))?;
             let (llm, cfg) = (Arc::new(chain) as Arc<dyn crate::llm::LlmClient>, MochiConfig::for_workspace(ws).with_settings(&settings));
             let req = match goal { Some(g) => format!("Adapt the following external extension source(s) for Mochi's multi-agent roles:\nSources: {}\nGoal: {g}", sources.join(", ")), None => format!("Adapt the following external extension source(s) for Mochi's multi-agent roles:\nSources: {}", sources.join(", ")) };
-            f.info(format!("Running SystemEnhancer ({}) to adapt extension(s)...", cfg.enhancer_model));
+            f.info(format!("Running SystemEnhancer ({}) to adapt extension(s)...", cfg.specifier_model));
             f.ok(crate::ext_maintainer::run_extension_request(&cfg, llm, &req).await?);
         }
         ExtCommands::Policy { auto_evolve, confirm_new_mcps } => {

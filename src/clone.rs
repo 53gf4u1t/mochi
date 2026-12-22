@@ -1,12 +1,156 @@
-use crate::{config::{DeciderKind, UserSettings}, embedder::Embedder, llm::LlmClient, media::{ingest_images_from_json, read_verified_local_image_data_url, resolve_media_to_base64, resolve_media_to_data_url, walk_json_strings}, probe::{JudgeOutcome, SubjectiveEvaluator}, prompts::{extract_json_value, strip_think_tags}, rag::{RagStore, SimilarExample}};
+use crate::{
+    cache::{CacheEntry, SpecCache, now_unix_secs},
+    clone_data::record_escalation_verdict_with_media,
+    config::{DeciderKind, MochiConfig, UserSettings, load_persona},
+    embedder::{DEFAULT_EMBED_DIM, Embedder},
+    llm::{LlmClient, ResponseItem, ResponseRequest, ToolChoice},
+    media::{ingest_images_from_json, read_verified_local_image_data_url, resolve_media_to_base64, resolve_media_to_data_url, walk_json_strings},
+    probe::{JudgeOutcome, SubjectiveEvaluator},
+    prompts::{extract_json_value, strip_think_tags},
+    rag::{RagStore, SimilarExample},
+    ragd::SharedEmbedder,
+    tools::verdict_decider_tools,
+};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt::Write as _, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
+use std::{fmt::Write as _, path::{Path, PathBuf}, sync::{Arc, Mutex as StdMutex, OnceLock}};
 use tokio::sync::Mutex;
+
+pub type SharedRag = Arc<StdMutex<Option<(RagStore, SharedEmbedder)>>>;
+
+#[derive(Debug, Clone)]
+pub struct RagRecord {
+    pub project: String,
+    pub chat_id: String,
+    pub prompt: String,
+    pub verdict: String,
+    pub reasoning: String,
+    pub source: String,
+    pub media_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgeEscalation {
+    pub probe_name: String,
+    pub request_id: String,
+    pub question: String,
+    pub rubric: String,
+    pub cache_key: Option<String>,
+    pub media_paths: Vec<String>,
+}
+
+pub fn effective_embed_dim(settings: &UserSettings) -> usize {
+    DEFAULT_EMBED_DIM.min(settings.embed_dim.max(32))
+}
+
+pub fn open_rag_store(cfg: &MochiConfig, settings: &UserSettings) -> Result<(RagStore, SharedEmbedder)> {
+    let emb = SharedEmbedder::default_shared(effective_embed_dim(settings));
+    let store = RagStore::open_with_index_path(cfg.rag_db_path(), cfg.rag_index_path(), emb.dim())?;
+    Ok((store, emb))
+}
+
+pub fn build_clone_judge(cfg: &MochiConfig, settings: &UserSettings, decider_llm: Option<Arc<dyn LlmClient>>, tag: &str) -> Result<CloneJudge<SharedEmbedder, OptiqCloneClient>> {
+    let (store, emb) = open_rag_store(cfg, settings)?;
+    let client = OptiqCloneClient::new(cfg.clone_url.clone(), cfg.clone_model.clone(), cfg.clone_adapter.clone());
+    let mut judge = CloneJudge::new(store, emb, client, load_persona(&cfg.persona_path), cfg.confidence_threshold);
+    if let Some(llm) = decider_llm {
+        judge = judge.with_decider(llm, cfg.decider_model.clone(), cfg.decider_kind, cfg.executor_model.clone())
+            .with_session_id(cfg.session_id("clone_verdict", tag));
+    }
+    Ok(judge)
+}
+
+/// Real-time RAG indexing helper (intended for `spawn_blocking` so TUI stays smooth).
+pub fn index_rag_realtime(rag: &SharedRag, cfg: &MochiConfig, settings: &UserSettings, rec: &RagRecord) -> bool {
+    let Ok(mut guard) = rag.lock() else { return false };
+    if guard.is_none() && let Ok(pair) = open_rag_store(cfg, settings) { *guard = Some(pair); }
+    let Some((store, emb)) = guard.as_mut() else { return false };
+    let data_dir = UserSettings::data_dir();
+    let b64s: Vec<String> = rec.media_paths.iter().filter_map(|m| resolve_media_to_base64(&data_dir, m)).collect();
+    store.add_message_multimodal(emb, &rec.project, &rec.chat_id, &rec.prompt, &rec.verdict, &rec.reasoning, &rec.source, &rec.media_paths, &b64s).is_ok()
+}
+
+struct LazySubjectiveJudge {
+    cfg: MochiConfig,
+    settings: UserSettings,
+    llm: Arc<dyn LlmClient>,
+    inner: tokio::sync::OnceCell<Option<Arc<dyn SubjectiveEvaluator>>>,
+}
+
+#[async_trait]
+impl SubjectiveEvaluator for LazySubjectiveJudge {
+    async fn evaluate(&self, rubric: &str, context: &str, adapter_output: &Value, high_stake: bool) -> Result<JudgeOutcome> {
+        let judge = self.inner.get_or_init(|| async {
+            build_clone_judge(&self.cfg, &self.settings, Some(Arc::clone(&self.llm)), "judge")
+                .ok().map(|j| Arc::new(j) as Arc<dyn SubjectiveEvaluator>)
+        }).await;
+        match judge {
+            Some(j) => j.evaluate(rubric, context, adapter_output, high_stake).await,
+            None => anyhow::bail!("Subjective judge unavailable (multimodal embedding model or RAG store not ready)"),
+        }
+    }
+}
+
+/// Lazily initializes `SharedEmbedder` + `RagStore` only if a Probe invokes a subjective Judge check.
+pub fn build_subjective_judge(cfg: &MochiConfig, settings: &UserSettings, llm: Arc<dyn LlmClient>) -> Option<Arc<dyn SubjectiveEvaluator>> {
+    Some(Arc::new(LazySubjectiveJudge { cfg: cfg.clone(), settings: settings.clone(), llm, inner: tokio::sync::OnceCell::new() }))
+}
+
+/// Resolves a subjective Judge escalation: classifies verdict via Decider, caches in SpecCache,
+/// records training sample + RAG entry, and returns `(passed, resume_note, summary)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_judge_escalation(
+    config: &MochiConfig,
+    settings: &UserSettings,
+    llm: &dyn LlmClient,
+    shared_rag: &SharedRag,
+    conv_id: &str,
+    esc: &JudgeEscalation,
+    resolution: &str,
+    reasoning: &str,
+) -> (bool, String, String) {
+    let combined = if reasoning == resolution || reasoning.trim().is_empty() {
+        resolution.to_string()
+    } else {
+        format!("{resolution}\nReasoning: {reasoning}")
+    };
+    let esc_sid = config.session_id("clone_verdict", &format!("esc-{}", esc.request_id));
+    let (passed, why) = decide_verdict(llm, &config.decider_model, config.decider_kind, &config.executor_model, &esc.rubric, &combined, "user", Some(&esc_sid))
+        .await
+        .unwrap_or_else(|_| parse_clone_verdict(&combined));
+    let v = if passed { "PASS" } else { "FAIL" }.to_string();
+    let _ = record_escalation_verdict_with_media(None, &config.training_jsonl_path(), &config.project_name, conv_id, &esc.rubric, passed, &why, &esc.media_paths);
+    if let Some(key_hash) = &esc.cache_key && let Ok(cache) = SpecCache::open(&config.cache_dir) {
+        let _ = cache.put(&CacheEntry {
+            key_hash: key_hash.clone(),
+            passed,
+            summary: format!("User verdict ({v}): {why}"),
+            judge_confidence: Some(1.0),
+            cached_at_unix: now_unix_secs(),
+        });
+    }
+    let rec = RagRecord {
+        project: config.project_name.clone(),
+        chat_id: conv_id.into(),
+        prompt: esc.rubric.clone(),
+        verdict: v.clone(),
+        reasoning: why.clone(),
+        source: "judge_verdict".into(),
+        media_paths: esc.media_paths.clone(),
+    };
+    let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(shared_rag));
+    let _ = tokio::task::spawn_blocking(move || { index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec); }).await;
+    let note = format!(
+        "User judged '{}/{}' as {v}: {why} (cached in SpecCache). Run `mochi probe run` first; if all probes pass, call `done`.",
+        esc.probe_name, esc.request_id
+    );
+    let summary = format!("Judge verdict classified as {v} via {}, indexed into RAG, and cached.", config.decider_model);
+    (passed, note, summary)
+}
 
 #[async_trait]
 pub trait CloneBackend: Send + Sync {
@@ -41,6 +185,7 @@ impl CloneBackend for OptiqCloneClient {
         crate::http_retry::read_bounded_json::<CloneChatResp>(resp, crate::http_retry::MAX_API_JSON_BYTES, "clone server").await?.choices.into_iter().next().map(|c| c.message.content).ok_or_else(|| anyhow!("clone server returned no choices"))
     }
 }
+
 #[derive(Debug, Clone)]
 pub enum ConfidenceDecision {
     TrustedVerdict { passed: bool, reasoning: String, confidence: f32, nearest: Vec<SimilarExample> },
@@ -102,10 +247,54 @@ impl<E: Embedder + 'static, B: CloneBackend + 'static> SubjectiveEvaluator for C
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn decide_binary(
+    llm: &dyn LlmClient, model: &str, kind: DeciderKind, fallback_llm: &str,
+    state_text: String, instructions: &str, true_crit: &str, false_crit: &str, session_id: &str,
+) -> Result<(bool, String)> {
+    let mut fallback_note = None::<String>;
+    if kind == DeciderKind::Decision {
+        match llm.decide_one(model, json!({ "context": state_text }), instructions, true_crit, false_crit, Some(session_id)).await {
+            Ok(Some((passed, prob))) => return Ok((passed, format!("p={prob:.2}"))),
+            Ok(None) => {}
+            Err(e) => { fallback_note = Some(e.to_string()); }
+        }
+    }
+    let llm_model = if kind == DeciderKind::Llm { model } else { fallback_llm };
+    let (tools, input) = (verdict_decider_tools(), [ResponseItem::user(state_text)]);
+    let resp = llm.respond(
+        ResponseRequest::new(llm_model, &input)
+            .with_instructions(&format!("{instructions} Call `decide_verdict`."))
+            .with_tools(&tools, ToolChoice::Auto)
+            .with_session_id(session_id),
+    ).await?;
+    if resp.incomplete_reason.is_some() {
+        return Ok((false, format!("fail-closed: decide_verdict truncated ({})", resp.incomplete_reason.as_deref().unwrap_or("incomplete"))));
+    }
+    let text = resp.output_text();
+    let parsed = resp.function_calls().first().and_then(|(_, _, a)| extract_json_value(a).ok())
+        .or_else(|| extract_json_value(&text).ok());
+    if let Some(v) = parsed && let Some(p) = v.get("passed").and_then(Value::as_bool) {
+        let mut why = v.get("reasoning").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if let Some(fb) = fallback_note { why.push_str(&format!(" [fallback: {fb}]")); }
+        return Ok((p, why));
+    }
+    let raw = resp.function_calls().first().map(|(_, _, a)| *a).unwrap_or(&text);
+    Ok((false, format!("fail-closed: malformed decide_verdict output: {}", raw.chars().take(120).collect::<String>())))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn decide_verdict(llm: &dyn LlmClient, model: &str, kind: DeciderKind, fallback_llm: &str, rubric: &str, response_text: &str, respondent: &str, session_id: Option<&str>) -> Result<(bool, String)> {
-    let (passed, detail) = crate::tool_guard::decide_binary(llm, model, kind, fallback_llm, format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}"), "Does the respondent approve (PASS) the deliverable against the rubric?", "The respondent approves, passes, or accepts the deliverable", "The respondent rejects, fails, dislikes, or requests changes to the deliverable", session_id.unwrap_or("mochi:global:default:clone_verdict:default")).await?;
+    let (passed, detail) = decide_binary(
+        llm, model, kind, fallback_llm,
+        format!("Rubric: {rubric}\nRespondent ({respondent}) reply:\n{response_text}"),
+        "Does the respondent approve (PASS) the deliverable against the rubric?",
+        "The respondent approves, passes, or accepts the deliverable",
+        "The respondent rejects, fails, dislikes, or requests changes to the deliverable",
+        session_id.unwrap_or("mochi:global:default:clone_verdict:default"),
+    ).await?;
     Ok((passed, format!("{detail}: {}", response_text.trim().chars().take(180).collect::<String>())))
 }
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn extract_image_urls(val: &Value) -> Vec<String> { extract_image_urls_in(&UserSettings::data_dir(), val) }
 pub fn extract_image_urls_in(root: &Path, val: &Value) -> Vec<String> {

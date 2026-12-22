@@ -176,7 +176,7 @@ impl ConfigPaneWidget {
         let fb = w.picker.fallback_provider.as_str();
         let prof_info = |prof: &ModelProfile| -> (String, String) {
             let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
-            let desc = format!("Comp: {}  ·  Exec: {}", w.display_name_for_model(&prof.companion_model), w.display_name_for_model(&prof.executor_model));
+            let desc = format!("Spec: {}  ·  Exec: {}", w.display_name_for_model(&prof.specifier_model), w.display_name_for_model(&prof.executor_model));
             (provs, desc)
         };
         match w.profile_view {

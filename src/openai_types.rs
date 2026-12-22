@@ -55,35 +55,23 @@ impl ResponseItem {
     }
 }
 
-/// Flattened OpenAI Responses API function tool definition (`strict` auto-derived from schema).
+/// Flattened OpenAI Responses API function tool definition (`strict: false` — zero null-param bloat).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDefinition {
     #[serde(rename = "type")] pub kind: String,
-    pub name: String, pub description: String, pub parameters: Value, pub strict: bool,
+    pub name: String, pub description: String, pub parameters: Value,
 }
 impl ToolDefinition {
     pub fn function(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
-        let strict = schema_is_openai_strict(&parameters);
-        Self { kind: "function".into(), name: name.into(), description: description.into(), parameters, strict }
+        Self { kind: "function".into(), name: name.into(), description: description.into(), parameters }
     }
-}
-
-pub fn schema_is_openai_strict(v: &Value) -> bool {
-    let Some(obj) = v.as_object() else { return true };
-    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
-        if obj.get("additionalProperties") != Some(&Value::Bool(false)) { return false; }
-        let req: std::collections::HashSet<&str> = obj.get("required").and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        if !props.keys().all(|k| req.contains(k.as_str())) || !props.values().all(schema_is_openai_strict) { return false; }
-    }
-    obj.get("items").is_none_or(schema_is_openai_strict)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolChoice { Auto, Required, None }
+pub enum ToolChoice { Auto, None }
 impl Serialize for ToolChoice {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self { Self::Auto => s.serialize_str("auto"), Self::Required => s.serialize_str("required"), Self::None => s.serialize_str("none") }
+        match self { Self::Auto => s.serialize_str("auto"), Self::None => s.serialize_str("none") }
     }
 }
 
@@ -181,44 +169,25 @@ pub struct TranscriptRecord {
 }
 
 pub fn now_unix_ms() -> u64 { crate::fs_util::now_unix_ms() }
-fn hms(epoch_ms: u64) -> (i64, i64, i64) {
-    let s = ((epoch_ms / 1000) as i64).rem_euclid(86_400);
-    (s / 3600, (s % 3600) / 60, s % 60)
+fn utc_dt(epoch_ms: u64) -> jiff::civil::DateTime {
+    let ts = jiff::Timestamp::from_millisecond(epoch_ms.min(i64::MAX as u64) as i64).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    jiff::tz::Offset::UTC.to_datetime(ts)
 }
-/// Converts Unix epoch milliseconds to UTC `YYYY-MM-DD HH:MM:SSZ` (Howard Hinnant civil-from-days).
 pub fn format_utc_datetime(epoch_ms: u64) -> String {
-    let (y, mo, d) = civil_from_days(((epoch_ms / 1000) as i64).div_euclid(86_400));
-    let (h, mi, s) = hms(epoch_ms);
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}Z")
+    let d = utc_dt(epoch_ms);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z", d.year(), d.month(), d.day(), d.hour(), d.minute(), d.second())
 }
-pub fn format_utc_hm(epoch_ms: u64) -> String { let (h, m, _) = hms(epoch_ms); format!("{h:02}:{m:02}Z") }
-pub fn format_utc_hms(epoch_ms: u64) -> String { let (h, m, s) = hms(epoch_ms); format!("{h:02}:{m:02}:{s:02}Z") }
+pub fn format_utc_hm(epoch_ms: u64) -> String { let d = utc_dt(epoch_ms); format!("{:02}:{:02}Z", d.hour(), d.minute()) }
+pub fn format_utc_hms(epoch_ms: u64) -> String { let d = utc_dt(epoch_ms); format!("{:02}:{:02}:{:02}Z", d.hour(), d.minute(), d.second()) }
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u32, (if mp < 10 { mp + 3 } else { mp - 9 }) as u32);
-    ((yoe as i64) + era * 400 + i64::from(m <= 2), m, d)
-}
-
-/// Formats a compact WhatsApp-style UTC timestamp label (`HH:MMZ` or `HH:MM:SSZ → HH:MM:SSZ` when delayed >= 2s).
+/// Formats a compact UTC timestamp label (`HH:MMZ` or `HH:MM:SSZ → HH:MM:SSZ` when delayed >= 2s).
 pub fn format_bubble_timestamp(meta: Option<&ItemMeta>, env: Option<&crate::envelope::ParsedEnvelope>) -> Option<String> {
     if let Some(m) = meta && m.sent_ms > 0 {
         return Some(if let Some(d) = m.delivered_ms && d.saturating_sub(m.sent_ms) >= 2_000 {
             format!("{} → {}", format_utc_hms(m.sent_ms), format_utc_hms(d))
         } else { format_utc_hm(m.sent_ms) });
     }
-    let e = env?;
-    let sent = e.sent_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&e.sent_utc);
-    let deliv = e.delivered_utc.split_once(' ').map(|(_, t)| t).unwrap_or(&e.delivered_utc);
-    Some(if sent != deliv { format!("{sent} → {deliv}") } else {
-        let hm: String = sent.chars().take(5).collect();
-        if hm.chars().count() == 5 { format!("{hm}Z") } else { sent.into() }
-    })
+    env.and_then(|e| e.time_utc.clone())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -241,7 +210,6 @@ pub struct ResourceMeter {
     started_at: Instant,
 }
 impl ResourceMeter {
-    pub const CONTEXT_ROT_GATE_TOKENS: usize = 64_000;
     pub fn new(max_turns: usize, context_limit: usize) -> Self {
         Self {
             turn: 0, max_turns, context_tokens: 0, context_limit, compaction_ratio: 0.75,
@@ -251,7 +219,6 @@ impl ResourceMeter {
     }
     pub fn with_compaction_ratio(mut self, ratio: f32) -> Self { self.compaction_ratio = ratio.clamp(0.1, 0.99); self }
     pub fn compaction_threshold(&self) -> usize { ((self.context_limit as f32) * self.compaction_ratio).max(1.0) as usize }
-    pub fn context_gate_threshold(&self) -> usize { (((self.compaction_threshold().max(1) as f64) * 0.80).round() as usize).clamp(1, Self::CONTEXT_ROT_GATE_TOKENS) }
     pub fn add_cost(&mut self, delta: f64) { self.cost_usd += delta; }
     pub fn add_cached_tokens(&mut self, delta: u32) { self.cached_tokens += u64::from(delta); }
     pub fn scale_tokens(&self, raw_est: usize) -> usize { ((raw_est as f64) * self.token_scale).round() as usize }
@@ -302,9 +269,8 @@ impl ResourceMeter {
         let el = self.started_at.elapsed().as_secs();
         let time_str = if el >= 60 { format!("{}m {:02}s", el / 60, el % 60) } else { format!("{el}s") };
         let turn_str = if self.max_turns == 0 { format!("Turn {}", self.turn) } else { format!("Turn {}/{}", self.turn, self.max_turns) };
-        let (cut, gate) = (self.compaction_threshold().max(1), self.context_gate_threshold());
+        let cut = self.compaction_threshold().max(1);
         let prune = if self.live_outputs == 0 { String::new() }
-            else if self.context_tokens >= gate && self.live_output_tokens >= 6_000 { format!(" | WARN: prune gate ({}/{} tok; {} unmarked, ~{} tok) — call mark_prunable NOW", fmt_commas(self.context_tokens), fmt_commas(gate), self.live_outputs, fmt_commas(self.live_output_tokens)) }
             else { format!(" | {} unmarked (~{} tok)", self.live_outputs, fmt_commas(self.live_output_tokens)) };
         format!("[{turn_str} | Context {}/{} (auto-cut @ {}){prune} | Cost ${:.4} | Time {time_str}]", fmt_commas(self.context_tokens), fmt_commas(self.context_limit), fmt_commas(cut), self.cost_usd)
     }

@@ -1,7 +1,7 @@
 use crate::{
     archive::is_conversation_archived, banner::CliFmt, config::{MochiConfig, UserSettings},
     ledger::LivingLedger, session::{ConversationMeta, ProjectMeta, SessionStore},
-    tui_modals::hydrate_companion_session_with_meta, tui_state::{ChatUiAction, UiUpdate},
+    tui_modals::hydrate_specifier_session_with_meta, tui_state::{ChatUiAction, UiUpdate},
 };
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -95,7 +95,7 @@ pub fn handle_tui_chat_action(act: ChatUiAction, config: &MochiConfig, settings:
     let (proj, cid) = (store.ensure_project(&config.workspace_dir)?, config.conversation_id.clone().unwrap_or_else(|| "default".into()));
     let reload = |p: &ProjectMeta, id: &str| -> Result<UiUpdate> {
         let next_cfg = MochiConfig::for_workspace(&p.root_path).with_settings(settings).with_global_user_store().with_conversation(&store, p, &store.load_conversation(&p.id, id)?);
-        let (chat_entries, pending_question) = hydrate_companion_session_with_meta(&next_cfg, settings);
+        let (chat_entries, pending_question) = hydrate_specifier_session_with_meta(&next_cfg, settings);
         Ok(UiUpdate::ConversationLoaded { ledger: LivingLedger::load(next_cfg.ledger_path()).unwrap_or_default(), config: Box::new(next_cfg), chat_entries, pending_question })
     };
     match act {

@@ -17,13 +17,13 @@ pub enum ModelPickerAction {
 
 #[derive(Debug, Clone)]
 pub struct ModelPickerState {
-    pub role: ModelRole, pub locked_role: Option<ModelRole>, pub models: [String; 6], pub decider_kind: DeciderKind,
+    pub role: ModelRole, pub locked_role: Option<ModelRole>, pub models: [String; 5], pub decider_kind: DeciderKind,
     pub fallback_provider: String, pub active_profile: Option<String>, pub profiles: Vec<(String, ModelProfile)>,
     pub search: String, pub cursor: usize, pub catalog: Vec<ModelOption>, pub catalog_live: bool, pub providers: Vec<String>,
 }
 
-fn settings_models(s: &UserSettings) -> [String; 6] {
-    [s.companion_model.clone(), s.specifier_model.clone(), s.executor_model.clone(), s.decider_model.clone(), s.research_model.clone(), s.effective_enhancer_model().to_string()]
+fn settings_models(s: &UserSettings) -> [String; 5] {
+    [s.specifier_model.clone(), s.effective_hardener_model().to_string(), s.executor_model.clone(), s.decider_model.clone(), s.research_model.clone()]
 }
 fn settings_providers(s: &UserSettings) -> Vec<String> {
     let provs = s.authenticated_providers();
@@ -35,7 +35,7 @@ impl ModelPickerState {
         let providers = settings_providers(s);
         let catalog = builtin_model_catalog_for_providers(&providers);
         Self {
-            role: locked_role.unwrap_or(ModelRole::Companion), locked_role, models: settings_models(s),
+            role: locked_role.unwrap_or(ModelRole::Specifier), locked_role, models: settings_models(s),
             decider_kind: s.decider_kind, fallback_provider: s.active_provider().to_string(),
             active_profile: s.active_profile.clone(), profiles: s.available_profiles(),
             search: String::new(), cursor: 0, catalog, catalog_live: false, providers,
@@ -55,22 +55,22 @@ impl ModelPickerState {
     }
 
     pub fn apply_to_settings(&self, s: &mut UserSettings) {
-        s.companion_model = self.models[0].clone(); s.specifier_model = self.models[1].clone();
+        s.specifier_model = self.models[0].clone(); s.hardener_model = self.models[1].clone();
         s.executor_model = self.models[2].clone(); s.decider_model = self.models[3].clone();
         s.decider_kind = self.decider_kind; s.research_model = self.models[4].clone();
-        s.enhancer_model = self.models[5].clone(); s.sync_active_profile_from_current();
+        s.sync_active_profile_from_current();
     }
 
     pub fn load_profile(&mut self, prof: &ModelProfile) {
-        self.models = [prof.companion_model.clone(), prof.specifier_model.clone(), prof.executor_model.clone(), prof.decider_model.clone(), prof.research_model.clone(), prof.effective_enhancer_model().to_string()];
+        self.models = [prof.specifier_model.clone(), prof.effective_hardener_model().to_string(), prof.executor_model.clone(), prof.decider_model.clone(), prof.research_model.clone()];
         self.decider_kind = prof.decider_kind; self.search.clear(); self.cursor = 0;
     }
 
     pub fn to_profile(&self) -> ModelProfile {
         ModelProfile {
-            companion_model: self.models[0].clone(), specifier_model: self.models[1].clone(),
+            specifier_model: self.models[0].clone(), hardener_model: self.models[1].clone(),
             executor_model: self.models[2].clone(), decider_model: self.models[3].clone(),
-            decider_kind: self.decider_kind, research_model: self.models[4].clone(), enhancer_model: self.models[5].clone(),
+            decider_kind: self.decider_kind, research_model: self.models[4].clone(),
         }
     }
 
@@ -141,11 +141,11 @@ impl ModelPickerState {
 
 struct ModelRowWidget { row: View, left: Text, right: Text }
 type ModelClickCb = Rc<RefCell<Option<Box<dyn Fn(usize)>>>>;
-const ROLE_LABELS: [&str; 6] = ["Companion", "Specifier", "Executor", "Decider", "Research", "Enhancer"];
+const ROLE_LABELS: [&str; 5] = ["Specifier", "Hardener", "Executor", "Decider", "Research"];
 
 /// Reusable OpenTUI Model Picker widget (Segmented Pill Role Tabs + Padded Search `Input` + Pill Model List).
 pub struct ModelPickerWidget {
-    app: App, pub root: View, role_tabs_row: View, pub role_tabs: [Text; 6], pub search_box: View,
+    app: App, pub root: View, role_tabs_row: View, pub role_tabs: [Text; 5], pub search_box: View,
     pub search_input: Input, list_scroll: ScrollBox, rows: RefCell<Vec<ModelRowWidget>>, empty_hint: Text,
     on_click: ModelClickCb, win_start: Rc<std::cell::Cell<usize>>,
 }

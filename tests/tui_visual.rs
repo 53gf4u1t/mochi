@@ -1,11 +1,12 @@
 use anyhow::Result;
+use mochi::clone::JudgeEscalation;
 use mochi::config::{MochiConfig, UserSettings};
 use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
-use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
-use mochi::companion::{ClarifyingQuestion, Companion};
+use mochi::llm::{LlmClient, MockLlmClient, MockReply, ResponseItem};
+use mochi::specifier::{ClarifyingQuestion, Specifier, UserAnswer};
 use mochi::theme::{ThemePalette, render_braille_chart};
 use mochi::tui::{MochiUi, mount_mochi_ui};
-use mochi::tui_state::{ActiveView, AppState, PendingEscalation, UiCommand, UiUpdate};
+use mochi::tui_state::{ActiveView, AppState, UiCommand, UiUpdate};
 use opentui::input::{KeyCode, Modifiers};
 use opentui::prelude::{AppOptions, Color};
 use opentui::testing::TestApp;
@@ -146,9 +147,13 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
 
     // 4. Direct slash commands & live phase progress + Inline Permission Card across views
     state.view = ActiveView::Probes;
-    state.apply_update(UiUpdate::PipelinePhase(mochi::tui_state::PipelinePhase::HardeningProbes { total: 3, hardened: 2 }));
+    state.apply_update(UiUpdate::PipelinePhase(mochi::tui_state::PipelinePhase::ExecutingWorktrees {
+        total: 3,
+        completed: 2,
+        active_detail: "Turn 2 · bash".into(),
+    }));
     ui.sync(&state);
-    assert!(app.render().text().contains("Hardening 2/3"), "Probes KPI must show live Hardening 2/3 stage");
+    assert!(app.render().text().contains("Worktrees 2/3"), "Probes KPI must show live Worktrees 2/3 stage");
     state.apply_update(UiUpdate::PermissionNeeded(mochi::tui_modals::PendingPermissionView {
         paths: vec!["/tmp/shared".into()], command: "cargo test".into(), reason: "Outside workspace".into(),
     }));
@@ -189,7 +194,13 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     state.settings_section = mochi::tui_views_extra::SEC_GENERAL;
     ui.sync(&state);
     let gen_txt = app.render().text();
-    assert!(gen_txt.contains("General") && gen_txt.contains("Turn budget") && gen_txt.contains("Judge / Decider mode") && gen_txt.contains("Circuit breaker"), "missing General settings:\n{gen_txt}");
+    assert!(
+        gen_txt.contains("General")
+            && gen_txt.contains("Turn budget")
+            && gen_txt.contains("Judge / Decider mode")
+            && !gen_txt.contains("Circuit breaker"),
+        "missing General settings or stale Circuit breaker row:\n{gen_txt}"
+    );
 
     state.settings_focus = mochi::tui_state::SettingsFocus::Sidebar;
     state.settings_section = mochi::tui_views_extra::SEC_SEARCH;
@@ -224,7 +235,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     let mut ext_store = mochi::ext_router::ExtensionsStore::default();
     ext_store.skills.insert("00-ux-review".into(), mochi::ext_router::ExtensionRoute {
         enabled: true,
-        agents: vec![mochi::ext_router::AgentRole::Companion, mochi::ext_router::AgentRole::Specifier],
+        agents: vec![mochi::ext_router::AgentRole::Specifier, mochi::ext_router::AgentRole::Hardener],
         rationale: "test".into(), locked: false, source: "user".into(),
     });
     ext_store.save_to(&mochi::ext_router::ExtensionsStore::path_in(dir.path()))?;
@@ -235,7 +246,7 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
     ui.sync(&state);
     let ext_txt = app.render().text();
     assert!(ext_txt.contains("Extensions") && ext_txt.contains("installed"), "missing header:\n{ext_txt}");
-    assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("Comp·Spec"), "missing skill row:\n{ext_txt}");
+    assert!(ext_txt.contains("00-ux-review") && ext_txt.contains("Spec·Hard"), "missing skill row:\n{ext_txt}");
     let refresh_cmd = state.handle_key(KeyCode::Enter, Modifiers::NONE);
     assert!(matches!(refresh_cmd, Some(UiCommand::RefreshExtData { .. })), "Enter toggle must request off-thread ext refresh");
     let (rows2, commits2) = mochi::tui_views_extra::load_ext_snapshot(&state.workspace_dir, &state.config_path, &state.data_dir);
@@ -246,14 +257,15 @@ fn tui_renders_all_views_catppuccin_mocha_zero_fkeys_and_braille_chart() -> Resu
 
     // Inline Judge Escalation Card in Chat (renders inline above permanent bottom Composer)
     state.view = ActiveView::Chat;
-    state.apply_update(UiUpdate::EscalationNeeded(PendingEscalation {
-        kind: "judge".into(), probe_name: "layout_probe".into(), request_id: "hero".into(),
-        question: "Does the hero card feel airy?".into(), contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec![],
+    state.apply_update(UiUpdate::EscalationNeeded(JudgeEscalation {
+        probe_name: "layout_probe".into(), request_id: "hero".into(),
+        question: "Does the hero card feel airy?".into(), rubric: "Linear minimalism".into(),
+        cache_key: Some("k1".into()), media_paths: vec![],
     }));
     ui.sync(&state);
     let esc_txt = app.render().text();
     assert!(esc_txt.contains("Judge Escalation · layout_probe/hero"), "missing inline escalation card:\n{esc_txt}");
-    assert!(esc_txt.contains("pplx-decider"));
+    assert!(esc_txt.contains("Rubric") && esc_txt.contains("pplx-decider"));
 
     // Theme customization & Braille chart helpers
     let theme_path = dir.path().join("theme.json");
@@ -465,7 +477,7 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
     _ui.modals.wizard_panel.focus_active(&state.borrow().wizard);
     let models_txt = app.render().text();
     assert!(models_txt.contains("Profiles") && models_txt.contains("default") && models_txt.contains("Models"));
-    assert!(!models_txt.contains("Companion:"), "must not clutter header with redundant 'Companion: <model>'");
+    assert!(!models_txt.contains("Specifier:") && !models_txt.contains("Companion:"), "must not clutter header with redundant role model prefix");
 
     app.type_text("free");
     assert_eq!(state.borrow().wizard.picker.search, "free");
@@ -477,16 +489,19 @@ fn opentui_setup_wizard_renders_all_steps_with_intuitive_shortcuts_and_zero_alt(
 }
 
 #[test]
-fn agent_prompts_enforce_pragmatic_asd_ste100_without_constraining_think() {
-    let comp = mochi::prompts::companion_system_prompt("concise", "/w", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/t/comp_full.jsonl"));
-    let spec = mochi::prompts::specifier_system_prompt("p", "/w", "demo", "/p/demo", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/t/spec_full.jsonl"));
-    let exp = mochi::prompts::exploiter_system_prompt("/w", "demo", "/p/demo", "/cs", "/ps", "/ext", "/eph", Some("/t/exp_full.jsonl"));
-    let exec = mochi::prompts::executor_system_prompt("p", "[]", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, Some("/t/exec_full.jsonl"));
+fn agent_prompts_enforce_asd_ste100_without_constraining_think() {
+    let spec = mochi::prompts::specifier_system_prompt("concise", "/w", "/p", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/t/spec_full.jsonl"));
+    let hard = mochi::prompts::hardener_system_prompt("/w", "/p", "/cs", "/ps", "/ext", "/eph", Some("/t/hard_full.jsonl"));
+    let exec = mochi::prompts::executor_system_prompt("concise", "demo", "[]", "/cs", "/ps", "/ca", "/ext", "/eph", true, Some("/t/exec_full.jsonl"));
+    let web = mochi::prompts::web_research_system_prompt();
+    let enh = mochi::prompts::system_enhancer_system_prompt("concise", "/w", "/ext", "/eph", true, Some("/t/enh_full.jsonl"));
 
-    assert!(comp.contains("ASD-STE100") && comp.contains("`<think>` unconstrained"));
-    for (name, p) in [("spec", spec), ("exp", exp), ("exec", exec)] {
-        assert!(p.contains("80% ASD-STE100"), "{name} missing 80% ASD-STE100 directive");
-        assert!(p.contains("`<think>` unconstrained"), "{name} must not constrain <think>");
+    for (name, p) in [("spec", spec), ("hard", hard), ("exec", exec), ("web", web), ("enh", enh)] {
+        assert!(p.contains("ASD-STE100"), "{name} missing ASD-STE100 directive");
+        assert!(!p.contains("<think>"), "{name} must leave <think> reasoning unconstrained");
+        for stale in ["Companion", "Exploiter", "ProjectFactAgent", "submit_appeal", "ToolGuard"] {
+            assert!(!p.contains(stale), "{name} leaked deleted symbol '{stale}'");
+        }
     }
 }
 
@@ -523,7 +538,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 
     let mut st = AppState::from_config_with_data_dir(&cfg, &settings, cfg_path, dir.path().join("data"));
     st.push_chat_line("User: Make a super clean habit tracker like Linear".into(), None);
-    st.push_chat_line("Companion: Builders are already scaffolding the project. Let's align on your daily view.".into(), None);
+    st.push_chat_line("Specifier: Builders are already scaffolding the project. Let's align on your daily view.".into(), None);
     st.apply_update(UiUpdate::QuestionReady(ClarifyingQuestion {
         question: "Which daily layout feels clearest to you?".into(),
         options: vec!["Single-screen daily grid".into(), "Split list + weekly analytics".into()],
@@ -544,7 +559,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     });
     st.ledger = ledger;
     st.executor_feed.push("✓ layout_probe compiled & passed (2/2 requests cached)".into());
-    st.executor_feed.push("▸ storage_probe hardening round 2 (Exploiter probing edge cases)".into());
+    st.executor_feed.push("Hardener: storage_probe reviewing edge cases".into());
     st.loss_history = vec![1.8, 1.4, 1.1, 0.82, 0.61, 0.44, 0.39];
 
     let app = TestApp::with_options(132, 38, AppOptions::default().with_theme(st.theme.to_opentui_theme()));
@@ -603,9 +618,10 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     ui.sync(&st);
     save_cap("24_tui_sessions", &app.render())?;
     st.sessions.open = false;
-    st.pending_escalation = Some(PendingEscalation {
-        kind: "judge".into(), probe_name: "layout_probe".into(), request_id: "hero".into(),
-        question: "Does the hero card feel airy enough?".into(), contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec![],
+    st.pending_escalation = Some(JudgeEscalation {
+        probe_name: "layout_probe".into(), request_id: "hero".into(),
+        question: "Does the hero card feel airy enough?".into(), rubric: "Linear minimalism".into(),
+        cache_key: Some("k1".into()), media_paths: vec![],
     });
     ui.sync(&st);
     save_cap("25_tui_escalation", &app.render())?;
@@ -765,10 +781,10 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 
     live.pending_permission = None;
     live.view = ActiveView::Chat;
-    live.apply_update(UiUpdate::EscalationNeeded(PendingEscalation {
-        kind: "judge".into(), probe_name: "layout_probe".into(), request_id: "hero".into(),
+    live.apply_update(UiUpdate::EscalationNeeded(JudgeEscalation {
+        probe_name: "layout_probe".into(), request_id: "hero".into(),
         question: "Does the hero card feel airy and aligned with Linear minimalism?".into(),
-        contradiction: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec!["hero.png".into()],
+        rubric: "Linear minimalism".into(), cache_key: Some("k1".into()), media_paths: vec!["hero.png".into()],
     }));
     u132.sync(&live);
     save_cap("29_chat_inline_esc_132x38", &a132.render())?;
@@ -919,8 +935,8 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
         ),
     )?;
     fs::write(sub_a1.join("executors/default.jsonl"), "")?;
-    fs::write(sub_a1.join("specifier_theme_tokens.jsonl"), "")?;
-    fs::write(sub_a1.join("exploiter_theme_tokens.jsonl"), "")?;
+    fs::create_dir_all(sub_a1.join("hardeners"))?;
+    fs::write(sub_a1.join("hardeners/theme_tokens.jsonl"), "")?;
 
     let mut w_st = st.clone();
     w_st.wizard.active = false;
@@ -940,7 +956,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
         mochi::ledger::Requirement { id: "theme_tokens".into(), summary: "Catppuccin token sync".into(), rationale: "Consistent palette".into(), context: "TUI".into(), stake: 7, status: mochi::ledger::RequirementStatus::Pass, probe_name: Some("theme_tokens".into()) },
         mochi::ledger::Requirement { id: "rail_collapse".into(), summary: "Responsive breakpoints".into(), rationale: "Never cramped".into(), context: "TUI".into(), stake: 8, status: mochi::ledger::RequirementStatus::Pass, probe_name: Some("rail_collapse".into()) },
         mochi::ledger::Requirement { id: "tree_zoom".into(), summary: "Thread zoom & steer".into(), rationale: "Direct agent control".into(), context: "TUI".into(), stake: 9, status: mochi::ledger::RequirementStatus::Pending, probe_name: Some("tree_zoom".into()) },
-        mochi::ledger::Requirement { id: "direct_steer".into(), summary: "Exploiter hardening v2".into(), rationale: "Adversarial safety".into(), context: "TUI".into(), stake: 8, status: mochi::ledger::RequirementStatus::Pending, probe_name: Some("direct_steer".into()) },
+        mochi::ledger::Requirement { id: "direct_steer".into(), summary: "Hardener adversarial review".into(), rationale: "Adversarial safety".into(), context: "TUI".into(), stake: 8, status: mochi::ledger::RequirementStatus::Pending, probe_name: Some("direct_steer".into()) },
     ];
     w_st.probe_stages.insert("direct_steer".into(), "HARDENING".into());
     w_st.pipeline_phase = mochi::tui_state::PipelinePhase::ExecutingWorktrees {
@@ -954,7 +970,7 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
     u160w.sync(&w_st);
     save_cap("50_chat_wide_3pane_160x42", &a160w.render())?;
 
-    w_st.zoom_thread(mochi::tui_workspace_tree::ThreadTarget::Executor { slug: "core".into() });
+    w_st.zoom_thread(mochi::tui_workspace_tree::ThreadTarget::Executor { probe_name: "core".into() });
     w_st.zoomed_entries.push(mochi::tui_workspace_tree::ThreadDisplayEntry::User {
         text: "Make sure narrow terminals (<104 cols) auto-hide both rails cleanly.".into(),
         timestamp: Some("13:20Z".into()),
@@ -973,35 +989,46 @@ fn dump_all_tui_screens_for_visual_audit() -> Result<()> {
 }
 
 #[tokio::test]
-async fn companion_ask_project_fact_back_and_forth_jargon_stripping() -> Result<()> {
+async fn specifier_readonly_workspace_inspection_and_clarifying_question() -> Result<()> {
     let dir = tempdir()?;
     fs::write(dir.path().join("db.rs"), "// Uses local SQLite in WAL mode for instant offline persistence\n")?;
     let cfg = MochiConfig::for_workspace(dir.path());
-    let q1 = serde_json::json!({
-        "objective": "What database are we using?", "why": "Answer user question accurately",
-        "known_facts": [], "hypotheses": [], "artifacts": [],
-        "requirements": ["Identify database technology"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Short factual answer", "done_when": ["Database identified from codebase"]
-    }).to_string();
-    let q2 = serde_json::json!({
-        "objective": "Explain SQLite WAL mode in plain non-technical language", "why": "User needs jargon-free explanation",
-        "known_facts": ["Codebase uses SQLite WAL mode"], "hypotheses": [], "artifacts": [],
-        "requirements": ["Translate to plain user impact"], "prohibitions": [], "non_goals": [],
-        "expected_output": "Plain language summary", "done_when": ["No technical jargon remains"]
-    }).to_string();
     let llm = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("f1", "ask_project_fact", q1),
-        ResponseItem::function_call("r1", "bash", r#"{"command":"grep -rn -i sqlite .","timeout_sec":10,"reason":"locate database references in workspace"}"#),
-        ResponseItem::assistant("We use SQLite in WAL mode (db.rs:1)."),
-        ResponseItem::function_call("f2", "ask_project_fact", q2),
-        ResponseItem::assistant("Your habits are saved directly on your own computer in a fast local file, so it opens instantly offline and never loses data."),
-        ResponseItem::function_call("q0", "ask_question", r#"{"question":"Your habits are saved locally on your device so it opens instantly offline. Would you also want optional cloud backup later?","options":["Local-only is great","Keep cloud backup easy later"],"multi_select":false,"note_prompt":"Why does that storage setup feel right?","reason":"confirm whether user wants optional cloud backup"}"#),
+        MockReply(vec![
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"Inspect db.rs and clarify storage preference with user."}"#),
+            ResponseItem::function_call("r1", "bash", r#"{"command":"grep -rn -i sqlite .","timeout_sec":10}"#),
+        ]),
+        MockReply::from(ResponseItem::function_call(
+            "q0",
+            "ask_question",
+            r#"{"question":"Your habits are saved locally on your device so it opens instantly offline. Would you also want optional cloud backup later?","options":["Local-only is great","Keep cloud backup easy later"],"multi_select":false,"note_prompt":"Why does that storage setup feel right?"}"#,
+        )),
+        MockReply::from("Got it — keeping your habits local-only on your device."),
     ]));
-    let mut orch = Companion::new(cfg, Arc::clone(&llm) as Arc<dyn LlmClient>, None);
-    let q = orch.handle_user_message("Wait, what database are you using?", None, None).await?.question.expect("question");
+    let mut spec = Specifier::new(cfg, UserSettings::default(), Arc::clone(&llm) as Arc<dyn LlmClient>)?;
+    let out1 = spec.run_user_message("Wait, what database are you using?", &[]).await?;
+    let q = out1.question.expect("clarifying question");
     assert!(q.question.contains("saved locally on your device"));
     assert!(!q.question.contains("WAL"), "jargon must be stripped before reaching user");
-    assert_eq!(llm.recorded_calls().len(), 6);
+
+    let summary = spec
+        .ingest_user_answer(
+            &q,
+            &UserAnswer {
+                selected: vec!["Local-only is great".into()],
+                custom: None,
+                note: Some("Instant offline access matters most".into()),
+            },
+            None,
+            None,
+            "demo",
+            "conv-1",
+        )
+        .await?;
+    assert_eq!(summary.response, "Local-only is great");
+    let out2 = spec.continue_after_answer(None).await?;
+    assert!(out2.assistant_text.contains("local-only"));
+    assert_eq!(llm.recorded_calls().len(), 3);
     Ok(())
 }
 
@@ -1062,7 +1089,7 @@ fn tui_sessions_switcher_renders_cleanly_and_switches_archived() -> Result<()> {
 
 #[test]
 fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_work() -> Result<()> {
-    use mochi::companion::{CLONE_TOOL_PREFIX, PENDING_WIRE_NOTE};
+    use mochi::envelope::{Sender, format_message};
     use mochi::llm::ResponseItem;
     use mochi::tui_state::{ActiveView, ChatFocus};
 
@@ -1072,40 +1099,46 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
     settings.set_api_key_for("openrouter", "sk-or-test".into());
     std::fs::create_dir_all(&cfg.conversation_dir)?;
 
-    // Write a realistic transcript with:
-    // - an internal commit_probe_plan call + output (must stay hidden)
-    // - a Companion reply
-    // - a two-beat ask_question where the final odd call is UNANSWERED (even with `[pending]` + intervening chat)
+    // Write a realistic specifier.jsonl transcript with:
+    // - an internal `plan` call + output (must stay hidden)
+    // - a `[From: System]` notice (must stay hidden)
+    // - a Specifier reply
+    // - an answered `ask_question` followed by an UNANSWERED `ask_question` (no FunctionCallOutput)
     let items = vec![
-        ResponseItem::user("Build a habit tracker"),
-        ResponseItem::function_call("plan1", "commit_probe_plan", r#"{"upsert_probes":[],"remove_probes":[],"summary":"Habit tracker"}"#),
-        ResponseItem::function_call_output("plan1", format!("{} ok", mochi::companion::PLAN_TOOL_PREFIX)),
-        ResponseItem::assistant("Got it — builders are starting."),
-        ResponseItem::function_call("ask_0", "ask_question", r#"{"question":"Draft?","options":["A","B"],"multi_select":false,"note_prompt":"Why?"}"#),
-        ResponseItem::function_call_output("ask_0", format!("{CLONE_TOOL_PREFIX}0]: Single-screen daily grid")),
+        ResponseItem::user(format_message(Sender::User, Some("12:00Z"), "Build a habit tracker", None)),
+        ResponseItem::function_call("plan1", "plan", r#"{"plan":"Clarify layout then author probes."}"#),
+        ResponseItem::function_call_output("plan1", "[c1] ok"),
+        ResponseItem::user(format_message(Sender::System, None, "Internal runtime notice", None)),
+        ResponseItem::assistant("Got it — let's align on your layout first."),
+        ResponseItem::function_call("ask_0", "ask_question", r#"{"question":"Draft style?","options":["Minimal","Dense"],"multi_select":false,"note_prompt":"Why?"}"#),
+        ResponseItem::function_call_output("ask_0", format_message(Sender::User, Some("answer"), "Minimal", None)),
         ResponseItem::function_call("ask_1", "ask_question", r#"{"question":"Which daily layout feels clearest?","options":["Single-screen daily grid","Split list + analytics"],"multi_select":false,"note_prompt":"What makes that better?"}"#),
-        ResponseItem::function_call_output("ask_1", PENDING_WIRE_NOTE),
-        ResponseItem::user("Just a side note before I answer"),
     ];
     let mut raw = String::new();
     for it in &items {
         raw.push_str(&serde_json::to_string(it)?);
         raw.push('\n');
     }
-    std::fs::write(cfg.companion_transcript_path(), raw)?;
+    std::fs::write(cfg.specifier_transcript_path(), raw)?;
 
     let mut st = AppState::from_config_with_data_dir(&cfg, &settings, tmp.path().join("cfg.json"), tmp.path().join("data"));
     st.wizard.active = false;
     assert!(
-        !st.chat_history.iter().any(|e| e.line.contains("[System:") || e.line.contains("commit_probe_plan") || e.line.contains("Which daily layout feels clearest?")),
+        !st.chat_history.iter().any(|e| {
+            e.line.contains("[From: System]")
+                || e.line.contains("Internal runtime notice")
+                || e.line.contains("Clarify layout then author probes")
+                || e.line.contains("Which daily layout feels clearest?")
+        }),
         "system notes, internal plan tool calls, and pending unanswered questions must NOT leak into plain chat history: {:?}",
         st.chat_history
     );
     assert!(st.chat_history.iter().any(|e| e.line == "User: Build a habit tracker"));
+    assert!(st.chat_history.iter().any(|e| e.line == "Specifier: Got it — let's align on your layout first."));
+    assert!(st.chat_history.iter().any(|e| e.line == "User: Minimal"));
     let restored_q = st.pending_question.as_ref().expect("unanswered question must restore as interactive QuestionCard");
     assert_eq!(restored_q.question, "Which daily layout feels clearest?");
     assert_eq!(restored_q.options, vec!["Single-screen daily grid", "Split list + analytics"]);
-    assert_eq!(restored_q.clone_prediction.as_deref(), Some("Single-screen daily grid"));
     assert_eq!(st.chat_focus, ChatFocus::QuestionOptions);
 
     // Ctrl+_ (ASCII 0x1F sent by tmux/legacy terminals for Ctrl+/) toggles Help
@@ -1159,7 +1192,7 @@ fn unanswered_question_restores_as_card_strips_system_note_and_legacy_shortcuts_
 fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<()> {
     use mochi::llm::ResponseItem;
     use mochi::tui_state::{ActiveView, ChatFocus, UiCommand};
-    use mochi::tui_workspace_tree::{ThreadTarget, WorkerRole};
+    use mochi::tui_workspace_tree::ThreadTarget;
 
     let tmp = tempdir()?;
     let data_dir = tmp.path().join("data");
@@ -1171,6 +1204,7 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
 
     let sub = store.conversation_dir(&p1.id, &c1.id).join("subconversations");
     fs::create_dir_all(sub.join("executors"))?;
+    fs::create_dir_all(sub.join("hardeners"))?;
     fs::write(
         sub.join("executors/core.jsonl"),
         format!(
@@ -1181,7 +1215,7 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
         ),
     )?;
     fs::write(sub.join("executors/default.jsonl"), "")?;
-    fs::write(sub.join("specifier_core.jsonl"), "")?;
+    fs::write(sub.join("hardeners/core.jsonl"), "")?;
 
     let mut cfg = MochiConfig::for_workspace(tmp.path().join("mochi"));
     cfg.project_id = Some(p1.id.clone());
@@ -1234,22 +1268,22 @@ fn chat_workspace_3pane_tree_zoom_direct_steer_and_responsive_rails() -> Result<
     st.switch_view(ActiveView::Chat);
 
     // 5. Zoom into Executor thread renders stream-capped tool chip + accepts direct steering + Esc exits
-    st.zoom_thread(ThreadTarget::Executor { slug: "core".into() });
+    st.zoom_thread(ThreadTarget::Executor { probe_name: "core".into() });
     assert!(st.is_zoomed_thread());
     assert!(st.zoomed_entries.iter().any(|e| matches!(e, mochi::tui_workspace_tree::ThreadDisplayEntry::ToolChip { tool, ok: true, .. } if tool == "bash")));
     st.input = "Focus on responsive breakpoints".into();
     let cmd = st.submit_chat_input().expect("direct steer command");
-    assert!(matches!(cmd, UiCommand::SendThreadMessage { target: ThreadTarget::Executor { slug }, text, .. } if slug == "core" && text == "Focus on responsive breakpoints"));
+    assert!(matches!(cmd, UiCommand::SendThreadMessage { target: ThreadTarget::Executor { probe_name }, text, .. } if probe_name == "core" && text == "Focus on responsive breakpoints"));
 
-    // 6. Adversarial: read-only finalized ProbeWorker refuses direct steering (fail closed!)
-    st.zoom_thread(ThreadTarget::ProbeWorker { role: WorkerRole::Specifier, probe_name: "core".into() });
-    st.input = "try steering dead worker".into();
-    assert!(st.submit_chat_input().is_none(), "completed ProbeWorker must fail closed as read-only");
+    // 6. Adversarial: read-only Hardener thread refuses direct steering (fail closed!)
+    st.zoom_thread(ThreadTarget::Hardener { probe_name: "core".into() });
+    st.input = "try steering read-only hardener".into();
+    assert!(st.submit_chat_input().is_none(), "Hardener thread must fail closed as read-only");
     assert!(st.drain_toasts().iter().any(|t| t.message.contains("Read-only")));
 
-    // Esc returns cleanly to Companion
+    // Esc returns cleanly to Specifier
     st.handle_key(KeyCode::Escape, Modifiers::NONE);
     assert!(!st.is_zoomed_thread());
-    assert_eq!(st.active_thread, ThreadTarget::Companion);
+    assert_eq!(st.active_thread, ThreadTarget::Specifier);
     Ok(())
 }

@@ -22,22 +22,13 @@ const MAX_REDIRECTS: usize = 5;
 pub const DEFAULT_MAX_CHARS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FetchOptions {
-    pub format: TinyFetchFormat,
-    pub render: bool,
-}
+pub struct FetchOptions { pub format: TinyFetchFormat, pub render: bool }
 
 #[derive(Debug, Clone)]
 pub struct FetchedPage {
-    pub url: String,
-    pub title: String,
-    pub markdown: String,
-    pub author: Option<String>,
-    pub published_date: Option<String>,
-    pub rendered: bool,
-    pub provider: Option<String>,
-    pub truncated: bool,
-    pub cached: bool,
+    pub url: String, pub title: String, pub markdown: String,
+    pub author: Option<String>, pub published_date: Option<String>,
+    pub rendered: bool, pub provider: Option<String>, pub truncated: bool, pub cached: bool,
 }
 
 impl FetchedPage {
@@ -81,17 +72,11 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
 }
 
 pub struct WebFetcher {
-    http: reqwest::Client,
-    cache: Mutex<BoundedLru<String, FetchedPage>>,
-    host_slots: tokio::sync::Mutex<HashMap<String, Instant>>,
-    inflight: Arc<Semaphore>,
-    max_chars: usize,
-    allow_loopback: bool,
-    tinyfish_api_key: Option<String>,
-    tinyfish_url: String,
-    firecrawl_enabled: bool,
-    firecrawl_api_key: Option<String>,
-    firecrawl_url: String,
+    http: reqwest::Client, cache: Mutex<BoundedLru<String, FetchedPage>>,
+    host_slots: tokio::sync::Mutex<HashMap<String, Instant>>, inflight: Arc<Semaphore>,
+    max_chars: usize, allow_loopback: bool,
+    tinyfish_api_key: Option<String>, tinyfish_url: String,
+    firecrawl_enabled: bool, firecrawl_api_key: Option<String>, firecrawl_url: String,
 }
 
 impl Default for WebFetcher {

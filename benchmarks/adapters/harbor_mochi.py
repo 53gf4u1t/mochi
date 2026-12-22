@@ -75,7 +75,7 @@ def _load_mochi_config_keys() -> dict[str, str]:
 
 def _load_active_profile_config() -> dict[str, Any]:
     """Load non-secret role/profile model selections from the host's active `config.json`."""
-    keep = ("provider", "active_profile", "companion_model", "specifier_model", "executor_model", "decider_model", "decider_kind", "research_model", "enhancer_model", "profiles")
+    keep = ("provider", "active_profile", "specifier_model", "hardener_model", "executor_model", "decider_model", "decider_kind", "research_model", "profiles")
     for cfg_dir in _candidate_config_dirs():
         cfg_path = cfg_dir / "config.json"
         if cfg_path.is_file():

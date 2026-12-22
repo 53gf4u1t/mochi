@@ -27,14 +27,14 @@ fn cold_conversations_archive_to_tar_zst_and_transparently_unpack_on_demand() ->
     let active = store.create_conversation(&proj.id, Some("Active Sprint"))?;
 
     // Populate nested transcripts, probes, and ledger in cold conversation (repetitive JSONL compresses strongly).
-    let orch_path = store.companion_transcript_path(&proj.id, &cold.id);
-    let spec_path = store.conversation_dir(&proj.id, &cold.id).join("subconversations/specifier_layout.jsonl");
+    let specifier_path = store.specifier_transcript_path(&proj.id, &cold.id);
+    let hardener_path = store.hardener_transcript_path(&proj.id, &cold.id, "layout");
     let probe_dir = store.conv_probes_dir(&proj.id, &cold.id).join("layout");
     fs::create_dir_all(probe_dir.join("public"))?;
     let probe_path = probe_dir.join("probe.rs");
     let big_jsonl = "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Linear minimalist habit tracker with crisp clicks\"}\n".repeat(120);
-    fs::write(&orch_path, &big_jsonl)?;
-    fs::write(&spec_path, &big_jsonl)?;
+    fs::write(&specifier_path, &big_jsonl)?;
+    fs::write(&hardener_path, &big_jsonl)?;
     fs::write(&probe_path, "//! @id: layout\nfn main() {}\n")?;
     fs::write(probe_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{"ok":true}}"#)?;
 
@@ -66,8 +66,8 @@ fn cold_conversations_archive_to_tar_zst_and_transparently_unpack_on_demand() ->
     assert_eq!(switched.id, cold.id);
     assert!(!is_conversation_archived(&store, &proj.id, &cold.id));
     assert!(!conversation_archive_path(&store, &proj.id, &cold.id).exists());
-    assert_eq!(fs::read_to_string(&orch_path)?, big_jsonl);
-    assert_eq!(fs::read_to_string(&spec_path)?, big_jsonl);
+    assert_eq!(fs::read_to_string(&specifier_path)?, big_jsonl);
+    assert_eq!(fs::read_to_string(&hardener_path)?, big_jsonl);
     assert_eq!(fs::read_to_string(&probe_path)?, "//! @id: layout\nfn main() {}\n");
 
     // Deleting an archived conversation removes the .tar.zst cleanly.
@@ -191,7 +191,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     for c in "claude".chars() { handle_wizard_key(&mut w, &mut log, KeyCode::Char(c)); }
     assert_eq!(w.picker.filtered_models().len(), 1);
     assert_eq!(w.picker.filtered_models()[0].id, "anthropic/claude-sonnet-4");
-    // Assign Companion -> stores explicit `provider:model`, advances to role 1 and clears search
+    // Assign Specifier -> stores explicit `provider:model`, advances to role 1 (Hardener) and clears search
     handle_wizard_key(&mut w, &mut log, KeyCode::Enter);
     assert_eq!(w.picker.models[0], "openrouter:anthropic/claude-sonnet-4");
     assert_eq!(w.picker.role.index(), 1);
@@ -263,7 +263,7 @@ fn setup_wizard_stepper_searchable_models_decider_mode_and_persistence() -> Resu
     assert_eq!(saved.auth.api_key("openrouter").as_deref(), Some("sk-or-v1-testkey123456"));
     assert_eq!(saved.tinyfish_api_key.as_deref(), Some("tf_test_key_987654"));
     assert!(saved.tinyfish_enabled && saved.is_firecrawl_active() && !saved.rustxng_enabled);
-    assert_eq!(saved.companion_model, "openrouter:anthropic/claude-sonnet-4");
+    assert_eq!(saved.specifier_model, "openrouter:anthropic/claude-sonnet-4");
     assert_eq!(saved.decider_kind, DeciderKind::Llm);
     assert_eq!(saved.clone_tune.preset, CloneTunePreset::Balanced);
     Ok(())

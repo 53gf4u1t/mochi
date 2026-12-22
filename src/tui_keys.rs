@@ -1,9 +1,9 @@
 use crate::{
-    clone_trainer::{CloneTuneConfig, CloneTunePreset}, companion::UserAnswer,
+    clone_trainer::{CloneTuneConfig, CloneTunePreset},
     config::{DeciderKind, ModelRole, UserSettings, save_persona}, model_picker::ModelPickerAction,
     sandbox::PermissionDecision, setup_wizard::{ProfileSubView, ProviderSubView, WizardAction, handle_inline_pane_key, handle_wizard_key},
-    tui_dock::MAX_Q_OPTS, tui_modals::palette_entries, tui_sessions::handle_sessions_key,
-    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, CompanionPhase, PipelinePhase, RetryableAction, SettingsFocus, UiCommand},
+    specifier::UserAnswer, tui_dock::MAX_Q_OPTS, tui_modals::palette_entries, tui_sessions::handle_sessions_key,
+    tui_state::{ActiveView, AppState, ChatFocus, ChatUiAction, PipelinePhase, RetryableAction, SettingsFocus, SpecifierPhase, UiCommand},
     tui_toast::ToastItem, tui_workspace_tree::{ThreadDisplayEntry, TreeActivate},
 };
 use opentui::input::{KeyCode, Modifiers};
@@ -172,7 +172,7 @@ impl AppState {
     }
     pub fn open_quick_picker(&mut self, locked_role: Option<ModelRole>, retry: Option<RetryableAction>) -> Option<UiCommand> {
         self.quick_picker.sync_from_settings(&self.settings);
-        self.quick_picker.locked_role = locked_role; self.quick_picker.role = locked_role.unwrap_or(ModelRole::Companion);
+        self.quick_picker.locked_role = locked_role; self.quick_picker.role = locked_role.unwrap_or(ModelRole::Specifier);
         self.quick_picker.search.clear(); self.quick_picker.cursor = 0; self.quick_picker_retry = retry; self.quick_picker_open = true;
         (!self.quick_picker.catalog_live).then(|| UiCommand::FetchCatalog(self.quick_picker.providers.clone()))
     }
@@ -290,8 +290,8 @@ impl AppState {
     }
     fn dispatch_retry_action(&mut self, action: Option<RetryableAction>) -> Option<UiCommand> {
         match action? {
-            RetryableAction::SendUserMessage(text) => { self.companion_phase = CompanionPhase::Acknowledging; Some(UiCommand::SendUserMessage { text, sent_ms: crate::llm::now_unix_ms() }) }
-            RetryableAction::AnswerPendingQuestion { question, answer } => { self.companion_phase = CompanionPhase::DraftingQuestion; Some(UiCommand::AnswerPendingQuestion { question, answer }) }
+            RetryableAction::SendUserMessage(text) => { self.specifier_phase = SpecifierPhase::Thinking; Some(UiCommand::SendUserMessage { text, sent_ms: crate::llm::now_unix_ms() }) }
+            RetryableAction::AnswerPendingQuestion { question, answer } => { self.specifier_phase = SpecifierPhase::Thinking; Some(UiCommand::AnswerPendingQuestion { question, answer }) }
         }
     }
     fn handle_provider_error_key(&mut self, code: KeyCode) -> Option<UiCommand> {
@@ -358,7 +358,7 @@ impl AppState {
         } else if let Some(opt) = pending.options.get(self.option_cursor) { (vec![opt.clone()], None) }
         else { self.pending_question = Some(pending); return None; };
         self.reset_question_inputs(); self.chat_focus = ChatFocus::Composer;
-        self.companion_phase = CompanionPhase::DraftingQuestion; self.busy = true;
+        self.specifier_phase = SpecifierPhase::Thinking; self.busy = true;
         self.push_chat_line(
             note.as_ref().map_or_else(|| format!("User: {}", selected.join("; ")), |n| format!("User: {} [Note: {n}]", selected.join("; "))),
             Some(crate::openai_types::format_utc_hm(crate::llm::now_unix_ms())),
@@ -494,7 +494,7 @@ impl AppState {
         }
         if code == KeyCode::Escape { self.settings_focus = SettingsFocus::Sidebar; return None; }
         match self.settings_section {
-            SEC_GENERAL => if !step_cursor(&mut self.general_cursor, code, 2) && code == KeyCode::Enter { return self.activate_general_setting(self.general_cursor); },
+            SEC_GENERAL => if !step_cursor(&mut self.general_cursor, code, 1) && code == KeyCode::Enter { return self.activate_general_setting(self.general_cursor); },
             SEC_APPEARANCE => if !step_cursor(&mut self.theme_cursor, code, 3) && code == KeyCode::Enter { self.apply_theme_preset(self.theme_cursor); },
             SEC_PERSONA => if code == KeyCode::Enter { self.editing_persona = true; },
             SEC_EXTENSIONS if !step_cursor(&mut self.ext_cursor, code, self.ext_rows.len().saturating_sub(1)) => {
@@ -507,8 +507,8 @@ impl AppState {
     }
 
     pub fn activate_general_setting(&mut self, idx: usize) -> Option<UiCommand> {
-        self.general_cursor = idx.min(2);
-        let saved = match self.general_cursor { 0 => self.cycle_turn_budget(), 1 => self.toggle_decider_kind(), _ => self.cycle_circuit_breaker() };
+        self.general_cursor = idx.min(1);
+        let saved = match self.general_cursor { 0 => self.cycle_turn_budget(), _ => self.toggle_decider_kind() };
         saved.then_some(UiCommand::ProviderSwitched)
     }
     pub fn reset_inline_subview(&mut self) {
@@ -560,11 +560,11 @@ impl AppState {
         let sent_ms = crate::llm::now_unix_ms();
         let ts = Some(crate::openai_types::format_utc_hm(sent_ms));
         if self.is_zoomed_thread() {
-            if !self.active_thread.is_direct_steerable() { self.push_toast(ToastItem::info("Read-only worker thread — press Esc to return to Companion")); return None; }
+            if !self.active_thread.is_direct_steerable() { self.push_toast(ToastItem::info("Read-only worker thread — press Esc to return to Specifier")); return None; }
             self.zoomed_entries.push(ThreadDisplayEntry::User { text: raw.clone(), timestamp: ts }); self.zoomed_epoch = self.zoomed_epoch.wrapping_add(1); self.busy = true;
             return Some(UiCommand::SendThreadMessage { target: self.active_thread.clone(), text: raw, sent_ms });
         }
-        self.push_chat_line(format!("User: {raw}"), ts); self.companion_phase = CompanionPhase::Acknowledging; self.busy = true;
+        self.push_chat_line(format!("User: {raw}"), ts); self.specifier_phase = SpecifierPhase::Thinking; self.busy = true;
         Some(UiCommand::SendUserMessage { text: raw, sent_ms })
     }
     fn run_slash_command(&mut self, raw: &str) -> Option<UiCommand> {
@@ -613,12 +613,6 @@ impl AppState {
         let next = match prev.max_executor_turns { 512 => 0, 0 => 128, 128 => 256, _ => 512 };
         (self.settings.max_specifier_turns, self.settings.max_executor_turns) = (next, next);
         self.commit_settings(prev, "Failed to save turn budget", format!("Turn budget: {}", if next == 0 { "Unlimited".into() } else { next.to_string() }))
-    }
-    fn cycle_circuit_breaker(&mut self) -> bool {
-        let prev = self.settings.clone();
-        let next = match prev.circuit_breaker_threshold { 3 => 5, 5 => 8, 8 => 10, _ => 3 };
-        self.settings.circuit_breaker_threshold = next;
-        self.commit_settings(prev, "Failed to save circuit breaker", format!("Circuit breaker: {next} consecutive failures"))
     }
     pub fn toggle_selected_extension(&mut self) {
         use crate::ext_router::{AgentRole, ExtensionRoute, ExtensionsStore};

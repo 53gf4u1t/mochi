@@ -431,7 +431,7 @@ fn handle_profiles_step(w: &mut SetupWizardState, code: KeyCode) -> WizardAction
             if step_cursor(code, actions.len(), &mut w.profile_action_cursor) || code != KeyCode::Enter { return WizardAction::None; }
             match actions.get(w.profile_action_cursor).copied() {
                 Some(ProfileAction::SetActive) => { w.activate_editing_profile(); WizardAction::None }
-                Some(ProfileAction::EditModels) => { let n = w.editing_profile.clone(); w.open_profile_config(&n); w.picker.role = ModelRole::Companion; w.profile_view = ProfileSubView::EditModels; WizardAction::FetchCatalog }
+                Some(ProfileAction::EditModels) => { let n = w.editing_profile.clone(); w.open_profile_config(&n); w.picker.role = ModelRole::Specifier; w.profile_view = ProfileSubView::EditModels; WizardAction::FetchCatalog }
                 Some(ProfileAction::Rename) => { w.profile_name_input = w.editing_profile.clone(); w.profile_view = ProfileSubView::Rename; WizardAction::None }
                 Some(ProfileAction::Delete) => { w.delete_editing_profile(); WizardAction::None }
                 None => WizardAction::None,

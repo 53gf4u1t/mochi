@@ -1,14 +1,14 @@
 //! Cross-module & adversarial tests for:
 //! 1. Default isolation from shared external folders (`~/.agents/skills`, `.agents/skills`, `.claude/skills`, `.mcp.json`).
 //! 2. Opt-in shared discovery sync (additions, removals, copy-on-edit `customized: true`, disable cleanup) with real git commits.
-//! 3. Real OS kernel `procage` sandbox enforcement: Specifier/Executor/SystemEnhancer get R/W + `git` in Mochi extensions,
-//!    while shared external folders stay kernel-denied for writes and Exploiter/FactAgent stay RO on persistent extensions.
-//! 4. Role-sliced multi-agent skills (`SKILL.md` + `roles/{companion,specifier,exploiter,executor,fact_agent}.md`).
+//! 3. Real OS kernel `procage` sandbox enforcement: Executor/SystemEnhancer get R/W + `git` in Mochi extensions,
+//!    while shared external folders stay kernel-denied for writes and Specifier/Hardener stay RO on persistent extensions.
+//! 4. Role-sliced multi-agent skills (`SKILL.md` + `roles/{specifier,hardener,executor}.md`).
 //! 5. Single universal SQLite FTS5 discovery (40 extensions, static KV-cache-safe prompt, concurrent search zero SQLITE_BUSY).
 //! 6. Fail-closed Host MCP approval gate (`confirm_new_mcps == true` + fingerprint invalidation on mutation).
 //! 7. `SystemEnhancer` post-task evolution: verified pass promotes ephemeral skill + commits; failed unverified run never promotes;
 //!    regression triggers `git revert`.
-//! 8. `ModelRole::SystemEnhancer` persistence & legacy fallback.
+//! 8. `ModelRole::Hardener` persistence & legacy fallback to `specifier_model`.
 
 use anyhow::Result;
 use mochi::{
@@ -139,8 +139,8 @@ fn role_sliced_skills_and_single_universal_fts5_scale_and_concurrency() -> Resul
         sdir.join("SKILL.md"),
         "---\nname: dcf-valuation\ndescription: Discounted cash flow financial modeling\n---\nCore DCF overview.\n",
     )?;
-    fs::write(sdir.join("roles/companion.md"), "Ask user about WACC and terminal growth assumptions.")?;
-    fs::write(sdir.join("roles/exploiter.md"), "Attack sign errors in net working capital and discounting.")?;
+    fs::write(sdir.join("roles/specifier.md"), "Ask user about WACC and terminal growth assumptions.")?;
+    fs::write(sdir.join("roles/hardener.md"), "Attack sign errors in net working capital and discounting.")?;
     fs::write(sdir.join("roles/executor.md"), "Use numpy/pandas vectorized cash flow schedules.")?;
     fs::write(sdir.join("scripts/check_wacc.py"), "print('ok')\n")?;
 
@@ -158,17 +158,17 @@ fn role_sliced_skills_and_single_universal_fts5_scale_and_concurrency() -> Resul
     let discovered = discover_skills_in(&ws, &data_dir, Some(&eph_dir), &store);
     assert_eq!(discovered.len(), 40);
 
-    // Role-slicing isolation: Companion NEVER sees Executor/Exploiter slices; Exploiter sees roles/exploiter.md!
-    let comp_text = exec_read_skill_for_role(&discovered, Some(AgentRole::Companion), "dcf-valuation", None);
-    assert!(comp_text.contains("Core DCF overview."));
-    assert!(comp_text.contains("Ask user about WACC"));
-    assert!(!comp_text.contains("numpy/pandas"), "Companion must NOT receive Executor slice");
-    assert!(!comp_text.contains("Attack sign errors"), "Companion must NOT receive Exploiter slice");
+    // Role-slicing isolation: Specifier NEVER sees Executor/Hardener slices; Hardener sees roles/hardener.md!
+    let spec_text = exec_read_skill_for_role(&discovered, Some(AgentRole::Specifier), "dcf-valuation", None);
+    assert!(spec_text.contains("Core DCF overview."));
+    assert!(spec_text.contains("Ask user about WACC"));
+    assert!(!spec_text.contains("numpy/pandas"), "Specifier must NOT receive Executor slice");
+    assert!(!spec_text.contains("Attack sign errors"), "Specifier must NOT receive Hardener slice");
 
-    let exp_text = exec_read_skill_for_role(&discovered, Some(AgentRole::Exploiter), "dcf-valuation", None);
-    assert!(exp_text.contains("Attack sign errors"));
-    assert!(exp_text.contains("scripts/check_wacc.py"));
-    assert!(!exp_text.contains("Ask user about WACC"));
+    let hard_text = exec_read_skill_for_role(&discovered, Some(AgentRole::Hardener), "dcf-valuation", None);
+    assert!(hard_text.contains("Attack sign errors"));
+    assert!(hard_text.contains("scripts/check_wacc.py"));
+    assert!(!hard_text.contains("Ask user about WACC"));
 
     // Single universal FTS5 CLI prompt hint is 100% static (KV-cache safe regardless of extension count).
     assert!(format_skills_index_cli().contains("mochi ext search"));
@@ -259,7 +259,7 @@ async fn procage_sandbox_allows_mochi_extensions_rw_and_blocks_shared_external_w
     assert_ne!(denied_shared.exit_code, Some(0), "shared external skill folder must be kernel read-only even for Executor");
     assert!(!fs::read_to_string(shared_dir.join("keep-me/SKILL.md"))?.contains("PWNED"));
 
-    // 2. Exploiter / ProjectFactAgent policy (`writable = false`): CAN read `$MOCHI_EXTENSIONS_DIR`,
+    // 2. Hardener / Specifier read-only policy (`writable = false`): CAN read `$MOCHI_EXTENSIONS_DIR`,
     //    CANNOT write to `$MOCHI_EXTENSIONS_DIR`!
     let ro_pol = SandboxPolicy::from_config(&cfg)
         .with_workspace_readonly(true)
@@ -355,8 +355,7 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
     let failed_unused = PostTaskEvolutionTrigger {
         probes_passed: false,
         summary: "failed".into(),
-        exploiter_rounds: 0,
-        appeal_count: 1,
+        hardener_sessions: 0,
         web_research_used: true,
         user_feedback_turns: 3,
         used_extensions: Vec::new(),
@@ -371,32 +370,27 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
     // 2. Verified pass (`probes_passed = true`) -> SystemEnhancer promotes ephemeral skill & commits cleanly!
     let mock_promote = Arc::new(MockLlmClient::new(vec![
         vec![
-            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"Promote verified csv-reconcile ephemeral skill and commit."}"#),
             ResponseItem::FunctionCall {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 arguments: json!({
                     "command": "cp -R \"$MOCHI_EPHEMERAL_EXTENSIONS_DIR/skills/csv-reconcile\" \"$MOCHI_EXTENSIONS_DIR/skills/csv-reconcile\" && git -C \"$MOCHI_EXTENSIONS_DIR\" add -A && git -C \"$MOCHI_EXTENSIONS_DIR\" commit -m 'feat(skill/csv-reconcile): promote verified CSV workflow'",
-                    "timeout_sec": 30,
-                    "reason": "promote verified csv-reconcile ephemeral skill into persistent git repo"
+                    "timeout_sec": 30
                 })
                 .to_string(),
             },
         ],
-        vec![
-            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::FunctionCall {
-                call_id: "c2".into(),
-                name: "done".into(),
-                arguments: json!({"summary": "Promoted verified csv-reconcile skill.", "reason": "verified promotion committed cleanly to extensions git repo"}).to_string(),
-            },
-        ],
+        vec![ResponseItem::FunctionCall {
+            call_id: "c2".into(),
+            name: "done".into(),
+            arguments: json!({"summary": "Promoted verified csv-reconcile skill."}).to_string(),
+        }],
     ]));
     let pass_trigger = PostTaskEvolutionTrigger {
         probes_passed: true,
         summary: "All probes passed".into(),
-        exploiter_rounds: 1,
-        appeal_count: 0,
+        hardener_sessions: 1,
         web_research_used: false,
         user_feedback_turns: 0,
         used_extensions: Vec::new(),
@@ -413,32 +407,27 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
     // 3. Regression on a subsequent run using `csv-reconcile` -> SystemEnhancer runs `git revert --no-edit HEAD`!
     let mock_revert = Arc::new(MockLlmClient::new(vec![
         vec![
-            ResponseItem::function_call("rp1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("rp1", "plan", r#"{"plan":"Revert regressive csv-reconcile commit."}"#),
             ResponseItem::FunctionCall {
                 call_id: "r1".into(),
                 name: "bash".into(),
                 arguments: json!({
                     "command": "git -C \"$MOCHI_EXTENSIONS_DIR\" revert --no-edit HEAD",
-                    "timeout_sec": 30,
-                    "reason": "revert regressive csv-reconcile commit after probe failure"
+                    "timeout_sec": 30
                 })
                 .to_string(),
             },
         ],
-        vec![
-            ResponseItem::function_call("rp2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::FunctionCall {
-                call_id: "r2".into(),
-                name: "done".into(),
-                arguments: json!({"summary": "Reverted regressive csv-reconcile commit.", "reason": "git revert succeeded and cleaned regression"}).to_string(),
-            },
-        ],
+        vec![ResponseItem::FunctionCall {
+            call_id: "r2".into(),
+            name: "done".into(),
+            arguments: json!({"summary": "Reverted regressive csv-reconcile commit."}).to_string(),
+        }],
     ]));
     let reg_trigger = PostTaskEvolutionTrigger {
         probes_passed: false,
         summary: "Probe failed after following csv-reconcile".into(),
-        exploiter_rounds: 0,
-        appeal_count: 0,
+        hardener_sessions: 0,
         web_research_used: false,
         user_feedback_turns: 0,
         used_extensions: vec!["csv-reconcile".into()],
@@ -459,32 +448,33 @@ async fn system_enhancer_promotes_verified_skill_skips_unverified_and_reverts_re
 }
 
 #[test]
-fn system_enhancer_model_role_persistence_and_legacy_fallback() -> Result<()> {
+fn hardener_model_role_persistence_and_legacy_fallback() -> Result<()> {
     let tmp = tempdir()?;
     let cfg_path = tmp.path().join("config.json");
 
-    // 1. Legacy JSON without `enhancer_model` or `extensions` loads cleanly and falls back to `specifier_model`.
+    // 1. Legacy JSON without `hardener_model` or `extensions` loads cleanly and falls back to `specifier_model`.
     fs::write(
         &cfg_path,
         r#"{"provider":"openrouter","specifier_model":"openrouter:deepseek/deepseek-v3.2"}"#,
     )?;
     let loaded = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(loaded.model_for_role(ModelRole::SystemEnhancer), "openrouter:deepseek/deepseek-v3.2");
+    assert_eq!(loaded.model_for_role(ModelRole::Hardener), "openrouter:deepseek/deepseek-v3.2");
     assert!(!loaded.extensions.sync_user_agents_skills);
     assert!(loaded.extensions.auto_evolve);
     assert!(loaded.extensions.confirm_new_mcps);
 
-    // 2. FreeLLMApi default profile sets `enhancer_model = "freellmapi:auto"`.
+    // 2. FreeLLMApi default profile sets `hardener_model = "freellmapi:auto"` across all 5 roles.
     let fl_prof = ModelProfile::freellmapi_default();
-    assert_eq!(fl_prof.enhancer_model, "freellmapi:auto");
+    assert_eq!(fl_prof.hardener_model, "freellmapi:auto");
+    assert_eq!(fl_prof.specifier_model, "freellmapi:auto");
 
     // 3. Explicit override persists cleanly across save/reload.
     let mut s = loaded;
-    s.set_model_for_role(ModelRole::SystemEnhancer, "openrouter:anthropic/claude-sonnet-4".into());
+    s.set_model_for_role(ModelRole::Hardener, "openrouter:anthropic/claude-sonnet-4".into());
     s.extensions.auto_evolve = false;
     s.save_to(&cfg_path)?;
     let reloaded = UserSettings::load_from(&cfg_path)?;
-    assert_eq!(reloaded.model_for_role(ModelRole::SystemEnhancer), "openrouter:anthropic/claude-sonnet-4");
+    assert_eq!(reloaded.model_for_role(ModelRole::Hardener), "openrouter:anthropic/claude-sonnet-4");
     assert!(!reloaded.extensions.auto_evolve);
     Ok(())
 }
@@ -511,46 +501,32 @@ fn concurrent_extensions_repo_init_never_hits_git_index_lock_race() -> Result<()
 #[test]
 fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     use mochi::prompts::{
-        companion_system_prompt, executor_decision_protocol, exploiter_system_prompt,
-        specifier_system_prompt, verification_tooling_protocol,
+        executor_system_prompt, hardener_system_prompt, specifier_system_prompt,
+        system_enhancer_system_prompt, web_research_system_prompt,
     };
     use mochi::transcript::Transcript;
 
-    // 1. Role-weighted protocols attack root biases from first principles without rigid example menus.
-    let exec_proto = executor_decision_protocol(true);
-    assert!(exec_proto.contains("Lazily-smart default"));
-    assert!(exec_proto.contains("already solved it well"));
-    assert!(exec_proto.contains("estimate unaided limits"));
-    assert!(exec_proto.contains("Causal reflection"));
-    assert!(
-        !exec_proto.contains("UI/prompt/asset libraries"),
-        "executor protocol must avoid stuffed parenthetical example menus"
-    );
+    // 1. Minimal, principled 5-agent prompts keep exact capability & equivalence boundaries ultra-lean.
+    let spec = specifier_system_prompt("", "/ws", "/pr", "/cs", "/ps", "/ca", "/e", "/ep", true, false, Some("/full.jsonl"));
+    assert!(spec.contains("Probe pass == Task pass") && spec.contains("ONE Probe at a time"));
+    assert!(spec.contains("message_hardener") && spec.contains("public/<case_id>.json") && spec.contains("private/<case_id>.json"));
+    assert!(spec.len() < 4_200, "Specifier system prompt must stay ultra-lean (<4.2 KB), got {} bytes", spec.len());
 
-    let spec_v = verification_tooling_protocol(true, false);
-    assert!(spec_v.contains("Probe pass == Task pass"));
-    assert!(spec_v.contains("Replicate shared/sensitive targets locally"));
+    let hard = hardener_system_prompt("/ws", "/pr", "/cs", "/ps", "/e", "/ep", Some("/full.jsonl"));
+    assert!(hard.contains("Probe pass == Task pass") && hard.contains("False accept") && hard.contains("False reject"));
+    assert!(hard.contains("mochi probe check") && hard.contains("update_steps"));
 
-    let expl_v = verification_tooling_protocol(false, true);
-    assert!(expl_v.contains("Probe pass == Task pass"));
-    assert!(expl_v.contains("DETRIMENTAL mismatches"));
+    let exec = executor_system_prompt("", "api", "[]", "/cs", "/ps", "/ca", "/e", "/ep", true, Some("/full.jsonl"));
+    assert!(exec.contains("git worktree") && exec.contains("mochi probe run") && exec.contains("update_steps"));
 
-    let comp = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/e", "/ep", true, false, Some("/full.jsonl"));
-    assert!(comp.contains("Challenge weak or contradictory framing"));
-    assert!(comp.contains("~60% ASD-STE100"));
-    assert!(comp.contains("offline"));
-    assert!(comp.contains("ask_project_fact"));
+    let web = web_research_system_prompt();
+    assert!(web.contains("web_search") && web.contains("web_fetch") && web.contains("ASD-STE100"));
 
-    let spec = specifier_system_prompt("", "/ws", "api", "/p/api", "/ps", "/cs", "/ca", "/e", "/ep", true, None);
-    assert!(spec.contains("Probe Folder Layout") && spec.contains("public/<case_id>.json") && spec.contains("private/<case_id>.json"));
-    assert!(spec.contains("Replicate shared/sensitive targets locally"));
-    assert!(spec.len() < 3_800, "Specifier system prompt must stay ultra-lean (<3.8 KB), got {} bytes", spec.len());
-
-    let expl = exploiter_system_prompt("/ws", "api", "/p/api", "/cs", "/ps", "/e", "/ep", None);
-    assert!(expl.contains("mochi probe check") && expl.contains("Probe pass == Task pass"));
+    let enh = system_enhancer_system_prompt("", "/ws", "/e", "/ep", true, Some("/full.jsonl"));
+    assert!(enh.contains("`specifier`") && enh.contains("`hardener`") && enh.contains("`executor`") && enh.contains("mochi ext search"));
 
     // 2. PostTaskEvolutionTrigger::from_conversation parses real TranscriptRecord logs accurately
-    //    (no false positives from system prompts or prefix-matching skill names).
+    //    (no false positives from full logs or prefix-matching skill names).
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
     let data_dir = tmp.path().join("data");
@@ -564,38 +540,32 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
     write_skill(&ext_dir.join("skills"), "shader-craft", "Shader craft", "Real tools")?;
     write_skill(&ext_dir.join("skills"), "pdf-audit", "PDF audit", "Real tools")?;
 
-    // Trivial single-turn pass with exploiter system prompt mentioning tool names (0 actual calls) -> skipped.
-    let mut comp_t = Transcript::new("sys", Some(cfg.companion_transcript_path()))?;
-    comp_t.push_envelope(mochi::envelope::Entity::User, mochi::envelope::EnvelopeEvent::UserMessage, "build it", mochi::envelope::EnvelopeMeta::default(), 1)?;
+    // Trivial single-turn pass with only a `_full.jsonl` file in hardeners/ -> skipped (0 hardener sessions).
+    let mut spec_t = Transcript::new("sys", Some(cfg.specifier_transcript_path()))?;
+    spec_t.push_user_message("build it", 1, None)?;
     let subconvs = cfg.conversation_dir.join("subconversations");
-    fs::create_dir_all(&subconvs)?;
-    let mut expl_t = Transcript::new(
-        "System mentions \"report_false_output_accepted\" and \"report_broken_impl_accepted\" in instructions.",
-        Some(subconvs.join("exploiter_api.jsonl")),
-    )?;
-    let trivial = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
+    let hardeners_dir = subconvs.join("hardeners");
+    fs::create_dir_all(&hardeners_dir)?;
+    fs::write(hardeners_dir.join("api_full.jsonl"), "")?;
+    let trivial = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into());
     assert!(!trivial.web_research_used);
     assert_eq!(trivial.user_feedback_turns, 0);
-    assert_eq!(trivial.exploiter_rounds, 0, "developer prompt text must not count as exploiter bypasses");
+    assert_eq!(trivial.hardener_sessions, 0, "_full.jsonl alone must not count as a hardener session");
     assert!(trivial.used_extensions.is_empty());
     assert!(!should_run_post_task_evolution(&cfg, &trivial));
 
     // Web research used on a verified pass -> triggers evolution!
     fs::create_dir_all(cfg.research_dir())?;
     fs::write(cfg.research_dir().join("wr-1.jsonl"), "{}\n")?;
-    let web_pass = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
+    let web_pass = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into());
     assert!(web_pass.web_research_used);
     assert!(should_run_post_task_evolution(&cfg, &web_pass));
 
-    // Real structured Transcript calls: user feedback + exploiter FunctionCall + bash/read_skill refs.
+    // Real structured Transcript calls: user feedback + hardener session + bash skill reads.
     // Must detect `shader-craft` and `pdf-audit` WITHOUT false-positiving on prefix skill `shader`!
     fs::remove_dir_all(cfg.research_dir())?;
-    comp_t.push_envelope(mochi::envelope::Entity::User, mochi::envelope::EnvelopeEvent::UserMessage, "too plain, iterate visually", mochi::envelope::EnvelopeMeta::default(), 2)?;
-    expl_t.push(ResponseItem::FunctionCall {
-        call_id: "e1".into(),
-        name: "report_false_output_accepted".into(),
-        arguments: json!({"why_wrong": "empty output", "case_id": "r1", "false_output_json": "{}"}).to_string(),
-    })?;
+    spec_t.push_user_message("too plain, iterate visually", 2, None)?;
+    let _hard_t = Transcript::new("sys", Some(hardeners_dir.join("api.jsonl")))?;
     let mut exec_t = Transcript::new("sys", Some(subconvs.join("exec_api.jsonl")))?;
     exec_t.push(ResponseItem::FunctionCall {
         call_id: "b1".into(),
@@ -603,14 +573,14 @@ fn role_weighted_protocols_and_evolution_conversation_signals() -> Result<()> {
         arguments: json!({"command": "cat $MOCHI_EXTENSIONS_DIR/skills/shader-craft/SKILL.md"}).to_string(),
     })?;
     exec_t.push(ResponseItem::FunctionCall {
-        call_id: "r1".into(),
-        name: "read_skill".into(),
-        arguments: json!({"name": "pdf-audit"}).to_string(),
+        call_id: "b2".into(),
+        name: "bash".into(),
+        arguments: json!({"command": "mochi skill read pdf-audit"}).to_string(),
     })?;
-    let rich = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into(), 0);
+    let rich = PostTaskEvolutionTrigger::from_conversation(&cfg, true, "ok".into());
     assert!(!rich.web_research_used);
     assert_eq!(rich.user_feedback_turns, 1);
-    assert_eq!(rich.exploiter_rounds, 1);
+    assert_eq!(rich.hardener_sessions, 1);
     assert_eq!(
         rich.used_extensions,
         vec!["pdf-audit".to_string(), "shader-craft".to_string()],
@@ -726,8 +696,8 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     use mochi::model_picker::ModelPickerState;
     use mochi::models_cache::ModelOption;
     use mochi::prompts::{
-        companion_system_prompt, executor_system_prompt, exploiter_system_prompt,
-        specifier_system_prompt,
+        executor_system_prompt, hardener_system_prompt, specifier_system_prompt,
+        system_enhancer_system_prompt,
     };
     use mochi::tui_modals::palette_entries;
     use mochi::tui_sessions::{SessionItem, SessionsModalState};
@@ -828,52 +798,65 @@ async fn unified_fuzzy_trigram_search_and_high_bar_prompt_contracts() -> Result<
     sess.filter = "finance".into();
     assert_eq!(sess.filtered_items().first().map(|s| s.conv_id.as_str()), Some("c2"));
 
-    // 5. High-bar ownership, merged Companion boundaries, and ultra-lean progressive-disclosure prompts across all roles.
-    let exec_p = executor_system_prompt("", "", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, None);
-    let spec_p = specifier_system_prompt("", "/ws", "p", "/pr/p", "/ps", "/cs", "/ca", "/ext", "/eph", true, None);
-    let exp_p = exploiter_system_prompt("/ws", "p", "/pr/p", "/cs", "/ps", "/ext", "/eph", None);
-    let comp_p = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
-    assert!(exec_p.contains("High-bar ownership") && exec_p.contains("bold gains"));
-    assert!(comp_p.contains("Challenge weak or contradictory framing") && comp_p.contains("ONE Probe"));
-    assert!(spec_p.contains("Probe pass == Task pass") && spec_p.contains("live execution early"));
-    assert!(exp_p.contains("mochi probe check") && !exp_p.contains("fake Adapter") && !exp_p.contains("spoofed"));
+    // 5. Minimal 5-agent prompt contracts, flat zero-`reason` tool schemas, and zero legacy/Phase leftovers.
+    let spec_p = specifier_system_prompt("", "/ws", "/pr", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
+    let hard_p = hardener_system_prompt("/ws", "/pr", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl"));
+    let exec_p = executor_system_prompt("", "p", "[]", "/cs", "/ps", "/ca", "/ext", "/eph", true, Some("/full.jsonl"));
+    let enh_p = system_enhancer_system_prompt("", "/ws", "/ext", "/eph", true, Some("/full.jsonl"));
 
-    // 6. Universal pruning pointer, token-efficiency reasoning (NO `cat` command bans!), and zero Phase 1/2 leftovers.
-    assert!(comp_p.contains("Isolation: downstream agents do not see your chat history"), "Companion prompt must teach delegation isolation");
-    for p in [&comp_p, &spec_p, &exp_p, &exec_p] {
-        assert!(p.contains("mark_prunable"));
-        assert!(p.contains("Save tokens on every tool call"), "must reason about token efficiency");
+    assert!(spec_p.contains("Probe pass == Task pass") && spec_p.contains("ONE Probe at a time"));
+    assert!(spec_p.contains("Hardener") && spec_p.contains("zero history") && spec_p.contains("MOCHI_WORKSPACE"));
+    assert!(hard_p.contains("Probe pass == Task pass") && hard_p.contains("mochi probe check") && hard_p.contains("zero User history"));
+    assert!(exec_p.contains("git worktree") && exec_p.contains("private/") && exec_p.contains("mochi probe run"));
+
+    for p in [&spec_p, &hard_p, &exec_p, &enh_p] {
         assert!(!p.contains("Never `cat`"), "must not hardcode cat command bans");
         assert!(!p.contains("Phase 1") && !p.contains("Phase 2") && !p.contains("Phase 3"), "Phase 1/2/3 must be eradicated");
+        assert!(!p.contains("Companion") && !p.contains("Exploiter") && !p.contains("submit_appeal"), "legacy role/appeal names must stay gone");
     }
-    assert!(spec_p.contains("`meta.json`") && spec_p.contains("auto-managed") && spec_p.contains("MOCHI_WORKSPACE"));
-    assert!(spec_p.contains("end your turn with zero tool calls to wait"));
+
     assert_eq!(spec_p.matches("mochi ext search").count(), 1);
     let aug_spec = mochi::ext_runtime::AgentExtensions::load_for_config(
         &MochiConfig::for_workspace(tmp.path()),
-        mochi::ext_router::AgentRole::Specifier,
+        AgentRole::Specifier,
     )
     .augment_for_bash(spec_p.clone())
     .await;
     assert_eq!(aug_spec.matches("mochi ext search").count(), 1, "augment_for_bash must NOT duplicate Extensions footer");
-    assert!(comp_p.contains("`ask_project_fact`") && comp_p.contains("offline"));
-    let comp_tools = mochi::tools::companion_tools(false, true);
-    assert!(!comp_tools.iter().any(|t| t.name == "forward_to_specifier"));
-    assert!(comp_tools.iter().any(|t| t.name == "commit_probe_plan"));
-    assert!(comp_tools.iter().any(|t| t.name == "bash"));
-    let web_spawn = mochi::web_research::parent_web_research_tools(false)
+
+    let spec_tools = mochi::tools::specifier_tools(false, true);
+    for expected in ["plan", "bash", "mark_prunable", "ask_question", "message_hardener", "publish_probe", "remove_probe", "message_executor", "check_status", "manage_extension", "schedule", "web_research"] {
+        assert!(spec_tools.iter().any(|t| t.name == expected), "specifier_tools missing `{expected}`");
+    }
+    for deleted in ["commit_probe_plan", "forward_to_specifier", "ask_project_fact", "submit_appeal", "web_research_spawn"] {
+        assert!(!spec_tools.iter().any(|t| t.name == deleted), "deleted tool `{deleted}` must not exist");
+    }
+    for tool in spec_tools
         .into_iter()
-        .find(|t| t.name == "web_research_spawn")
+        .chain(mochi::tools::hardener_tools())
+        .chain(mochi::tools::executor_tools(true))
+        .chain(mochi::tools::system_enhancer_tools(true))
+        .chain(mochi::web_research::worker_web_tools())
+    {
+        let has_reason = tool.parameters.get("properties").and_then(|p| p.get("reason")).is_some();
+        assert!(!has_reason, "tool `{}` must stay flat with zero `reason` field", tool.name);
+    }
+    let web_tool = mochi::web_research::parent_web_research_tools()
+        .into_iter()
+        .find(|t| t.name == "web_research")
         .unwrap();
-    assert!(web_spawn.description.contains("sees ONLY what you pass"));
+    assert!(
+        web_tool.description.to_ascii_lowercase().contains("self-contained"),
+        "web_research tool should remind caller to pass self-contained prompt"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_plan() -> Result<()> {
     use mochi::ext_maintainer::run_learn_from_conversation;
-    use mochi::llm::{MockLlmClient, MockReply, ResponseItem};
-    use mochi::prompts::{companion_system_prompt, executor_system_prompt, exploiter_system_prompt, specifier_system_prompt};
+    use mochi::llm::MockReply;
+    use mochi::prompts::{executor_system_prompt, hardener_system_prompt, specifier_system_prompt};
     use mochi::tui_state::{AppState, UiCommand};
     use opentui::prelude::{KeyCode, Modifiers};
 
@@ -888,15 +871,15 @@ async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_pl
     cfg.sandbox_enabled = false;
     fs::create_dir_all(&cfg.conversation_dir)?;
     fs::write(
-        cfg.companion_transcript_path(),
+        cfg.specifier_transcript_path(),
         "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Always run pytest inside /opt/venv/bin/pytest in this repo\"}\n",
     )?;
     let ext_dir = ensure_extensions_repo(&data_dir)?;
 
-    // 1. `/learn` no-op after Batch-1 recon succeeds cleanly WITHOUT being blocked for missing Turn-2 plan!
+    // 1. `/learn` no-op after Turn-1 recon succeeds cleanly WITHOUT being blocked for a second plan!
     let noop_llm = Arc::new(MockLlmClient::new([
         MockReply(vec![
-            ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("pl1", "plan", r#"{"plan":"Inspect logs for reusable lessons."}"#),
             ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "echo inspected_logs", "timeout_sec": 10}).to_string()),
         ]),
         MockReply::from(ResponseItem::function_call(
@@ -916,11 +899,10 @@ async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_pl
     );
     let learn_llm = Arc::new(MockLlmClient::new([
         MockReply(vec![
-            ResponseItem::function_call("pl1", "plan", mochi::protocol::sample_plan_json(false, &[])),
+            ResponseItem::function_call("pl1", "plan", r#"{"plan":"Inspect workspace and distill uv-pytest-runner skill."}"#),
             ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "ls -la", "timeout_sec": 10}).to_string()),
         ]),
         MockReply(vec![
-            ResponseItem::function_call("pl2", "plan", mochi::protocol::sample_plan_json(true, &[])),
             ResponseItem::function_call("b2", "bash", serde_json::json!({"command": write_skill_cmd, "timeout_sec": 15}).to_string()),
         ]),
         MockReply::from(ResponseItem::function_call(
@@ -932,13 +914,13 @@ async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_pl
     assert!(learned.starts_with("Learned (") && learned.contains("uv-pytest-runner"), "got: {learned}");
     let parsed = mochi::skills::parse_skill_md(&skill_dir, "mochi")?;
     assert_eq!(parsed.name, "uv-pytest-runner");
-    assert_eq!(parsed.mochi_agents, Some(vec![mochi::ext_router::AgentRole::Specifier, mochi::ext_router::AgentRole::Executor]));
+    assert_eq!(parsed.mochi_agents, Some(vec![AgentRole::Specifier, AgentRole::Executor]));
     let sys_inst = learn_llm.recorded_calls()[0].instructions.clone().unwrap_or_default();
     assert!(sys_inst.len() < 4_200, "SystemEnhancer prompt should be lean (<4.2 KB), got {} B", sys_inst.len());
     assert!(learn_llm.recorded_calls()[0].input.last().unwrap().text().contains("always use /opt/venv/bin/pytest"));
 
     // 3. TUI `/learn` slash command dispatches UiCommand::RunLearn cleanly (both bare and with focus)!
-    let mut ui = AppState::from_config_with_data_dir(&cfg, &mochi::config::UserSettings::default(), tmp.path().join("cfg.json"), data_dir);
+    let mut ui = AppState::from_config_with_data_dir(&cfg, &UserSettings::default(), tmp.path().join("cfg.json"), data_dir);
     ui.wizard.active = false;
     ui.input = "/learn".into();
     assert!(ui.handle_key(KeyCode::Enter, Modifiers::NONE).is_none(), "first Enter on popover completes `/learn ` for optional focus");
@@ -950,38 +932,25 @@ async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_pl
     let cmd_focus = ui.handle_key(KeyCode::Enter, Modifiers::NONE);
     assert!(matches!(cmd_focus, Some(UiCommand::RunLearn { focus: Some(ref f), .. }) if f == "always use uv venv"), "got: {cmd_focus:?}");
 
-    // 4. Measure EXACT static prompt + tool-schema harness overhead across ALL 8 agents and assert lean bounds.
-    let fact_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("Done.")]));
-    let mut fact_agent = mochi::research::ProjectFactAgent::new(&cfg, fact_mock.clone() as Arc<dyn mochi::llm::LlmClient>);
-    let _ = fact_agent.ask("What stack?").await?;
-    let fact_prompt_b = fact_mock.recorded_calls()[0].instructions.as_deref().map(str::len).unwrap_or(0);
-
+    // 4. Measure EXACT static prompt + tool-schema harness overhead across ALL 5 agents and assert lean bounds.
     let wr_mock = Arc::new(MockLlmClient::new([ResponseItem::assistant("Done.")]));
     let mut wr_mgr = mochi::web_research::WebResearchManager::new(
         wr_mock.clone() as Arc<dyn mochi::llm::LlmClient>, "mock".into(),
         mochi::web_research::WebToolkit::new(tmp.path().to_path_buf(), 0, None), None,
     ).with_config(cfg.clone());
-    let _ = wr_mgr.spawn_packet(&mochi::protocol::DelegationPacket::simple("Read docs", "Verify API", "Summary", "Cited"), mochi::envelope::Entity::Companion)?;
+    let _ = wr_mgr.spawn("Read docs and verify API")?;
     let _ = wr_mgr.wait_for_next().await;
     let wr_prompt_b = wr_mock.recorded_calls()[0].instructions.as_deref().map(str::len).unwrap_or(0);
 
-    let comp_int = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
-    let comp_hl = companion_system_prompt("", "/ws", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl"));
-    let spec_p = specifier_system_prompt("", "/ws", "demo", "/p/demo", "/ps", "/cs", "/ca", "/ext", "/eph", true, Some("/full.jsonl"));
-    let exp_p = exploiter_system_prompt("/ws", "demo", "/p/demo", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl"));
-    let exec_p = executor_system_prompt("", "[]", "/ps", "/cs", "/ca", "/ext", "/eph", true, 5, Some("/full.jsonl"));
-    let fact_tools = {
-        let mut t = mochi::research::research_tools();
-        t.extend(mochi::web_research::parent_web_research_tools(false));
-        t
-    };
+    let spec_int = specifier_system_prompt("", "/ws", "/p", "/cs", "/ps", "/ca", "/ext", "/eph", true, false, Some("/full.jsonl"));
+    let spec_hl = specifier_system_prompt("", "/ws", "/p", "/cs", "/ps", "/ca", "/ext", "/eph", true, true, Some("/full.jsonl"));
+    let hard_p = hardener_system_prompt("/ws", "/p", "/cs", "/ps", "/ext", "/eph", Some("/full.jsonl"));
+    let exec_p = executor_system_prompt("", "demo", "[]", "/cs", "/ps", "/ca", "/ext", "/eph", true, Some("/full.jsonl"));
     let rows: Vec<(&str, usize, usize, usize)> = vec![
-        ("Companion (interactive)", comp_int.len(), serde_json::to_string(&mochi::tools::companion_tools(false, true))?.len(), mochi::tools::companion_tools(false, true).len()),
-        ("Companion (headless)", comp_hl.len(), serde_json::to_string(&mochi::tools::companion_tools(true, true))?.len(), mochi::tools::companion_tools(true, true).len()),
-        ("Specifier", spec_p.len(), serde_json::to_string(&mochi::tools::specifier_tools())?.len(), mochi::tools::specifier_tools().len()),
-        ("Exploiter", exp_p.len(), serde_json::to_string(&mochi::tools::exploiter_tools())?.len(), mochi::tools::exploiter_tools().len()),
-        ("Executor", exec_p.len(), serde_json::to_string(&mochi::tools::executor_tools())?.len(), mochi::tools::executor_tools().len()),
-        ("ProjectFactAgent", fact_prompt_b, serde_json::to_string(&fact_tools)?.len(), fact_tools.len()),
+        ("Specifier (interactive)", spec_int.len(), serde_json::to_string(&mochi::tools::specifier_tools(false, true))?.len(), mochi::tools::specifier_tools(false, true).len()),
+        ("Specifier (headless)", spec_hl.len(), serde_json::to_string(&mochi::tools::specifier_tools(true, true))?.len(), mochi::tools::specifier_tools(true, true).len()),
+        ("Hardener", hard_p.len(), serde_json::to_string(&mochi::tools::hardener_tools())?.len(), mochi::tools::hardener_tools().len()),
+        ("Executor", exec_p.len(), serde_json::to_string(&mochi::tools::executor_tools(true))?.len(), mochi::tools::executor_tools(true).len()),
         ("WebResearchAgent", wr_prompt_b, serde_json::to_string(&mochi::web_research::worker_web_tools())?.len(), mochi::web_research::worker_web_tools().len()),
         ("SystemEnhancer", sys_inst.len(), serde_json::to_string(&mochi::tools::system_enhancer_tools(true))?.len(), mochi::tools::system_enhancer_tools(true).len()),
     ];
@@ -992,7 +961,7 @@ async fn learn_from_conversation_persists_skill_and_allows_noop_without_turn2_pl
     }
     for (role, p_b, t_b, _) in &rows {
         let tot_tok = (p_b + t_b).div_ceil(4);
-        assert!(tot_tok < 6_000, "{role} total static harness overhead exceeded 6000 tok: {tot_tok}");
+        assert!(tot_tok < 4_000, "{role} total static harness overhead exceeded 4000 tok: {tot_tok}");
     }
     Ok(())
 }

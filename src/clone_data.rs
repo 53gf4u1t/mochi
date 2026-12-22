@@ -7,7 +7,7 @@ use std::{fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Write}, path::
 const SFT_SYSTEM_PROMPT: &str = "You are the user's personal taste Clone. Inside <think>...</think>, predict how the user thinks and why; then state their response or verdict from a 1st-person perspective.";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DatasetBreakdown { pub total: usize, pub companion_qa: usize, pub escalation_verdict: usize, pub contradiction_resolution: usize, pub with_causal_think: usize }
+pub struct DatasetBreakdown { pub total: usize, pub specifier_qa: usize, pub escalation_verdict: usize, pub with_causal_think: usize }
 
 pub fn format_causal_answer(thinking: &str, final_answer: &str) -> String {
     format!("<think>\n{}\n</think>\n{}", if thinking.trim().is_empty() { "Consistent with stated preferences." } else { thinking.trim() }, final_answer.trim())
@@ -45,7 +45,7 @@ fn record_turn(rag: Option<(&mut RagStore, &dyn Embedder)>, jsonl_path: &Path, t
 #[allow(clippy::too_many_arguments)]
 pub fn record_qa_turn_with_media(rag: Option<(&mut RagStore, &dyn Embedder)>, jsonl_path: &Path, project: &str, chat_id: &str, question: &str, options: &[String], response: &str, note_or_rationale: &str, media_paths: &[String]) -> Result<()> {
     let prompt = format_question_with_options(question, options);
-    record_turn(rag, jsonl_path, TurnData { source: "companion_qa", project, chat_id, sft_user: &prompt, sft_final: response, thinking: note_or_rationale, rag_prompt: question, rag_verdict: response, media_paths })?;
+    record_turn(rag, jsonl_path, TurnData { source: "specifier_qa", project, chat_id, sft_user: &prompt, sft_final: response, thinking: note_or_rationale, rag_prompt: question, rag_verdict: response, media_paths })?;
     Ok(())
 }
 #[cfg(any(test, feature = "test-support"))]
@@ -57,12 +57,6 @@ pub fn record_escalation_verdict_with_media(rag: Option<(&mut RagStore, &dyn Emb
     let final_json = json!({"passed": passed, "reasoning": reasoning}).to_string();
     record_turn(rag, jsonl_path, TurnData { source: "escalation_verdict", project, chat_id, sft_user: rubric_prompt, sft_final: &final_json, thinking: reasoning, rag_prompt: rubric_prompt, rag_verdict: if passed { "PASS" } else { "FAIL" }, media_paths })
 }
-#[allow(clippy::too_many_arguments)]
-pub fn record_contradiction_resolution(rag: Option<(&mut RagStore, &dyn Embedder)>, jsonl_path: &Path, project: &str, chat_id: &str, question: &str, contradiction: &str, resolution: &str, reasoning: &str) -> Result<()> {
-    let user_prompt = format!("Escalated Ambiguity/Contradiction: {question}\nDetails: {contradiction}");
-    record_turn(rag, jsonl_path, TurnData { source: "contradiction_resolution", project, chat_id, sft_user: &user_prompt, sft_final: resolution, thinking: reasoning, rag_prompt: &user_prompt, rag_verdict: resolution, media_paths: &[] })?;
-    Ok(())
-}
 
 pub fn dataset_breakdown(jsonl_path: &Path) -> Result<DatasetBreakdown> {
     let mut bd = DatasetBreakdown::default();
@@ -71,9 +65,9 @@ pub fn dataset_breakdown(jsonl_path: &Path) -> Result<DatasetBreakdown> {
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue; };
         bd.total += 1;
         match v.get("source").and_then(|s| s.as_str()).unwrap_or("") {
-            "companion_qa" => bd.companion_qa += 1,
+            "specifier_qa" => bd.specifier_qa += 1,
             "escalation_verdict" => bd.escalation_verdict += 1,
-            "contradiction_resolution" => bd.contradiction_resolution += 1, _ => {}
+            _ => {}
         }
         if v.get("messages").and_then(|m| m.as_array()).and_then(|a| a.last()).and_then(|m| m.get("content")).and_then(|c| c.as_str())
             .is_some_and(|c| c.contains("<think>") && c.contains("</think>")) { bd.with_causal_think += 1; }

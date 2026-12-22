@@ -1,8 +1,10 @@
 use anyhow::Result;
 use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
 use mochi::web_fetch::{WebFetcher, extract_readable_markdown, validate_safe_url};
-use mochi::protocol::{DelegationPacket, FollowUpPacket};
-use mochi::web_research::{WebResearchManager, WebToolkit};
+use mochi::web_research::{
+    WebResearchManager, WebToolkit, handle_web_research_call, parent_web_research_tools,
+    worker_web_tools,
+};
 use mochi::web_search::{BoundedLru, RustXngClient, VALID_CATEGORIES, normalize_category, strip_tracking_params};
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
@@ -155,43 +157,57 @@ async fn web_research_manager_spawn_push_delivery_send_and_kill() -> Result<()> 
         )
     }).await;
 
+    // Worker and parent web tool schemas are flat with no `reason` field; spawn accepts `{ "prompt": "..." }`.
+    for tool in worker_web_tools().into_iter().chain(parent_web_research_tools()) {
+        assert!(
+            tool.parameters["properties"].get("reason").is_none(),
+            "tool `{}` must not declare legacy `reason` param",
+            tool.name
+        );
+    }
+
     let tmp = tempdir()?;
     let llm: Arc<dyn LlmClient> = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("s1", "web_search", r#"{"query":"rust 2024","category":"it","limit":4,"reason":"check Rust 2024 highlights"}"#),
+        ResponseItem::function_call("s1", "web_search", r#"{"query":"rust 2024","category":"it","limit":4}"#),
         ResponseItem::assistant("- Rust 2024 stabilized let-chains (https://doc.rust-lang.org/edition-guide)."),
         ResponseItem::assistant("Follow-up confirmed: edition = \"2024\" in Cargo.toml."),
     ]));
-    let toolkit = WebToolkit::new(tmp.path().to_path_buf(), 18998, Some(base));
+    let toolkit = WebToolkit {
+        search: Arc::new(
+            RustXngClient::new(tmp.path().to_path_buf(), 18998, Some(base))
+                .with_tinyfish(None, None)
+                .with_firecrawl(false, None, None)
+                .with_exa(None, None)
+                .with_freellmapi(None, None),
+        ),
+        fetch: Arc::new(WebFetcher::new(10_000, true)),
+    };
     let mut mgr = WebResearchManager::new(llm, "nvidia/nemotron-3.5-lightning:free".into(), toolkit, Some(tmp.path().join("research")));
 
-    let pkt = DelegationPacket::simple(
-        "Search rust 2024 edition highlights",
-        "Verify Rust 2024 language updates",
-        "Bullet list with URLs",
-        "Key highlights verified with official URLs",
-    );
-    let rid = mgr.spawn_packet(&pkt, mochi::envelope::Entity::Companion)?;
+    let spawn_out = handle_web_research_call(
+        &mut mgr,
+        "web_research",
+        r#"{"action":"spawn","prompt":"Search rust 2024 edition highlights and return cited official URLs."}"#,
+    )
+    .expect("web_research handled");
+    assert!(spawn_out.ok && spawn_out.dispatched, "spawn failed: {}", spawn_out.output);
+    let rid = spawn_out.output;
     let note = mgr.wait_for_next().await.expect("completion pushed automatically");
     assert_eq!(note.research_id, rid);
     assert!(note.ok);
     assert!(note.report.contains("let-chains"));
     assert!(tmp.path().join("research").join(format!("{rid}.jsonl")).is_file());
 
-    // Continue existing thread via send_packet()
-    let fup = FollowUpPacket {
-        delta: mochi::protocol::FollowUpDelta {
-            objective: "Also confirm Cargo.toml edition syntax".into(),
-            new_facts: vec![],
-        },
-    };
-    let ack = mgr.send_packet(&rid, &fup, mochi::envelope::Entity::Companion)?;
-    assert!(ack.contains(&rid), "unexpected ack: {ack}");
+    // Continue existing thread via send()
+    let ack = mgr.send(&rid, "Also confirm Cargo.toml edition syntax")?;
+    assert_eq!(ack, "ok", "unexpected ack: {ack}");
     let note2 = mgr.wait_for_next().await.expect("follow-up completion pushed");
     assert!(note2.report.contains("2024"));
 
-    // Kill works cleanly
-    let kill_msg = mgr.kill(&rid);
-    assert!(kill_msg.contains("killed"));
+    // Kill removes worker slot cleanly and reports not-found on repeat
+    assert_eq!(mgr.kill(&rid), "ok");
+    assert!(!mgr.has_slot(&rid));
+    assert!(mgr.kill(&rid).contains("not found"));
     Ok(())
 }
 
@@ -294,22 +310,22 @@ fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
     cfg.project_id = Some("proj-12345678".into());
     cfg.conversation_id = Some("conv-abcdef01".into());
 
-    let orch = cfg.session_id("companion", "main");
     let spec = cfg.session_id("specifier", "main");
+    let hard = cfg.session_id("hardener", "verify_audit");
     let exec = cfg.session_id("executor", "verify_audit");
     let wr1 = format!("{}-wr-1", cfg.session_id("web_research", "specifier"));
     let wr_exec_a = format!("{}-wr-1", cfg.session_id("web_research", "exec-probe_a"));
     let wr_exec_b = format!("{}-wr-1", cfg.session_id("web_research", "exec-probe_b"));
-    let fact = cfg.session_id("project_fact", "main");
+    let enh = cfg.session_id("enhancer", "main");
     let judge = cfg.session_id("clone_verdict", "judge");
 
-    assert_eq!(parse_session_role(&orch), "companion");
     assert_eq!(parse_session_role(&spec), "specifier");
+    assert_eq!(parse_session_role(&hard), "hardener");
     assert_eq!(parse_session_role(&exec), "executor");
     assert_eq!(parse_session_role(&wr1), "web_research");
     assert_eq!(parse_session_role(&wr_exec_a), "web_research");
     assert_ne!(wr_exec_a, wr_exec_b, "parallel worktree Executors must not collide on web_research wr-1");
-    assert_eq!(parse_session_role(&fact), "project_fact");
+    assert_eq!(parse_session_role(&enh), "enhancer");
     assert_eq!(parse_session_role(&judge), "clone_verdict");
     assert_eq!(parse_session_role("mochi:global:ext:ext_router:my-skill"), "ext_router");
 
@@ -326,12 +342,10 @@ fn canonical_session_ids_role_parsing_and_compact_cache_keys() {
 }
 
 #[tokio::test]
-async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_stable_kv_prefix() -> Result<()> {
-    use mochi::system_log::SystemLogLlmClient;
+async fn parallel_web_research_and_decider_preserve_unique_sessions_and_stable_kv_prefix() -> Result<()> {
     use mochi::config::MochiConfig;
-    use mochi::ledger::{LivingLedger, Requirement, RequirementStatus};
     use mochi::openai_types::ToolChoice;
-    use mochi::research::ProjectFactAgent;
+    use mochi::system_log::SystemLogLlmClient;
 
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
@@ -362,11 +376,11 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     .with_session_prefix(cfg.session_id("web_research", "specifier"))
     .with_max_steps(6);
 
-    let id1 = mgr.spawn_packet(&DelegationPacket::simple("step-budget plan", "test step budget", "bullets", "report ready"), mochi::envelope::Entity::Specifier)?;
+    let id1 = mgr.spawn("step-budget plan: verify step-limit synthesis")?;
     let n1 = mgr.wait_for_next().await.expect("wr-1 notif");
     assert!(n1.ok && n1.research_id == id1 && n1.report.contains("wr-1"));
 
-    let id2 = mgr.spawn_packet(&DelegationPacket::simple("quick plan", "test quick synthesis", "bullets", "report ready"), mochi::envelope::Entity::Specifier)?;
+    let id2 = mgr.spawn("quick plan: verify single-turn synthesis")?;
     let n2 = mgr.wait_for_next().await.expect("wr-2 notif");
     assert!(n2.ok && n2.research_id == id2 && n2.report.contains("wr-2"));
 
@@ -380,36 +394,12 @@ async fn parallel_web_research_and_project_fact_preserve_unique_sessions_and_sta
     assert_eq!(wr_calls[6].instructions, wr_calls[0].instructions);
     assert_eq!(wr_calls[6].tools.len(), wr_calls[0].tools.len());
     assert_eq!(wr_calls[6].tool_choice, Some(ToolChoice::None));
-    // BenchMetrics attributes every call to "web_research" (zero "anon") and reports prefix_stable == Some(true)
+    // SystemLogLlmClient attributes every call to "web_research" (zero "anon") and reports prefix_stable == Some(true)
     let wr_traces = counting_wr.traces();
     assert!(wr_traces.iter().all(|t| t.session == "web_research"));
     assert!(wr_traces[1..7].iter().all(|t| t.prefix_stable == Some(true)), "all warm wr-1 turns including final synthesis must stay prefix-stable");
 
-    // 2. ProjectFactAgent: static instructions across mutating LivingLedger + session_id="...:project_fact"
-    let mock_fact = Arc::new(MockLlmClient::new(vec![
-        ResponseItem::assistant("Answer one."),
-        ResponseItem::assistant("Answer two."),
-    ]));
-    let counting_fact = Arc::new(SystemLogLlmClient::new(Arc::clone(&mock_fact) as Arc<dyn mochi::llm::LlmClient>));
-    let mut fact_agent = ProjectFactAgent::new(&cfg, Arc::clone(&counting_fact) as Arc<dyn mochi::llm::LlmClient>);
-    let _ = fact_agent.ask("What files exist?").await?;
-    let mut ledger = LivingLedger::default();
-    ledger.requirements.push(Requirement {
-        id: "r1".into(), summary: "New requirement".into(), rationale: "Need it".into(),
-        context: "Core".into(), stake: 8, status: RequirementStatus::Pending, probe_name: Some("p".into()),
-    });
-    ledger.save(cfg.ledger_path())?;
-    let _ = fact_agent.ask("What changed?").await?;
-
-    let fact_calls = mock_fact.recorded_calls();
-    assert_eq!(fact_calls.len(), 2);
-    assert_eq!(fact_calls[0].session_id.as_deref(), Some("mochi:p1:project:project_fact:main"));
-    assert_eq!(fact_calls[0].instructions, fact_calls[1].instructions, "LivingLedger updates must not mutate ProjectFactAgent instructions");
-    let fact_traces = counting_fact.traces();
-    assert!(fact_traces.iter().all(|t| t.session == "project_fact" && t.session_id == "mochi:p1:project:project_fact:main"));
-    assert_eq!(fact_traces[1].prefix_stable, Some(true));
-
-    // 3. SystemLogLlmClient::decide_one records canonical role + full session_id trace
+    // 2. SystemLogLlmClient::decide_one records canonical role + full session_id trace
     let mock_dec = Arc::new(MockLlmClient::new(Vec::<ResponseItem>::new()).with_decisions([(true, 0.94)]));
     let counting_dec = SystemLogLlmClient::new(mock_dec as Arc<dyn mochi::llm::LlmClient>);
     let sid = cfg.session_id("clone_verdict", "esc-req_7");

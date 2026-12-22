@@ -29,11 +29,11 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Commands {
     #[command(about = "Launch the interactive Mochi terminal UI (default when invoked bare)")] Tui,
-    #[command(about = "Start or send a message to the stateful Companion (and optionally run Specifier + Executors)")] Ask { message: String, #[arg(long)] wait: bool, #[arg(long)] json: bool },
-    #[command(about = "Answer the active conversation's pending Companion question with optional reasoning note")] Answer { choice: String, #[arg(long)] note: Option<String>, #[arg(long)] wait: bool, #[arg(long)] json: bool },
+    #[command(about = "Send a message to the stateful Specifier (and optionally wait for Executors)")] Ask { message: String, #[arg(long)] wait: bool, #[arg(long)] json: bool },
+    #[command(about = "Answer the active conversation's pending Specifier question with optional reasoning note")] Answer { choice: String, #[arg(long)] note: Option<String>, #[arg(long)] wait: bool, #[arg(long)] json: bool },
     #[command(about = "Show active Project/Conversation, LivingLedger, pending Question/Escalation & Clone dataset")] Status { #[arg(long)] json: bool },
     #[command(about = "List compiled Rust Probes and LivingLedger requirements for the active conversation")] Probes { #[arg(long)] json: bool },
-    #[command(about = "Resolve a pending high-stake Judge or Contradiction escalation")] Resolve { resolution: String, #[arg(long)] note: Option<String>, #[arg(long)] wait: bool, #[arg(long)] json: bool },
+    #[command(about = "Resolve a pending high-stake subjective Judge escalation")] Resolve { resolution: String, #[arg(long)] note: Option<String>, #[arg(long)] wait: bool, #[arg(long)] json: bool },
     #[command(about = "Inspect or reset the Catppuccin TUI theme (~/.config/mochi/theme.json)")] Theme { #[command(subcommand)] action: Option<ThemeCommands> },
     #[command(about = "Interactive stepper setup wizard: API key, searchable model picker, Clone preset & runtime install")] Setup { #[arg(long)] skip_downloads: bool, #[arg(long)] non_interactive: bool },
     #[command(about = "Inspect, update, or reset stored user configuration")] Config { #[command(subcommand)] action: Option<ConfigCommands> },
@@ -57,9 +57,9 @@ enum Commands {
         #[arg(long)] no_sandbox: bool, #[arg(long)] no_web: bool,
         #[arg(long, help = "Optional mirror file path for the unified system log (JSONL)")] log_out: Option<PathBuf>,
     },
-    #[command(about = "Inspect the unified System Log (startup timings, TUI/CLI actions, LLM/Decider calls, ToolGuard verdicts)")] Log {
+    #[command(about = "Inspect the unified System Log (startup timings, TUI/CLI actions, LLM/Decider calls, tool executions)")] Log {
         #[arg(long, default_value_t = 40, help = "Number of most recent matching events to display (0 for all)")] tail: usize,
-        #[arg(long, help = "Filter by event kind (e.g. startup, llm_call, decider_call, tool_guard, tui_event, settings_changed)")] kind: Option<String>,
+        #[arg(long, help = "Filter by event kind (e.g. startup, llm_call, decider_call, tool_exec, tui_event, settings_changed)")] kind: Option<String>,
         #[arg(long, help = "Filter by agent/session name substring")] agent: Option<String>,
         #[arg(long, help = "Show aggregate summary instead of individual events")] summary: bool,
         #[arg(long, help = "Output raw JSON / JSONL")] json: bool,
@@ -81,7 +81,7 @@ enum Commands {
         #[arg(long, help = "Export report to a .html file, .md file (+ proof/), or directory")] export: Option<PathBuf>,
         #[arg(long, help = "Output machine-readable JSON")] json: bool,
     },
-    #[command(about = "Send 1 small connectivity ping each to configured Companion and Executor models")] Smoke,
+    #[command(about = "Send 1 small connectivity ping each to configured Specifier and Executor models")] Smoke,
     #[command(about = "Distill corrections and setup lessons from the active conversation into persistent skills via SystemEnhancer")] Learn { #[arg(help = "Optional focus hint (e.g. specific correction or tooling discovery to persist)")] focus: Option<String> },
     #[command(visible_alias = "extensions", about = "Unified git-versioned Extensions manager (Skills, MCPs, Plugins, shared sources & self-evolution)")] Ext { #[command(subcommand)] action: Option<ExtCommands> },
     #[command(about = "Manage agentskills.io / openskills Skills")] Skill { #[command(subcommand)] action: Option<SkillCommands> },

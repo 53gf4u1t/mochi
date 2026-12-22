@@ -387,7 +387,7 @@ fn main() {
     fs::create_dir_all(outside_probe.join("public"))?;
     fs::write(outside_probe.join("probe.rs"), "fn main() {}")?;
 
-    let bridge = AgentBridge::start(&cfg, mochi::agent_bridge::BridgeRole::Specifier { probe_dir: probe_dir.clone() }, None, None).await?;
+    let bridge = AgentBridge::start(&cfg, mochi::agent_bridge::BridgeRole::Specifier { probes_dir: cfg.probes_dir() }, None, None).await?;
     let addr = bridge.addr_string();
     let tok = bridge.token();
 
@@ -469,7 +469,7 @@ async fn rust_build_compiles_single_file_rust_adapter_via_shared_pool_and_enforc
     let sibling_probe_dir = cfg.probes_dir().join("sibling_probe");
     fs::create_dir_all(&sibling_probe_dir)?;
 
-    // Single-file Rust Adapter saved as optional `probes/math_probe/adapter.rs` (readable RO to Executor/Exploiter!).
+    // Single-file Rust Adapter saved as optional `probes/math_probe/adapter.rs` (readable RO to Executor/Hardener!).
     let adapter_src = probe_dir.join("adapter.rs");
     fs::write(
         &adapter_src,
@@ -506,11 +506,11 @@ fn main() {
 "#,
     )?;
 
-    // 1. Exploiter bridge MUST block writing `-o` to `probe_dir` or `workspace` and block `..` traversal, while ALLOWING scratchpad.
-    let exp_bridge = AgentBridge::start(&cfg, BridgeRole::Exploiter { probe_dir: probe_dir.clone() }, None, None).await?;
+    // 1. Hardener bridge MUST block writing `-o` to `probe_dir` or `workspace` and block `..` traversal, while ALLOWING scratchpad.
+    let hard_bridge = AgentBridge::start(&cfg, BridgeRole::Hardener { probes_dir: cfg.probes_dir() }, None, None).await?;
     let denied_probe_write = call_bridge(
-        &exp_bridge.addr_string(),
-        exp_bridge.token(),
+        &hard_bridge.addr_string(),
+        hard_bridge.token(),
         BridgeOp::RustBuild {
             src_path: adapter_src.clone(),
             out_path: probe_dir.join("adapter"),
@@ -520,8 +520,8 @@ fn main() {
     assert!(!denied_probe_write.ok && denied_probe_write.output.contains("outside allowed writable roots"), "got: {}", denied_probe_write.output);
 
     let denied_trav = call_bridge(
-        &exp_bridge.addr_string(),
-        exp_bridge.token(),
+        &hard_bridge.addr_string(),
+        hard_bridge.token(),
         BridgeOp::RustBuild {
             src_path: adapter_src.clone(),
             out_path: cfg.conv_scratchpad_dir().join("../escaped"),
@@ -532,8 +532,8 @@ fn main() {
 
     let scratch_bin = cfg.conv_scratchpad_dir().join("scratch_tool");
     let ok_scratch = call_bridge(
-        &exp_bridge.addr_string(),
-        exp_bridge.token(),
+        &hard_bridge.addr_string(),
+        hard_bridge.token(),
         BridgeOp::RustBuild {
             src_path: adapter_src.clone(),
             out_path: scratch_bin.clone(),
@@ -543,18 +543,18 @@ fn main() {
     assert!(ok_scratch.ok && scratch_bin.is_file(), "scratch build failed: {}", ok_scratch.output);
 
     // 2. Specifier bridge compiles straight from `probes/math_probe/adapter.rs` -> `probes/math_probe/adapter`,
-    //    MUST block writing into sibling probe folder or workspace!
-    let spec_bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probe_dir: probe_dir.clone() }, None, None).await?;
-    let denied_sibling = call_bridge(
+    //    MUST block writing non-`adapter` binaries into `probes/` or writing into workspace!
+    let spec_bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probes_dir: cfg.probes_dir() }, None, None).await?;
+    let denied_non_adapter = call_bridge(
         &spec_bridge.addr_string(),
         spec_bridge.token(),
         BridgeOp::RustBuild {
             src_path: adapter_src.clone(),
-            out_path: sibling_probe_dir.join("adapter"),
+            out_path: sibling_probe_dir.join("not_adapter"),
         },
     )
     .await?;
-    assert!(!denied_sibling.ok && denied_sibling.output.contains("outside allowed writable roots"), "sibling write must fail: {}", denied_sibling.output);
+    assert!(!denied_non_adapter.ok && denied_non_adapter.output.contains("Do not build into"), "non-adapter probe write must fail: {}", denied_non_adapter.output);
 
     let denied_ws = call_bridge(
         &spec_bridge.addr_string(),
@@ -588,7 +588,7 @@ fn main() {
         BridgeOp::ProbeCheck { probe_path: probe_dir.clone(), case_id: None, check_input_json: None, batch: false },
     )
     .await?;
-    assert!(!denied_check.ok && denied_check.output.contains("Specifier/Exploiter"), "executor probe check must fail: {}", denied_check.output);
+    assert!(!denied_check.ok && denied_check.output.contains("Specifier/Hardener"), "executor probe check must fail: {}", denied_check.output);
 
     let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, true)?;
     let pub_json = mochi::probe::ProbeSpec::public_contracts_json(std::slice::from_ref(&spec))?;
@@ -600,9 +600,10 @@ fn main() {
 }
 
 #[tokio::test]
-async fn probe_purity_gate_rejects_vacuous_and_panicking_checks_and_baseline_pin_isolates_exploiter() -> Result<()> {
+async fn probe_purity_gate_rejects_vacuous_and_panicking_checks_and_baseline_pin_isolates_runs() -> Result<()> {
     use mochi::agent_bridge::check_probe_locally_caged;
-    use mochi::exploit_sandbox::{ExploitWorkspaceGuard, capture_baseline_rev};
+    use mochi::config::MochiConfig;
+    use mochi::probe_runner::{capture_baseline_rev, verify_probe_baseline};
     use mochi::rust_probe::{run_rust_check_caged, validate_rust_probe_purity_caged};
     use mochi::worktree::ensure_workspace_git_repo;
     use std::process::Command;
@@ -726,7 +727,7 @@ fn main() {
     let ok_cli = check_probe_locally_caged(&pure_dir, &bin_dir, None, None, false, None, None, true).await?;
     assert!(ok_cli.contains("ok: compiled"), "got: {ok_cli}");
 
-    // 4. Baseline SHA pinning isolates Exploiter worktree even after main workspace commits!
+    // 4. Baseline SHA pinning isolates baseline verification even after main workspace commits!
     fs::write(ws.join("target.txt"), "BROKEN\n")?;
     ensure_workspace_git_repo(&ws)?;
     let base_sha = capture_baseline_rev(&ws).expect("baseline git SHA");
@@ -736,30 +737,60 @@ fn main() {
         .args(["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-am", "executor fix"])
         .status()?;
     assert!(st.success());
-    let guard = ExploitWorkspaceGuard::create_from_baseline(&ws, &tmp.path().join("exp_scratch"), Some(&base_sha), None)?;
-    assert_eq!(
-        fs::read_to_string(guard.workspace_dir().join("target.txt"))?.trim(),
-        "BROKEN",
-        "pinned Exploiter worktree must stay on pre-Executor baseline SHA even after main workspace commits"
+    let mut pin_cfg = MochiConfig::for_workspace(&ws);
+    pin_cfg.sandbox_enabled = false;
+    let pin_dir = pin_cfg.probes_dir().join("pin_check");
+    fs::create_dir_all(pin_dir.join("public"))?;
+    fs::write(
+        pin_dir.join("probe.rs"),
+        r##"//! @id: pin-check
+//! @summary: Verify baseline SHA pinning reads pre-commit target.txt
+//! @rationale: Baseline verification must isolate against pinned rev even after HEAD advances
+//! @stake: 5
+use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") {
+        println!("{}", r#"{"name":"pin_check","spec_code":"observed.val == FIXED"}"#);
+    } else if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if obs.contains("\"val\":\"FIXED\"") { println!("ok"); } else { eprintln!("saw {obs}"); std::process::exit(1); }
+    }
+}
+"##,
+    )?;
+    fs::write(pin_dir.join("public/r1.json"), r#"{"action":"run","payload":{},"expected":{"val":"FIXED"}}"#)?;
+    fs::write(
+        pin_dir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, pathlib, sys\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n v=pathlib.Path('target.txt').read_text().strip()\n print(json.dumps({'id':r['id'],'ok':True,'output':{'val':v}}),flush=True)\n",
+    )?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(pin_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let pin_spec = load_rust_probe_caged(&pin_dir, &bin_dir, None, false)?;
+    let bv_pinned = verify_probe_baseline(&pin_cfg, &pin_spec, &tmp.path().join("pin_scratch"), Some(&base_sha), None).await?;
+    assert!(
+        bv_pinned.protocol_ok && bv_pinned.deterministic_failed == 1 && bv_pinned.summary.contains("BROKEN"),
+        "pinned baseline run must see pre-Executor BROKEN commit: {}",
+        bv_pinned.summary
+    );
+    let bv_head = verify_probe_baseline(&pin_cfg, &pin_spec, &tmp.path().join("pin_scratch_head"), None, None).await?;
+    assert!(
+        bv_head.protocol_ok && bv_head.all_deterministic_passed,
+        "unpinned run on HEAD must see FIXED commit: {}",
+        bv_head.summary
     );
     Ok(())
 }
 
 #[tokio::test]
 async fn executor_done_rejection_names_exact_adapter_and_breaks_repeat_loop() -> Result<()> {
-    use async_trait::async_trait;
-    use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
     use mochi::config::MochiConfig;
     use mochi::executor::ExecutorLoop;
     use mochi::llm::{MockLlmClient, ResourceMeter, ResponseItem};
     use mochi::prompts::executor_system_prompt;
     use mochi::transcript::Transcript;
-
-    struct NoopSpec;
-    #[async_trait]
-    impl SpecifierAdjudicator for NoopSpec {
-        async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
-    }
 
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
@@ -797,24 +828,23 @@ fn main() {
     let contracts = mochi::probe::ProbeSpec::public_contracts_json(std::slice::from_ref(&probe))?;
     let sys = executor_system_prompt(
         "",
+        "mvcc-lsm-visibility-fix",
         &contracts,
-        "/ps",
         "/cs",
+        "/ps",
         "/ca",
         "/ext",
         "/eph",
         false,
-        5,
         None,
     );
     assert!(sys.contains("probes/mvcc-lsm-visibility-fix/adapter"), "prompt must expose RO adapter path: {sys}");
     assert!(!sys.contains("<probe_name>"), "prompt must never contain literal <probe_name>: {sys}");
 
-    // 2. Repeating identical `done` 6x while Probe fails MUST name exact probe,
-    //    inject escalating user redirect on repeat #2+, and abort cleanly at 6 (not spin 20 turns!).
-    let plan1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
+    // 2. Repeating identical `done` 6x while Probe fails MUST name exact probe in rejection output,
+    //    inject escalating system redirect on repeat #2+, and abort cleanly at 6 (not spin 20 turns!).
+    let plan1 = ResponseItem::function_call("p1", "plan", r#"{"plan":"1. Inspect bug\n2. Fix and verify"}"#);
     let recon = ResponseItem::function_call("b1", "bash", serde_json::json!({"command": "echo check", "timeout_sec": 5}).to_string());
-    let plan2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
     let done_call = || {
         ResponseItem::function_call(
             "call_done",
@@ -824,21 +854,23 @@ fn main() {
     };
     let mut seq: Vec<mochi::llm::MockReply> = vec![
         vec![plan1, recon].into(),
-        vec![plan2, done_call()].into(),
     ];
     seq.extend((0..8).map(|_| done_call().into()));
     let llm = MockLlmClient::new(seq);
-    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None, &NoopSpec);
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![probe], None);
     let err = exec.run("Fix the bug", &mut |_| {}).await.expect_err("must break 6x rejected done loop");
     let err_s = format!("{err:#}");
     assert!(err_s.contains("6 consecutive rejected"), "unexpected error: {err_s}");
-    assert!(err_s.contains("mvcc-lsm-visibility-fix"), "must name exact failing probe: {err_s}");
     assert!(!err_s.contains("<probe_name>"), "must never emit literal <probe_name>: {err_s}");
     assert_eq!(llm.recorded_calls().len(), 7, "must stop exactly on 6th consecutive rejected done (1 recon turn + 6 done turns)");
     let last_input = &llm.recorded_calls()[6].input;
     assert!(
-        last_input.iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("STOP calling `done`"))),
-        "must inject user-role redirect after repeated rejected done calls"
+        last_input.iter().any(|it| matches!(it, ResponseItem::FunctionCallOutput { output, .. } if output.contains("DONE REJECTED:") && output.contains("mvcc-lsm-visibility-fix"))),
+        "DONE REJECTED tool output must name exact failing probe"
+    );
+    assert!(
+        last_input.iter().any(|it| matches!(it, ResponseItem::Message { content, .. } if content.contains("Repeated rejected `done` call"))),
+        "must inject redirect after repeated rejected done calls"
     );
 
     // 3. ResourceMeter + Transcript::sync_meter displays live unmarked outputs once >= 6 and clears immediately after mark_prunable!
@@ -852,11 +884,12 @@ fn main() {
     tx.sync_meter(&mut meter);
     let line_before = meter.format();
     assert!(
-        line_before.contains("6 unmarked") && !line_before.contains("c1,c2") && !line_before.contains("WARN"),
+        line_before.contains("6 unmarked") && !line_before.contains("c1,c2"),
         "meter must show compact count-only unmarked stats: {line_before}"
     );
     let ack = tx.apply_mark_prunable("m1", &["1-4".into()], None);
-    assert!(ack.starts_with("ok (4 marked"), "ack={ack}");
+    assert_eq!(ack, "ok", "ack={ack}");
+    assert_eq!(tx.pending_marked_count(), 4);
     tx.sync_meter(&mut meter);
     let line_after = meter.format();
     assert!(
@@ -934,10 +967,10 @@ async fn universal_tool_output_spillover_expiry_4layer_attribution_and_inline_ba
     // 4. `bash` stays STRICTLY inline (never writes spill files under `tool_outputs/` or `cmd_outputs/`)!
     let pol = SandboxPolicy::from_config(&cfg);
     let fast_big = run_bash_sandboxed(
-        &ws, "python3 -c \"print('A' * 50000)\"", 10, 30, &pol, None,
+        &ws, "python3 -c \"print('A' * 80000)\"", 10, 30, &pol, None,
     ).await?;
     let fast_txt = fast_big.format_compact();
-    assert!(fast_txt.contains("Output withheld:") && fast_txt.contains("targeted filtering"), "got: {fast_txt}");
+    assert!(fast_txt.contains("omitted ") && fast_txt.contains("targeted filtering"), "got: {fast_txt}");
     assert!(
         !cfg.conv_scratchpad_dir().join("cmd_outputs").exists(),
         "legacy cmd_outputs/ must never be created"
@@ -1262,7 +1295,7 @@ fn main() {
         assert!(!exec_summary.contains(secret), "Executor failure summary leaked private secret `{secret}`: {exec_summary}");
     }
 
-    // Unredacted Exploiter/CLI mode (`with_redact_private(false)`) DOES see exact case id & diff!
+    // Unredacted Hardener/CLI mode (`with_redact_private(false)`) DOES see exact case id & diff!
     let runner_unredacted = ProbeRunner::new(SpecCache::open(ws.join(".spec_cache_unred"))?, ws).with_probes_dir(&probes_dir).with_redact_private(false);
     let rep_unred = runner_unredacted.run(&spec, None).await?;
     let unred_summary = rep_unred.format_summary();
@@ -1524,7 +1557,7 @@ async fn adapter_portability_private_coverage_repo_hiding_and_bridge_cli_guards(
     use mochi::agent_runtime::compile_and_validate_probe;
     use mochi::cli::probe_filter_from_run_args;
     use mochi::config::MochiConfig;
-    use mochi::exploit_sandbox::ExploitWorkspaceGuard;
+    use mochi::probe_runner::verify_probe_baseline;
     use mochi::rust_probe::{load_rust_probe_caged, validate_adapter_portability, validate_probe_private_coverage};
     use mochi::sandbox::SandboxBackend;
     use mochi::sandbox_procage::detect_sandbox_backend;
@@ -1622,15 +1655,13 @@ fn main() {
     fs::rename(pdir.join("public/c2.json"), pdir.join("private/c2.json"))?;
     let (spec2, _) = compile_and_validate_probe(&cfg, &pdir, "portable-check", "fix").await.map_err(|(_, m)| anyhow::anyhow!(m))?;
 
-    // 4. Real procage isolation: in a detached worktree, MOCHI_WORKSPACE == cwd, `git rev-parse HEAD` succeeds, AND original repo's `orig_only.txt` is kernel-hidden!
-    let guard = ExploitWorkspaceGuard::create_from_baseline(&ws, &tmp.path().join("wt_scratch"), None, None)?;
-    let runner = ProbeRunner::new(SpecCache::open(guard.cache_dir())?, guard.workspace_dir())
-        .with_probes_dir(cfg.probes_dir())
-        .with_hidden_repo_root(&ws)
-        .with_sandbox_enabled(true)
-        .with_redact_private(false);
-    let rep = runner.run(&spec2, None).await?;
-    assert!(rep.all_passed(), "worktree adapter must see MOCHI_WORKSPACE==cwd, working git, and kernel-hidden original repo files: {}", rep.format_summary());
+    // 4. Real procage isolation: in a detached baseline worktree, MOCHI_WORKSPACE == cwd, `git rev-parse HEAD` succeeds, AND original repo's `orig_only.txt` is kernel-hidden!
+    let bv = verify_probe_baseline(&cfg, &spec2, &tmp.path().join("wt_scratch"), None, None).await?;
+    assert!(
+        bv.protocol_ok && bv.all_deterministic_passed,
+        "worktree adapter must see MOCHI_WORKSPACE==cwd, working git, and kernel-hidden original repo files: {}",
+        bv.summary
+    );
 
     // 5. CLI probe_filter_from_run_args + AgentBridge RustBuild guard rejecting `-o <probe_dir>/probe`.
     assert_eq!(probe_filter_from_run_args(None, Some("alpha"), None).as_deref(), Some("alpha"));
@@ -1639,7 +1670,7 @@ fn main() {
     assert_eq!(probe_filter_from_run_args(Some("gamma"), None, None).as_deref(), Some("gamma"));
     assert_eq!(probe_filter_from_run_args(Some("/x/probes/delta"), None, None).as_deref(), Some("delta"));
 
-    let bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probe_dir: pdir.clone() }, None, None).await?;
+    let bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probes_dir: cfg.probes_dir() }, None, None).await?;
     let bad_build = call_bridge(
         &bridge.addr_string(), bridge.token(),
         BridgeOp::RustBuild { src_path: pdir.join("probe.rs"), out_path: pdir.join("probe") },
@@ -1792,7 +1823,7 @@ async fn seam_hardening_envelope_purity_slug_symlinks_source_audit_and_bridge() 
     let subj_err = check_probe_locally_caged(&subj_dir, &bin_dir, Some("s1"), Some("{}"), false, None, None, true).await.unwrap_err().to_string();
     assert!(subj_err.contains("`subjective` check"), "must reject subjective case in --case: {subj_err}");
 
-    let bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probe_dir: subj_dir.clone() }, None, None).await?;
+    let bridge = AgentBridge::start(&cfg, BridgeRole::Specifier { probes_dir: cfg.probes_dir() }, None, None).await?;
     for bad_out in [subj_dir.join("public/adapter"), subj_dir.join("private/adapter"), subj_dir.join("new_sub/adapter")] {
         let resp = call_bridge(&bridge.addr_string(), bridge.token(), BridgeOp::RustBuild {
             src_path: subj_dir.join("probe.rs"),
@@ -1808,7 +1839,7 @@ async fn seam_hardening_envelope_purity_slug_symlinks_source_audit_and_bridge() 
 async fn seam_hardening_runner_preview_private_redaction_cache_and_baseline_snapshot() -> Result<()> {
     use async_trait::async_trait;
     use mochi::config::MochiConfig;
-    use mochi::exploit_sandbox::{ExploitWorkspaceGuard, snapshot_baseline_copy, verify_probe_baseline};
+    use mochi::probe_runner::{snapshot_baseline_copy, verify_probe_baseline};
     use mochi::probe::{JudgeOutcome, SubjectiveEvaluator};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1878,10 +1909,10 @@ fn main() {
     { use std::os::unix::fs::PermissionsExt; fs::set_permissions(pdir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
     let spec = load_rust_probe_caged(&pdir, &bin_dir, None, false)?;
 
-    // audit_contract_value retains expected + visibility for BOTH public and private requests!
-    let audit_val = spec.audit_contract_value();
-    let audit_s = serde_json::to_string(&audit_val)?;
-    assert!(audit_s.contains("secret_priv") && audit_s.contains("99999") && audit_s.contains("\"visibility\":\"private\""), "audit_contract_value missing private/expected: {audit_s}");
+    // Executor contract MUST redact private cases and never expose secret_priv or 99999!
+    let exec_s = serde_json::to_string(&spec.public_contract_value())?;
+    assert!(!exec_s.contains("secret_priv") && !exec_s.contains("99999"), "public_contract_value leaked private case: {exec_s}");
+    assert!(spec.requests.iter().any(|r| r.id == "secret_priv" && r.visibility == mochi::probe::CaseVisibility::Private));
 
     let runner = ProbeRunner::new(SpecCache::open(tmp.path().join("cache_vis"))?, &ws)
         .with_probes_dir(&probes_dir)
@@ -1999,7 +2030,7 @@ fn main() {
     assert!(r_id.outcomes[0].passed && !r_id.outcomes[1].passed, "case_b must NOT hit case_a's cached pass: {}", r_id.format_summary());
     assert_ne!(r_id.outcomes[0].cache_key, r_id.outcomes[1].cache_key);
 
-    // 4. snapshot_baseline_copy preserves relative in-tree symlinks, skips escaping symlinks, and isolates ExploitWorkspaceGuard!
+    // 4. snapshot_baseline_copy preserves relative in-tree symlinks, skips escaping symlinks, and isolates verify_probe_baseline!
     let nongit_ws = tmp.path().join("nongit_ws");
     fs::create_dir_all(nongit_ws.join("sub"))?;
     fs::write(nongit_ws.join("sub/data.txt"), "BASELINE_V1")?;
@@ -2010,20 +2041,48 @@ fn main() {
     }
     let snap_dir = tmp.path().join("baseline_snap");
     snapshot_baseline_copy(&nongit_ws, &snap_dir)?;
-    // Mutate real workspace AFTER snapshot (simulating live Executor edits).
-    fs::write(nongit_ws.join("sub/data.txt"), "LIVE_EXECUTOR_EDIT")?;
-    let guard = ExploitWorkspaceGuard::create_from_baseline(&nongit_ws, &tmp.path().join("exp_s"), None, Some(&snap_dir))?;
-    assert_eq!(fs::read_to_string(guard.workspace_dir().join("sub/data.txt"))?, "BASELINE_V1");
+    assert_eq!(fs::read_to_string(snap_dir.join("sub/data.txt"))?, "BASELINE_V1");
     #[cfg(unix)]
     {
-        let rel_meta = fs::symlink_metadata(guard.workspace_dir().join("rel_link.txt"))?;
-        assert!(rel_meta.file_type().is_symlink(), "relative in-tree symlink must be preserved");
-        assert_eq!(fs::read_to_string(guard.workspace_dir().join("rel_link.txt"))?, "BASELINE_V1");
-        assert!(fs::symlink_metadata(guard.workspace_dir().join("escape_link.txt")).is_err(), "escaping symlink must NOT be copied");
+        let rel_meta = fs::symlink_metadata(snap_dir.join("rel_link.txt"))?;
+        assert!(rel_meta.file_type().is_symlink(), "relative in-tree symlink must be preserved in snapshot");
+        assert_eq!(fs::read_to_string(snap_dir.join("rel_link.txt"))?, "BASELINE_V1");
+        assert!(fs::symlink_metadata(snap_dir.join("escape_link.txt")).is_err(), "escaping symlink must NOT be copied");
     }
-    let guard_ws = guard.workspace_dir().to_path_buf();
-    guard.cleanup_async().await;
-    assert!(!guard_ws.exists(), "cleanup_async must remove throwaway workspace");
+    // Mutate real workspace AFTER snapshot (simulating live Executor edits) and verify baseline run stays isolated & cleans up!
+    fs::write(nongit_ws.join("sub/data.txt"), "LIVE_EXECUTOR_EDIT")?;
+    let mut nongit_cfg = MochiConfig::for_workspace(&nongit_ws);
+    nongit_cfg.sandbox_enabled = false;
+    let snap_probe_dir = nongit_cfg.probes_dir().join("snap_iso");
+    fs::create_dir_all(snap_probe_dir.join("public"))?;
+    fs::write(
+        snap_probe_dir.join("probe.rs"),
+        r##"use std::io::Read;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("--describe") { println!("{}", r#"{"name":"snap_iso","spec_code":"baseline snapshot isolation"}"#); }
+    else if a.get(1).map(String::as_str) == Some("--check") {
+        let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s);
+        let obs = s.split("\"observed\":").nth(1).unwrap_or("");
+        if obs.contains("\"data\":\"BASELINE_V1\"") && obs.contains("\"rel_ok\":true") && obs.contains("\"escape_absent\":true") {
+            println!("ok");
+        } else { eprintln!("bad snapshot obs: {obs}"); std::process::exit(1); }
+    }
+}
+"##,
+    )?;
+    fs::write(snap_probe_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{"data":"BASELINE_V1"}}"#)?;
+    fs::write(
+        snap_probe_dir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, os, pathlib, sys\nfor l in sys.stdin:\n r=json.loads(l)\n if r.get('op')=='finalize': print(json.dumps({'id':r['id'],'ok':True,'output':{}}),flush=True); break\n data=pathlib.Path('sub/data.txt').read_text().strip()\n rel_ok=os.path.islink('rel_link.txt') and pathlib.Path('rel_link.txt').read_text().strip()=='BASELINE_V1' if os.name=='posix' else True\n escape_absent=not os.path.lexists('escape_link.txt')\n print(json.dumps({'id':r['id'],'ok':True,'output':{'data':data,'rel_ok':rel_ok,'escape_absent':escape_absent}}),flush=True)\n",
+    )?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; fs::set_permissions(snap_probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?; }
+    let snap_spec = load_rust_probe_caged(&snap_probe_dir, &bin_dir, None, false)?;
+    let exp_s = tmp.path().join("exp_s");
+    let bv_snap = verify_probe_baseline(&nongit_cfg, &snap_spec, &exp_s, None, Some(&snap_dir)).await?;
+    assert!(bv_snap.protocol_ok && bv_snap.all_deterministic_passed, "baseline snapshot isolation failed: {}", bv_snap.summary);
+    assert_eq!(fs::read_dir(&exp_s)?.count(), 0, "verify_probe_baseline must clean up throwaway workspace");
 
     // 5. verify_probe_baseline flags silent exit(1) in `silent_failures`!
     let sil_dir = probes_dir.join("base_silent");
@@ -2174,7 +2233,7 @@ fn main() {
     assert!(ok_smoke.is_empty(), "valid smoke_observed must pass: {ok_smoke:?}");
 
     // 3. Batch mode over AgentBridge: NDJSON mixed PASS/FAIL + labels + JSON array + conflict/envelope guards!
-    let bridge = AgentBridge::start(&cfg, BridgeRole::Exploiter { probe_dir: multi_dir.clone() }, None, None).await?;
+    let bridge = AgentBridge::start(&cfg, BridgeRole::Hardener { probes_dir: cfg.probes_dir() }, None, None).await?;
     let ndjson = concat!(
         r#"{"case_id":"f1","label":"safe_html","observed":{"output":"<p>hi</p>"}}"#, "\n",
         r#"{"case_id":"f1","label":"xss_script","observed":{"output":"<script>alert(1)</script>"}}"#, "\n",
@@ -2306,7 +2365,7 @@ async fn linux_root_uncaged_cap_drop_blocks_private_cases_without_ro_false_posit
     let chmod_priv = run_bash_sandboxed_ms(&ws, &format!("chmod 755 '{}/private'", pdir.display()), 5_000, 10, &exec_pol, None).await?;
     assert_ne!(chmod_priv.exit_code, Some(0), "chmod private/ must fail with EPERM: {:?}", chmod_priv);
 
-    // 3. Specifier/Exploiter (no probes_public_only) KEEP CAP_DAC_OVERRIDE and can read & write private/ freely!
+    // 3. Specifier/Hardener (no probes_public_only) KEEP CAP_DAC_OVERRIDE and can read & write private/ freely!
     let spec_pol = SandboxPolicy::disabled(&ws);
     let spec_rw = run_bash_sandboxed_ms(&ws, &format!("cat '{}/private/secret.json' && echo '{{\"action\":\"a\",\"payload\":{{\"k\":2}},\"expected\":{{\"v\":2}}}}' > '{}/private/new.json'", pdir.display(), pdir.display()), 5_000, 10, &spec_pol, None).await?;
     assert_eq!(spec_rw.exit_code, Some(0), "Specifier must read/write sealed private/: {:?}", spec_rw);

@@ -1,22 +1,22 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use mochi::agent_runtime::normalize_tool_calls;
 use mochi::banner::{ExitReceipt, format_exit_receipt};
-use mochi::system_log::{SystemEventKind, SystemLog, SystemLogLlmClient, TokenUsageTotals, read_system_log};
-use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
-use mochi::config::MochiConfig;
+use mochi::config::{MochiConfig, UserSettings};
 use mochi::embedder::Embedder;
 use mochi::exa::{normalize_exa_category, rustxng_exa_overlay, search_exa};
 use mochi::executor::{ExecutorLoop, ExecutorOutcome};
+use mochi::executor_pool::{ExecutorPool, FinalizeOutcome, PoolEvent};
 use mochi::ext_cli::{run_mcp_cli, run_plugin_cli, run_skill_cli};
-use mochi::freehand::normalize_tool_calls;
 use mochi::http_retry::{UiError, is_retryable_status};
 use mochi::llm::{LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::probe::{CheckKind, ProbeRequest, ProbeSpec};
-use mochi::research::research_tools;
-use mochi::tools::{executor_tools, exploiter_tools, companion_tools, specifier_adjudicate_tools, specifier_tools, verdict_decider_tools};
+use mochi::system_log::{SystemEventKind, SystemLog, SystemLogLlmClient, TokenUsageTotals, read_system_log};
+use mochi::tools::{
+    executor_tools, hardener_tools, specifier_tools, system_enhancer_tools, verdict_decider_tools,
+};
 use mochi::tui_sessions::format_relative_age;
-use mochi::web_research::parent_web_research_tools;
-use mochi::worktree::run_parallel_worktrees;
+use mochi::web_research::{parent_web_research_tools, worker_web_tools};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
@@ -26,14 +26,6 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-struct NoopSpec;
-#[async_trait]
-impl SpecifierAdjudicator for NoopSpec {
-    async fn adjudicate(&self, _appeal: &Appeal) -> Result<AppealResolution> {
-        Ok(AppealResolution::RejectAppeal { guidance: "fix".into() })
-    }
-}
 
 /// Spawns a local scripted HTTP/1.1 server returning `(status_line, headers, body)` in sequence
 /// while recording each raw request body for strict wire-protocol assertions.
@@ -185,8 +177,8 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
             } else if k == 1 {
                 Ok(ModelResponse {
                     output: vec![
-                        ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-                        ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok","timeout_sec":5,"reason":"inspect workspace after recovery"}"#),
+                        ResponseItem::function_call("p1", "plan", r#"{"plan":"1. Run echo ok\n2. Finish via done"}"#),
+                        ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok","timeout_sec":5}"#),
                     ],
                     input_tokens: 220, cached_tokens: 180, output_tokens: 40, reasoning_tokens: 0, cost_usd: 0.0,
                     model: req.model.into(), routed_model: None, incomplete_reason: None,
@@ -194,37 +186,24 @@ async fn openrouter_parses_incomplete_max_output_tokens_and_executor_recovers_cl
             } else {
                 Ok(ModelResponse {
                     output: vec![
-                        ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-                        ResponseItem::function_call("c1", "done", r#"{"summary":"Completed task cleanly after recovery","reason":"verified completion with zero remaining work"}"#),
+                        ResponseItem::function_call("c1", "done", r#"{"summary":"Completed task cleanly after recovery"}"#),
                     ],
                     input_tokens: 260, cached_tokens: 200, output_tokens: 40, reasoning_tokens: 0, cost_usd: 0.0,
                     model: req.model.into(), routed_model: None, incomplete_reason: None,
                 })
             }
         }
-        async fn decide_batch(
-            &self,
-            _model: &str,
-            _state: Value,
-            questions: &[mochi::llm::DecisionChoice<'_>],
-            _session_id: Option<&str>,
-        ) -> Result<Option<mochi::llm::DecisionBatch>> {
-            Ok(Some(mochi::llm::DecisionBatch::from_scores(
-                questions.iter().map(|q| (q.id.to_string(), 0.95)).collect(),
-            )))
-        }
     }
     let dir = tempdir()?;
     let cfg = MochiConfig::for_workspace(dir.path());
     let llm = IncompleteOnceLlm { n: AtomicUsize::new(0), seen: std::sync::Mutex::new(vec![]) };
-    let spec = ProbeSpec { name: "p".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
-    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![], None);
     let out = exec.run("task", &mut |_| {}).await?;
-    assert!(matches!(out, ExecutorOutcome::Done { .. }));
+    assert!(matches!(out, ExecutorOutcome::Passed { .. }), "expected Passed, got {out:?}");
     let turn2_input = &llm.seen.lock().unwrap()[1];
     let serialized = serde_json::to_string(turn2_input)?;
     assert!(!serialized.contains("dead_stub"), "truncated reasoning-only stub must NOT pollute transcript");
-    assert!(serialized.contains("max_output_tokens"), "must nudge concisely about max_output_tokens");
+    assert!(serialized.contains("empty or truncated"), "must nudge concisely about truncated response: {serialized}");
     Ok(())
 }
 
@@ -288,7 +267,7 @@ async fn bench_metrics_detects_prefix_breaks_and_accounts_failed_llm_wait() -> R
 }
 
 #[test]
-fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict() {
+fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_valid_flat_json_schema() {
     // 1) Truncated JSON arguments must be sanitized in BOTH returned calls and transcript output items
     let broken = ModelResponse {
         output: vec![ResponseItem::function_call("c1", "bash", r#"{"command":"echo hi"#)],
@@ -303,45 +282,38 @@ fn freehand_sanitizes_truncated_tool_json_and_all_tool_schemas_are_openai_strict
         panic!("expected FunctionCall item");
     }
 
-    // 2) Every registered agent toolset must satisfy OpenAI strict function-calling schema invariants
+    // 2) Every registered agent toolset must satisfy clean flat JSON Schema invariants
+    let spec_interactive = specifier_tools(false, true);
+    let spec_headless = specifier_tools(true, true);
+    assert!(spec_interactive.iter().any(|t| t.name == "ask_question"));
+    assert!(spec_headless.iter().all(|t| t.name != "ask_question"), "headless specifier must omit ask_question");
+
     let suites = [
-        ("companion_interactive", companion_tools(false, true)),
-        ("companion_headless", companion_tools(true, true)),
-        ("specifier", specifier_tools()),
+        ("specifier_interactive", spec_interactive),
+        ("specifier_headless", spec_headless),
+        ("hardener", hardener_tools()),
+        ("executor", executor_tools(true)),
+        ("system_enhancer", system_enhancer_tools(true)),
         ("verdict", verdict_decider_tools()),
-        ("adjudicate", specifier_adjudicate_tools()),
-        ("executor", executor_tools()),
-        ("exploiter", exploiter_tools()),
-        ("research", research_tools()),
-        ("web_parent_companion", parent_web_research_tools(true)),
-        ("web_parent_worker", parent_web_research_tools(false)),
+        ("web_parent", parent_web_research_tools()),
+        ("web_worker", worker_web_tools()),
     ];
     for (suite_name, tools) in suites {
         let mut names = HashSet::new();
         for t in &tools {
+            assert_eq!(t.kind, "function", "{suite_name}.{}: kind must be function", t.name);
             assert!(!t.name.is_empty() && !t.description.is_empty(), "{suite_name}: empty tool name/desc");
             assert!(names.insert(t.name.clone()), "{suite_name}: duplicate tool '{}'", t.name);
-            assert_eq!(
-                t.strict,
-                mochi::openai_types::schema_is_openai_strict(&t.parameters),
-                "{suite_name}.{}: `strict` must accurately match schema strictness",
-                t.name
-            );
-            assert_eq!(t.parameters.get("additionalProperties"), Some(&Value::Bool(false)), "{suite_name}.{}: additionalProperties must be false", t.name);
+            assert_eq!(t.parameters.get("type").and_then(Value::as_str), Some("object"), "{suite_name}.{}: parameters.type must be object", t.name);
+            assert!(t.parameters.get("additionalProperties").is_none(), "{suite_name}.{}: strict=false tool should omit redundant additionalProperties", t.name);
             let props = t.parameters.get("properties").and_then(Value::as_object).expect("properties object");
             let req: HashSet<&str> = t.parameters.get("required").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             for r in &req {
                 assert!(props.contains_key(*r), "{suite_name}.{}: required key '{r}' missing from properties", t.name);
             }
-            assert!(t.strict, "{suite_name}.{}: all Mochi tools must satisfy OpenAI strict mode", t.name);
-            for k in props.keys() {
-                assert!(
-                    req.contains(k.as_str()),
-                    "{suite_name}.{}: strict schema must list every property '{k}' in `required` (use nullable [\"T\",\"null\"] or [] for optional values)",
-                    t.name
-                );
-            }
+            let raw_schema = serde_json::to_string(&t.parameters).unwrap();
+            assert!(!raw_schema.contains("\"anyOf\"") && !raw_schema.contains("\"oneOf\""), "{suite_name}.{}: flat tool schemas must avoid anyOf/oneOf bloat", t.name);
         }
     }
 }
@@ -453,21 +425,48 @@ async fn worktree_monorepo_subdir_isolation_and_post_merge_regression_check() ->
     assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]).current_dir(repo).status()?.success());
 
     let cfg = MochiConfig::for_workspace(&sub);
-    let probes = vec![
-        (None, ProbeSpec { name: "sub_p".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-    ];
+    let probe_dir = cfg.probes_dir().join("sub_p");
+    fs::create_dir_all(&probe_dir)?;
+    fs::write(probe_dir.join("probe.rs"), "fn main() {}\n")?;
+    fs::write(
+        probe_dir.join("adapter"),
+        "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"ok\": True, \"output\": {}, \"metadata\": {}}), flush=True)\n    if req.get(\"op\") == \"finalize\":\n        break\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(probe_dir.join("adapter"), fs::Permissions::from_mode(0o755))?;
+    }
+    let spec = ProbeSpec {
+        name: "sub_p".into(), summary: None, context: None, spec_code: String::new(),
+        probe_dir: Some(probe_dir.clone()), probe_source_path: None, probe_binary: None, probe_source_hash: None,
+        constraints: vec![], requests: vec![],
+    };
     let llm = Arc::new(MockLlmClient::new([
         vec![
-            ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[])),
-            ResponseItem::function_call("b1", "bash", r#"{"command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5,"reason":"record subdir CWD and deliverable"}"#),
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"Record monorepo subdir CWD and write out.txt"}"#),
+            ResponseItem::function_call("b1", "bash", r#"{"command":"pwd > where.txt && echo ok > out.txt","timeout_sec":5}"#),
         ],
         vec![
-            ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[])),
-            ResponseItem::function_call("d1", "done", r#"{"summary":"sub done cleanly","reason":"created out.txt and where.txt inside monorepo subdir"}"#),
+            ResponseItem::function_call("d1", "done", r#"{"summary":"sub done cleanly"}"#),
         ],
     ]));
-    let results = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "write in subdir", 1, None, None, None).await?;
-    assert!(results[0].merged);
+    let mut pool = ExecutorPool::new(cfg.clone(), UserSettings::default(), llm, None, 1).with_evaluator(None);
+    pool.spawn_or_update("sub_p", spec, probe_dir, "write in subdir".into())?;
+    let mut merged_ok = false;
+    while let Some(ev) = pool.recv_event().await {
+        match ev {
+            PoolEvent::ExecutorFinished { probe_name, passed, merged, conflict, summary, .. } => {
+                assert_eq!(probe_name, "sub_p");
+                assert!(passed && merged && conflict.is_none(), "expected clean merge: passed={passed} merged={merged} conflict={conflict:?} summary={summary}");
+                merged_ok = true;
+            }
+            PoolEvent::ExecutorFailed { probe_name, error } => panic!("executor {probe_name} failed: {error}"),
+            _ => {}
+        }
+    }
+    assert!(merged_ok);
+    assert!(matches!(pool.finalize_all("write in subdir").await?, FinalizeOutcome::Verified(_)));
     assert!(sub.join("out.txt").exists(), "file must merge into packages/sub/out.txt, not repo root");
     assert!(!repo.join("out.txt").exists(), "must NOT write into repo root");
     let ran_in = fs::read_to_string(sub.join("where.txt"))?;
@@ -1006,48 +1005,6 @@ async fn resource_meter_self_calibrates_and_merged_interval_local_overhead_accou
     Ok(())
 }
 
-#[test]
-fn compact_json_state_never_drops_proposed_keys_when_user_messages_huge() {
-    use mochi::llm::compact_json_state_to_bytes;
-
-    // 1) Huge 20 KB user_messages + proposed_command + metadata must shrink user_messages <= 50% budget
-    //    and NEVER drop proposed_* keys or pulverize proposed_command!
-    let huge_prompt = format!("START_REQUIREMENT {} END_REQUIREMENT", "verbose_user_spec ".repeat(1_200));
-    let state = json!({
-        "user_messages": huge_prompt,
-        "proposed_command": {
-            "command": "cargo test --test integration -- --nocapture",
-            "reason": "verify integration suite passes cleanly"
-        },
-        "auxiliary_notes": "note ".repeat(400)
-    });
-    let out = compact_json_state_to_bytes(&state, 4_200);
-    let total_bytes = serde_json::to_vec(&out).unwrap().len();
-    assert!(total_bytes <= 4_200, "must fit budget, got {total_bytes}");
-    assert!(out.get("proposed_command").is_some(), "proposed_* key must NEVER be deleted");
-    assert_eq!(
-        out["proposed_command"]["command"].as_str(),
-        Some("cargo test --test integration -- --nocapture"),
-        "proposed_command must stay intact when user_messages is capped first"
-    );
-    let um_len = serde_json::to_vec(&out["user_messages"]).unwrap().len();
-    assert!(um_len <= 2_100, "oversized user_messages must cap <= max_bytes/2, got {um_len}");
-
-    // 2) Even under extreme budget with >300 leaves, proposed_* stays present and Phase 1 does not stall at 256.
-    let mut many = serde_json::Map::new();
-    for i in 0..320 {
-        many.insert(format!("k{i:03}"), json!(format!("entry {i} with padding text to exceed 120 bytes threshold easily {}", "p".repeat(120))));
-    }
-    let big_proposed = json!({
-        "user_messages": "u".repeat(12_000),
-        "proposed_plan": { "items": many },
-        "extra_blob": "e".repeat(3_000)
-    });
-    let out2 = compact_json_state_to_bytes(&big_proposed, 6_000);
-    assert!(serde_json::to_vec(&out2).unwrap().len() <= 6_000);
-    assert!(out2.get("proposed_plan").is_some(), "proposed_plan must never be dropped");
-}
-
 #[tokio::test]
 async fn sse_and_wire_null_safety_chat_assembly_emitted_delta_and_stream_options_fallback() -> Result<()> {
     use mochi::llm::{compact_cache_key, is_retryable_embedded_error};
@@ -1332,10 +1289,10 @@ async fn system_log_prefix_isolation_monotonic_seq_decider_accounting_and_bounde
         sys_log,
     );
 
-    // 1) Stateless (:tool_guard:, :ext_router:) and session_id: None never pollute prefix stability.
+    // 1) Stateless (:ext_router:, :clone_verdict:) and session_id: None never pollute prefix stability.
     let i1 = [ResponseItem::user("a")];
     let i2 = [ResponseItem::user("different")];
-    cli.respond(ResponseRequest::new("auto", &i1).with_session_id("mochi:p:c:tool_guard:bash")).await?;
+    cli.respond(ResponseRequest::new("auto", &i1).with_session_id("mochi:p:c:ext_router:skills")).await?;
     // Call index 1 fails -> must NOT commit to prefix map!
     assert!(cli.respond(ResponseRequest::new("auto", &i1).with_session_id("mochi:p:c:executor:main")).await.is_err());
     // Next call on same executor session is still cold (prefix_stable == None) because failed call didn't commit.
@@ -1343,22 +1300,22 @@ async fn system_log_prefix_isolation_monotonic_seq_decider_accounting_and_bounde
     // Same session with changed model -> prefix_stable == Some(false).
     cli.respond(ResponseRequest::new("other-model", &i1).with_session_id("mochi:p:c:executor:main")).await?;
     // Stateless second call with different input -> still prefix_stable == None (never breaks!).
-    cli.respond(ResponseRequest::new("auto", &i2).with_session_id("mochi:p:c:tool_guard:bash")).await?;
+    cli.respond(ResponseRequest::new("auto", &i2).with_session_id("mochi:p:c:ext_router:skills")).await?;
     // Anonymous (session_id: None) -> prefix_stable == None.
     cli.respond(ResponseRequest::new("auto", &i2)).await?;
     // Decider call must increment decider_calls ONLY, NOT llm_calls!
     let dq = [DecisionChoice { id: "d1", instructions: "ok?", pass_label: "pass", pass_criteria: "y", fail_label: "fail", fail_criteria: "n" }];
-    cli.decide_batch("clef", json!({}), &dq, Some("mochi:p:c:tool_guard:bash")).await?;
+    cli.decide_batch("clef", json!({}), &dq, Some("mochi:p:c:clone_verdict:judge")).await?;
 
     let traces = cli.traces();
     assert_eq!(traces.len(), 7);
     let seqs: Vec<usize> = traces.iter().map(|t| t.call_seq).collect();
     assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7], "call_seq must be strictly monotonic across Err/Ok/decide_batch");
     assert_eq!(traces[0].model, "aisense/routed-v1", "LlmCallTrace must log effective_model (routed_model)");
-    assert_eq!(traces[0].prefix_stable, None, "stateless tool_guard must not track prefix");
+    assert_eq!(traces[0].prefix_stable, None, "stateless ext_router must not track prefix");
     assert_eq!(traces[2].prefix_stable, None, "failed call must not commit to prefix map");
     assert_eq!(traces[3].prefix_stable, Some(false), "model change must trip prefix_stable=Some(false)");
-    assert_eq!(traces[4].prefix_stable, None, "second stateless tool_guard call must stay None");
+    assert_eq!(traces[4].prefix_stable, None, "second stateless ext_router call must stay None");
     assert_eq!(traces[5].prefix_stable, None, "session_id=None must stay None");
 
     let snap = cli.snapshot();
@@ -1391,32 +1348,50 @@ async fn system_log_prefix_isolation_monotonic_seq_decider_accounting_and_bounde
 }
 
 #[tokio::test]
-async fn tools_only_workers_send_required_choice_and_never_poison_transcript_with_dead_text() -> Result<()> {
-    use mochi::llm::{MockLlmClient, ResponseItem, ToolChoice};
+async fn executor_uses_auto_tool_choice_enforces_plan_gate_and_signals_blocked_on_plain_text() -> Result<()> {
+    use mochi::llm::ToolChoice;
 
+    // 1) Calling `bash` before `plan` is rejected by Turn-1 PlanGate; once `plan` is submitted,
+    //    `bash` + `done` succeed and every Executor turn uses `ToolChoice::Auto`.
     let tmp = tempdir()?;
     let cfg = MochiConfig::for_workspace(tmp.path());
-    let spec = ProbeSpec { name: "p".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] };
-    let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
-    let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
     let llm = MockLlmClient::new([
-        // Simulate a model that ignores tool_choice="required" and emits dead preamble narration on Turn 1.
-        vec![ResponseItem::assistant("DEAD_PREAMBLE_TEXT: Writing the fix now:")],
-        vec![p1, ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok > out.txt","timeout_sec":5,"reason":"create out.txt"}"#)],
-        vec![p2, ResponseItem::function_call("d1", "done", r#"{"summary":"created out.txt cleanly","reason":"deliverable written"}"#)],
+        vec![ResponseItem::function_call("b0", "bash", r#"{"command":"echo premature > out.txt","timeout_sec":5}"#)],
+        vec![
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"1. Write out.txt\n2. Call done"}"#),
+            ResponseItem::function_call("b1", "bash", r#"{"command":"echo ok > out.txt","timeout_sec":5}"#),
+        ],
+        vec![ResponseItem::function_call("d1", "done", r#"{"summary":"created out.txt cleanly"}"#)],
     ]);
-    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![spec], None, &NoopSpec);
+    let mut exec = ExecutorLoop::new(&cfg, &llm, vec![], None);
     let out = exec.run("create out.txt", &mut |_| {}).await?;
-    assert!(matches!(out, ExecutorOutcome::Done { .. }), "expected Done, got {out:?}");
+    assert!(matches!(out, ExecutorOutcome::Passed { .. }), "expected Passed, got {out:?}");
+    assert_eq!(fs::read_to_string(tmp.path().join("out.txt"))?.trim(), "ok");
 
     let calls = llm.recorded_calls();
-    assert_eq!(calls.len(), 3, "expected 1 dead text turn + 2 tool turns");
+    assert_eq!(calls.len(), 3, "expected 1 plan-gated turn + 2 execution turns");
     for (i, c) in calls.iter().enumerate() {
-        assert_eq!(c.tool_choice, Some(ToolChoice::Required), "Executor turn {i} must request ToolChoice::Required when no async work is pending");
+        assert_eq!(c.tool_choice, Some(ToolChoice::Auto), "Executor turn {i} must request ToolChoice::Auto");
     }
-    // Critical anti-priming invariant: Turn 2 & Turn 3 input MUST NOT contain the dead preamble assistant text!
     let turn2_serialized = serde_json::to_string(&calls[1].input)?;
-    assert!(!turn2_serialized.contains("DEAD_PREAMBLE_TEXT"), "dead no-tool preamble must not pollute transcript history: {turn2_serialized}");
-    assert!(turn2_serialized.contains("Submit your structured execution plan via `plan` first"), "Turn 2 should still receive the concise Runtime Notice");
+    assert!(
+        turn2_serialized.contains("Call `plan` first"),
+        "Turn 2 must see PlanGate rejection message: {turn2_serialized}"
+    );
+
+    // 2) Plain assistant text without tool calls transitions cleanly to `ExecutorOutcome::Blocked`.
+    let tmp2 = tempdir()?;
+    let cfg2 = MochiConfig::for_workspace(tmp2.path());
+    let blocker_llm = MockLlmClient::new([
+        vec![ResponseItem::assistant("Probe adapter crashes on empty input; needs Specifier fix.")],
+    ]);
+    let mut exec2 = ExecutorLoop::new(&cfg2, &blocker_llm, vec![], None);
+    let blocked = exec2.run("fix bug", &mut |_| {}).await?;
+    match blocked {
+        ExecutorOutcome::Blocked { message, .. } => {
+            assert!(message.contains("needs Specifier fix"), "unexpected blocker: {message}");
+        }
+        other => panic!("expected ExecutorOutcome::Blocked, got {other:?}"),
+    }
     Ok(())
 }

@@ -1,24 +1,24 @@
 use crate::{
     banner::{CliFmt, cli_color_enabled},
-    bg_worker::{build_clone_judge, build_executor, effective_embed_dim, escalation_from_outcome, prepare_probe_exec, terminal_or_deny_approver},
     cache::SpecCache,
-    cli_stateful::{PendingCliState, SavedEscalation},
-    clone_data::{dataset_breakdown, record_contradiction_resolution},
-    companion::Companion,
+    cli_stateful::PendingCliState,
+    clone::{build_clone_judge, effective_embed_dim},
+    clone_data::dataset_breakdown,
     config::{DeciderKind, MochiConfig, ModelRole, PERSONA_WRITING_GUIDE, UserSettings, format_model_ref, load_persona, mask_api_key, parse_model_ref, save_persona},
-    executor::{ExecutorEvent, ExecutorOutcome},
+    executor::ExecutorEvent,
+    executor_pool::{ExecutorPool, FinalizeOutcome, PoolEvent},
     llm::{LlmClient, ResponseItem, ResponseRequest},
     model_picker::format_role_model_badge,
     probe::{CheckKind, SubjectiveEvaluator},
-    probe_hub::PlanEvent,
     probe_runner::ProbeRunner,
     provider_chain::{ProviderChainClient, format_provider_chain},
     rag::RagStore,
     ragd::SharedEmbedder,
     rust_probe::{load_rust_probe_async_caged, load_rust_probe_caged},
+    sandbox::terminal_or_deny_approver,
     setup::{check_readiness, ensure_clone_runtime_dir},
+    specifier::{Specifier, SpecifierEvent},
     system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals, default_log_path, global_log, read_system_log_filtered, summarize_system_log_file},
-    worktree::{WorktreeEventCb, run_parallel_worktrees, should_use_worktrees},
 };
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -27,9 +27,9 @@ use std::{fs, io::{self, IsTerminal, Read, Write}, path::{Path, PathBuf}, proces
 #[derive(Subcommand)]
 pub enum ProfileCommands {
     #[command(about = "List all saved Model Profiles")] List,
-    #[command(about = "Switch all 6 role models at once to a Profile")] Use { name: String },
+    #[command(about = "Switch all 5 role models at once to a Profile")] Use { name: String },
     #[command(about = "Create a new named Profile seeded from the current role models")] Create { name: String },
-    #[command(about = "Save (create or update) the current 6 role models + decider kind as a named Profile")] Save { name: String },
+    #[command(about = "Save (create or update) the current 5 role models + decider kind as a named Profile")] Save { name: String },
     #[command(about = "Rename an existing Profile")] Rename { old: String, new: String },
     #[command(about = "Delete a saved Profile (cannot delete the last remaining profile)")] Delete { name: String },
 }
@@ -40,11 +40,8 @@ pub enum ConfigCommands {
     Show, Path, Reset,
     Set {
         #[arg(long)] profile: Option<String>, #[arg(long)] provider: Option<String>, #[arg(long)] api_key: Option<String>,
-        #[arg(long)] companion_model: Option<String>,
-        #[arg(long)] specifier_model: Option<String>, #[arg(long)] executor_model: Option<String>,
-        #[arg(long)] decider_model: Option<String>, #[arg(long)] decider_kind: Option<String>,
-        #[arg(long)] research_model: Option<String>,
-        #[arg(long)] enhancer_model: Option<String>,
+        #[arg(long)] specifier_model: Option<String>, #[arg(long)] hardener_model: Option<String>, #[arg(long)] executor_model: Option<String>,
+        #[arg(long)] decider_model: Option<String>, #[arg(long)] decider_kind: Option<String>, #[arg(long)] research_model: Option<String>,
         #[arg(long)] web_search_url: Option<String>,
         #[arg(long)] tinyfish_api_key: Option<String>, #[arg(long)] enable_tinyfish: bool, #[arg(long)] disable_tinyfish: bool,
         #[arg(long)] firecrawl_api_key: Option<String>, #[arg(long)] enable_firecrawl: bool, #[arg(long)] disable_firecrawl: bool,
@@ -122,11 +119,7 @@ pub fn probe_filter_from_run_args(target: Option<&str>, probe: Option<&str>, spe
     if let Some(p) = probe.map(str::trim).filter(|s| !s.is_empty()) { return Some(p.to_string()); }
     if let Some(sp) = spec { return probe_slug_from_path(sp); }
     let t = target.map(str::trim).filter(|s| !s.is_empty())?;
-    if t == "." || t.contains('/') || t.ends_with(".rs") {
-        probe_slug_from_path(Path::new(t))
-    } else {
-        Some(t.to_string())
-    }
+    if t == "." || t.contains('/') || t.ends_with(".rs") { probe_slug_from_path(Path::new(t)) } else { Some(t.to_string()) }
 }
 
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -148,8 +141,13 @@ fn set_trimmed_opt(dst: &mut Option<String>, src: Option<String>) -> bool {
     *dst = (!t.is_empty()).then(|| t.to_string());
     dst.is_some()
 }
-
 fn apply_toggle(flag: &mut bool, en: bool, dis: bool) { if dis { *flag = false; } else if en { *flag = true; } }
+
+fn save_pending_escalation(cfg: &MochiConfig, esc: crate::clone::JudgeEscalation) {
+    let mut st = PendingCliState::load(cfg);
+    st.pending_escalation = Some(esc);
+    let _ = st.save(cfg);
+}
 
 pub fn run_profile_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<ProfileCommands>) -> Result<()> {
     let (f, mut next) = (CliFmt::auto(), settings.clone());
@@ -161,7 +159,7 @@ pub fn run_profile_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<
                 let dot = if active.eq_ignore_ascii_case(&name) { f.pill("Active", (166, 227, 161)) } else { f.badge("Saved") };
                 let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
                 println!("  {}{name:<18}{} {dot}  {}({provs}){}", f.bold, f.reset, f.dim, f.reset);
-                for (lbl, m) in [("Companion", &prof.companion_model), ("Specifier", &prof.specifier_model), ("Executor ", &prof.executor_model), ("Decider  ", &prof.decider_model), ("Research ", &prof.research_model), ("Enhancer ", &prof.enhancer_model)] { println!("    {}{lbl}{}  {}", f.dim, f.reset, format_role_model_badge(m, fb)); }
+                for (lbl, m) in [("Specifier", prof.specifier_model.as_str()), ("Hardener ", prof.effective_hardener_model()), ("Executor ", prof.executor_model.as_str()), ("Decider  ", prof.decider_model.as_str()), ("Research ", prof.research_model.as_str())] { println!("    {}{lbl}{}  {}", f.dim, f.reset, format_role_model_badge(m, fb)); }
                 println!();
             }
         }
@@ -169,7 +167,7 @@ pub fn run_profile_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<
             let applied = next.apply_profile(&name).map_err(|e| anyhow::anyhow!("{e}. Run `mochi profile list` to inspect available profiles."))?;
             next.save_to(cfg_path)?; f.ok(format!("Switched to profile '{applied}'"));
             let fb = next.active_provider();
-            for (lbl, m) in [("Companion", &next.companion_model), ("Specifier", &next.specifier_model), ("Executor", &next.executor_model), ("Decider", &next.decider_model), ("Research", &next.research_model), ("Enhancer", &next.enhancer_model)] { f.kv(lbl, format_role_model_badge(m, fb)); }
+            for (lbl, m) in [("Specifier", next.specifier_model.as_str()), ("Hardener", next.effective_hardener_model()), ("Executor", next.executor_model.as_str()), ("Decider", next.decider_model.as_str()), ("Research", next.research_model.as_str())] { f.kv(lbl, format_role_model_badge(m, fb)); }
         }
         ProfileCommands::Create { name } => { let c = next.create_profile(&name, None)?; next.save_to(cfg_path)?; f.ok(format!("Created profile '{c}'")); }
         ProfileCommands::Save { name } => { let s = next.save_current_as_profile(&name)?; next.save_to(cfg_path)?; f.ok(format!("Saved current role models as profile '{s}'")); }
@@ -195,8 +193,7 @@ pub fn run_auth_cmd(cfg_path: &Path, settings: &UserSettings, action: AuthComman
             println!();
         }
         AuthCommands::Login { provider, api_key, oauth, server, no_browser } => {
-            let target = provider.unwrap_or_else(|| next.provider.clone());
-            let was_empty = !next.has_any_credential();
+            let (target, was_empty) = (provider.unwrap_or_else(|| next.provider.clone()), !next.has_any_credential());
             if oauth {
                 if !crate::auth::opencode_oauth_enabled() { anyhow::bail!("OpenCode OAuth is not available in this build. Set {}=1 to enable the dev preview.", crate::auth::OPENCODE_OAUTH_ENV); }
                 if target != "opencode" { anyhow::bail!("OAuth login is only supported for opencode (got '{target}')"); }
@@ -263,8 +260,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
         ConfigCommands::Path => println!("{}", cfg_path.display()),
         ConfigCommands::Reset => if cfg_path.exists() { fs::remove_file(cfg_path)?; println!("Removed {}", cfg_path.display()); } else { println!("No config file at {}", cfg_path.display()); },
         ConfigCommands::Set {
-            profile, provider, api_key, companion_model, specifier_model, executor_model, decider_model, decider_kind,
-            research_model, enhancer_model, web_search_url, tinyfish_api_key, enable_tinyfish, disable_tinyfish,
+            profile, provider, api_key, specifier_model, hardener_model, executor_model, decider_model, decider_kind,
+            research_model, web_search_url, tinyfish_api_key, enable_tinyfish, disable_tinyfish,
             firecrawl_api_key, enable_firecrawl, disable_firecrawl, exa_api_key, enable_exa, disable_exa,
             freellmapi_url, enable_freellmapi_search, disable_freellmapi_search, enable_rustxng, disable_rustxng,
             clone_model, confidence_threshold, context_ratio, context_limit, max_specifier_turns, max_executor_turns,
@@ -282,7 +279,7 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
                 next.set_api_key_for(&target, k.trim().to_string());
             }
             let mut customized_role = false;
-            for (dst, src) in [(&mut next.companion_model, companion_model), (&mut next.specifier_model, specifier_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model), (&mut next.enhancer_model, enhancer_model)] {
+            for (dst, src) in [(&mut next.specifier_model, specifier_model), (&mut next.hardener_model, hardener_model), (&mut next.executor_model, executor_model), (&mut next.decider_model, decider_model), (&mut next.research_model, research_model)] {
                 if let Some(m) = src { *dst = m; customized_role = true; }
             }
             if let Some(m) = clone_model { next.clone_model = m; }
@@ -319,9 +316,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
             next.save_to(cfg_path)?;
             let (f, fb) = (CliFmt::auto(), next.active_provider());
             f.ok(format!("Updated {}", cfg_path.display()));
-            f.kv("Providers", format_provider_chain(&next));
-            f.kv("Profile", next.active_profile_name());
-            f.kv("Models", format!("{} · {} · {}", format_role_model_badge(&next.companion_model, fb), format_role_model_badge(&next.specifier_model, fb), format_role_model_badge(&next.executor_model, fb)));
+            f.kv("Providers", format_provider_chain(&next)); f.kv("Profile", next.active_profile_name());
+            f.kv("Models", format!("{} · {} · {}", format_role_model_badge(&next.specifier_model, fb), format_role_model_badge(next.effective_hardener_model(), fb), format_role_model_badge(&next.executor_model, fb)));
         }
         ConfigCommands::Show => {
             let (f, data_dir) = (CliFmt::auto(), UserSettings::data_dir());
@@ -344,14 +340,12 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
                 if settings.has_credential_for(p) { format!("{}{lbl}{} {}", f.bold, f.reset, f.pill("Connected", (166, 227, 161))) } else { format!("{}{lbl}{} {}", f.dim, f.reset, f.badge("Not set")) }
             }).collect();
             f.heading("Mochi Configuration");
-            f.kv("Setup", setup_str); f.kv("Providers", provs_fmt.join("   "));
-            f.kv("Profile", f.pill(&settings.active_profile_name(), (148, 226, 213)));
+            f.kv("Setup", setup_str); f.kv("Providers", provs_fmt.join("   ")); f.kv("Profile", f.pill(&settings.active_profile_name(), (148, 226, 213)));
             f.kv("Web Search", format!("{}  (TinyFish: {tf_m} · Firecrawl: {fc_m} · Exa: {exa_m} · FreeLLMApi: {fl_m} · RustXNG: {rx_m})", settings.active_search_summary()));
             println!();
-            for (lbl, m) in [("Companion", settings.companion_model.as_str()), ("Specifier", settings.specifier_model.as_str()), ("Executor", settings.executor_model.as_str())] { f.kv(lbl, format_role_model_badge(m, fb)); }
+            for (lbl, m) in [("Specifier", settings.specifier_model.as_str()), ("Hardener", settings.effective_hardener_model()), ("Executor", settings.executor_model.as_str())] { f.kv(lbl, format_role_model_badge(m, fb)); }
             f.kv("Decider", format!("{} ({:?})", format_role_model_badge(&settings.decider_model, fb), settings.decider_kind));
             f.kv("Research", format!("{} · {}", format_role_model_badge(&settings.research_model, fb), settings.active_search_summary()));
-            f.kv("Enhancer", format_role_model_badge(settings.effective_enhancer_model(), fb));
             f.kv("Extensions", format!("{} · evolve={} · mcp_confirm={}", settings.extensions.enabled_sources_summary(), if settings.extensions.auto_evolve { "auto" } else { "manual" }, if settings.extensions.confirm_new_mcps { "ask" } else { "auto" }));
             f.kv("Clone", format!("{} ({} · {})", settings.clone_model, settings.clone_tune.preset.label(), if settings.clone_tune.paused { "paused" } else { "active" }));
             println!();
@@ -366,11 +360,8 @@ pub fn run_config_cmd(cfg_path: &Path, settings: &UserSettings, action: Option<C
 }
 
 pub fn run_update_cmd(check_only: bool) -> Result<()> {
-    let f = CliFmt::auto();
-    let cur = env!("CARGO_PKG_VERSION");
-    f.heading("Mochi"); f.kv("Version", format!("v{cur}"));
-    f.kv("Repository", "https://github.com/53gf4u1t/mochi");
-    let latest_url = "https://api.github.com/repos/53gf4u1t/mochi/releases/latest";
+    let (f, cur, latest_url) = (CliFmt::auto(), env!("CARGO_PKG_VERSION"), "https://api.github.com/repos/53gf4u1t/mochi/releases/latest");
+    f.heading("Mochi"); f.kv("Version", format!("v{cur}")); f.kv("Repository", "https://github.com/53gf4u1t/mochi");
     match crate::fs_util::shared_blocking_http().get(latest_url).header("User-Agent", format!("mochi/{cur}")).header("Accept", "application/vnd.github+json").call() {
         Ok(resp) => {
             let mut body = Vec::new();
@@ -388,9 +379,7 @@ pub fn run_update_cmd(check_only: bool) -> Result<()> {
         Err(e) if check_only => anyhow::bail!("failed to check latest release at {latest_url}: {e}"),
         Err(e) => f.warn(format!("Could not check latest release: {e}")),
     }
-    if !check_only {
-        f.kv("Upgrade", "curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh");
-    }
+    if !check_only { f.kv("Upgrade", "curl -fsSL https://raw.githubusercontent.com/53gf4u1t/mochi/main/install.sh | sh"); }
     println!(); Ok(())
 }
 
@@ -404,16 +393,14 @@ pub fn run_clone_cmd(cfg: &MochiConfig, action: CloneCommands) -> Result<()> {
             f.heading("Local User Clone");
             f.kv("Model", format!("{}{}{}", f.accent, cfg.clone_model, f.reset));
             f.kv("Endpoint", &cfg.clone_url);
-            f.kv("Dataset", format!("{} ({} records: qa={}, esc={}, contra={}, <think>={})", jsonl.display(), bd.total, bd.companion_qa, bd.escalation_verdict, bd.contradiction_resolution, bd.with_causal_think));
+            f.kv("Dataset", format!("{} ({} records: qa={}, esc={}, <think>={})", jsonl.display(), bd.total, bd.specifier_qa, bd.escalation_verdict, bd.with_causal_think));
             println!();
             let _ = uv_py("serve_clone.py").args(["--status", "--pid-file"]).arg(&pid_file).args(["--model", &cfg.clone_model]).status();
         }
         CloneCommands::Dataset => {
             let (f, bd) = (CliFmt::auto(), dataset_breakdown(&jsonl)?);
-            f.heading("Clone Training Dataset"); f.kv("File", jsonl.display());
-            f.kv("Total", format!("{}{}{}", f.green, bd.total, f.reset));
-            f.kv("Causal <think>", bd.with_causal_think); f.kv("Companion Q&A", bd.companion_qa);
-            f.kv("Judge Verdicts", bd.escalation_verdict); f.kv("Contradictions", bd.contradiction_resolution);
+            f.heading("Clone Training Dataset"); f.kv("File", jsonl.display()); f.kv("Total", format!("{}{}{}", f.green, bd.total, f.reset));
+            f.kv("Causal <think>", bd.with_causal_think); f.kv("Specifier Q&A", bd.specifier_qa); f.kv("Judge Verdicts", bd.escalation_verdict);
             println!();
         }
         CloneCommands::Stop => if !uv_py("serve_clone.py").args(["--stop", "--pid-file"]).arg(&pid_file).status()?.success() { anyhow::bail!("serve_clone.py --stop exited non-zero"); },
@@ -452,25 +439,18 @@ pub async fn run_probe_check_cmd(cfg: &MochiConfig, probe_path: &Path, case_id: 
 pub async fn run_probe_report(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<crate::probe::ProbeReport> {
     let spec = load_rust_probe_async_caged(spec_path.to_path_buf(), cfg.cache_dir.join("probe_bins"), Some(cfg.tool_outputs_dir()), cfg.sandbox_enabled).await?;
     let runner = ProbeRunner::new(SpecCache::open(&cfg.cache_dir)?, &cfg.workspace_dir)
-        .with_probes_dir(cfg.probes_dir())
-        .with_tool_outputs_dir(cfg.tool_outputs_dir())
-        .with_sandbox_enabled(cfg.sandbox_enabled)
-        .with_redact_private(false);
+        .with_probes_dir(cfg.probes_dir()).with_tool_outputs_dir(cfg.tool_outputs_dir()).with_sandbox_enabled(cfg.sandbox_enabled).with_redact_private(false);
     if spec.requests.iter().any(|r| matches!(r.check, CheckKind::Subjective { .. })) {
         let decider = ProviderChainClient::from_settings(settings, Some(&cfg.responses_url)).map(|c| Arc::new(c) as Arc<dyn LlmClient>);
         let judge = build_clone_judge(cfg, settings, decider, "probe_cli")?;
         runner.run(&spec, Some(&judge as &dyn SubjectiveEvaluator)).await
-    } else {
-        runner.run(&spec, None).await
-    }
+    } else { runner.run(&spec, None).await }
 }
 
 pub async fn run_probe_cmd(cfg: &MochiConfig, settings: &UserSettings, spec_path: &Path) -> Result<()> {
     let report = run_probe_report(cfg, settings, spec_path).await?;
     print!("{}", report.format_summary());
-    if let Some(warn) = crate::probe::slow_probe_warning(report.elapsed_ms, report.outcomes.len()) {
-        println!("{warn}");
-    }
+    if let Some(warn) = crate::probe::slow_probe_warning(report.elapsed_ms, report.outcomes.len()) { println!("{warn}"); }
     if !report.all_passed() { anyhow::bail!("One or more probes failed"); }
     Ok(())
 }
@@ -513,155 +493,90 @@ pub fn run_rag_cmd(cfg: &MochiConfig, settings: &UserSettings, action: RagComman
     Ok(())
 }
 
-pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], parallel: bool, auto_spec: bool, log_out: Option<&Path>) -> Result<()> {
+pub async fn run_headless_cmd(cfg: &MochiConfig, settings: &UserSettings, task: &str, specs_in: &[PathBuf], _parallel: bool, auto_spec: bool, log_out: Option<&Path>) -> Result<()> {
     let sys_log = global_log();
     if let Some(p) = log_out { sys_log.add_mirror(p.to_path_buf())?; }
     let (mut cur_settings, mut cur_cfg) = (settings.clone(), cfg.clone());
     loop {
         let started = Instant::now();
         let chain = ProviderChainClient::from_settings(&cur_settings, Some(&cur_cfg.responses_url)).context("No provider credentials found. Run `mochi auth login` or `mochi setup`.")?;
+        let usage_totals = Arc::new(Mutex::new(TokenUsageTotals::default()));
         let counter = Arc::new(
-            SystemLogLlmClient::with_shared_and_log(Arc::new(chain), Arc::new(Mutex::new(TokenUsageTotals::default())), Arc::clone(&sys_log))
-                .with_run_context(started, cur_cfg.executor_model.clone(), cur_cfg.conversation_dir.clone(), cur_cfg.project_id.clone(), cur_cfg.conversation_id.clone()),
+            SystemLogLlmClient::with_shared_and_log(Arc::new(chain), Arc::clone(&usage_totals), Arc::clone(&sys_log))
+                .with_run_context(started, cur_cfg.specifier_model.clone(), cur_cfg.conversation_dir.clone(), cur_cfg.project_id.clone(), cur_cfg.conversation_id.clone()),
         );
         let (llm, approver) = (counter.clone() as Arc<dyn LlmClient>, terminal_or_deny_approver(&cur_cfg, !auto_spec));
-        let spec_t0 = Instant::now();
-        let (loaded_res, active_hub, fast_done): (Result<Vec<(Option<PathBuf>, _)>>, _, _) = if specs_in.is_empty() {
-            let mut companion = Companion::new(cur_cfg.clone(), Arc::clone(&llm), None).with_headless(true).with_approver(Arc::clone(&approver));
-            let res = companion.run_headless_plan(task, |ev| {
-                match ev {
-                    PlanEvent::TurnStarted { turn, meter } => println!("[plan] Turn {turn}: {meter}"),
-                    PlanEvent::HardeningStarted { probes } => println!("[plan] Authoring {} probe(s): {}", probes.len(), probes.join(", ")),
-                    PlanEvent::FastPathStarted { summary } => println!("[plan] Fast path: {summary}"),
-                    PlanEvent::FastPathReviewing { failing_count } => println!("[plan] Fast path reviewing {failing_count} regression(s)"),
-                    PlanEvent::ValidationFailed { errors } => println!("[plan] Validation failed: {}", errors.join(" | ")),
-                    PlanEvent::Finished { summary, probes_found } => println!("[plan] Done ({probes_found} probe(s)): {summary}"),
-                    _ => {}
-                }
-                let _ = io::stdout().flush();
-            }).await.map(|(_, ps)| ps.into_iter().map(|(p, s)| (Some(p), s)).collect());
-            (res, companion.take_probe_hub(), companion.take_fast_path_summary())
-        } else {
-            let (specs_owned, cache_bins, sandbox) = (specs_in.to_vec(), cur_cfg.cache_dir.join("probe_bins"), cur_cfg.sandbox_enabled);
-            let res = tokio::task::spawn_blocking(move || {
-                specs_owned.into_iter().map(|p| load_rust_probe_caged(&p, &cache_bins, None, sandbox).map(|s| (Some(p), s))).collect()
-            }).await.context("load probes panicked")?;
-            (res, None, None)
-        };
-        let spec_ms = spec_t0.elapsed().as_millis() as u64;
-        let loaded = match loaded_res {
-            Ok(v) => v,
-            Err(e) => {
-                if !auto_spec && let Some(next_s) = prompt_model_error_recovery(&cur_settings, ModelRole::Specifier, &e) { cur_cfg = cur_cfg.with_settings(&next_s); cur_settings = next_s; continue; }
-                counter.emit_summary(format!("error: {e}"), cur_cfg.executor_model.clone(), 0, 0, 0, 0, started, spec_ms, 0, &cur_cfg.conversation_dir);
-                return Err(e);
-            }
-        };
-        let (probes_total, exec_t0) = (loaded.len(), Instant::now());
-        let specs_for_report: Vec<crate::probe::ProbeSpec> = loaded.iter().map(|(_, s)| s.clone()).collect();
-        let mut judge_for_report: Option<Arc<dyn SubjectiveEvaluator>> = None;
-        let exec_res: Result<(String, String, usize, usize, usize)> = if let Some(msg) = fast_done {
-            println!("{msg}"); Ok(("done".into(), msg, 1, 0, probes_total))
-        } else {
-            let (hub, specifier, judge) = prepare_probe_exec(&cur_cfg, &cur_settings, &llm, active_hub, &loaded, specs_in.is_empty());
-            judge_for_report = judge.clone();
-            if should_use_worktrees(&cur_cfg.workspace_dir, loaded.len(), parallel) {
-                let (mut tot_t, mut tot_p, mut passed, mut escalated) = (0, 0, 0, false);
-                let mut wt_notes = Vec::new();
-                let wt_ev: WorktreeEventCb = Arc::new(|pname, ev| {
-                    if let ExecutorEvent::TurnStarted { turn, meter } = ev {
-                        println!("[{pname}] Turn {turn}: {meter}");
-                        let _ = io::stdout().flush();
+
+        if specs_in.is_empty() {
+            let mut spec = Specifier::new(cur_cfg.clone(), cur_settings.clone(), Arc::clone(&llm))?
+                .with_headless(true).with_approver(approver).with_shared_usage(usage_totals)
+                .with_event_callback(Arc::new(|ev| {
+                    match ev {
+                        SpecifierEvent::Status(s) => println!("[specifier] {s}"),
+                        SpecifierEvent::ProbePublished { probe_name, is_update } => println!("[probe] {} `{probe_name}`", if is_update { "Updated" } else { "Published" }),
+                        SpecifierEvent::ExecutorEvent { probe_name, event: ExecutorEvent::TurnStarted { turn, meter } } => println!("[{probe_name}] Turn {turn}: {meter}"),
+                        SpecifierEvent::ExecutorFinished { probe_name, passed, merged, summary } => println!("[{probe_name}] passed={passed} merged={merged}: {summary}"),
+                        SpecifierEvent::WalkthroughReady(rep) => println!("[report] {} ({}/{} probes, {} visual proofs) · {}", rep.verdict.label(), rep.probes_passed(), rep.probes.len(), rep.visual_proof_count(), rep.html_path.display()),
+                        _ => {}
                     }
-                });
-                run_parallel_worktrees(&cur_cfg, Arc::clone(&llm), loaded, judge, specifier, task, 4, Some(approver), Some(hub), Some(wt_ev)).await.map(|rs| {
-                    for r in rs {
-                        println!("[worktree {}] branch={} merged={} outcome={:?} conflict={:?}", r.probe_name, r.branch, r.merged, r.outcome, r.merge_conflict);
-                        match &r.outcome {
-                            ExecutorOutcome::Done { summary, turns, self_prunes, .. } => {
-                                tot_t += turns; tot_p += self_prunes;
-                                if r.merged { passed += 1; }
-                                wt_notes.push(format!("{}: {summary}", r.probe_name));
-                            }
-                            ExecutorOutcome::EscalatedToUser { turns, .. } => {
-                                tot_t += turns;
-                                if !escalated && let Some((esc, _)) = escalation_from_outcome(&r.outcome) {
-                                    let mut st = PendingCliState::load(&cur_cfg);
-                                    st.pending_escalation = Some(SavedEscalation::from_pending(esc));
-                                    let _ = st.save(&cur_cfg);
-                                }
-                                wt_notes.push(format!("{}: escalated to user", r.probe_name));
-                                escalated = true;
-                            }
-                            ExecutorOutcome::MaxTurnsReached { turns } => {
-                                tot_t += turns;
-                                wt_notes.push(format!("{}: reached max_turns={turns}", r.probe_name));
-                            }
-                        }
+                    let _ = io::stdout().flush();
+                }));
+            match spec.run_user_message(task, &[]).await {
+                Ok(out) => {
+                    if !out.assistant_text.is_empty() { println!("{}", out.assistant_text); }
+                    if let Some(esc) = out.escalations.into_iter().next() {
+                        println!("ESCALATED ({}/{}): {}", esc.probe_name, esc.request_id, esc.question);
+                        save_pending_escalation(&cur_cfg, esc);
                     }
-                    let status = if passed == probes_total { "done" } else if escalated { "escalated" } else { "partial" };
-                    let summary_txt = if wt_notes.is_empty() { format!("Parallel worktrees finished ({passed}/{probes_total} merged)") } else { wt_notes.join("\n") };
-                    (status.into(), summary_txt, tot_t, tot_p, passed)
-                })
-            } else {
-                let mut executor = build_executor(&cur_cfg, &llm, &specifier, judge, approver, &loaded, hub);
-                let conv_id = cur_cfg.conversation_id.as_deref().unwrap_or("default");
-                match executor.run(task, &mut |ev| if let ExecutorEvent::TurnStarted { turn, meter } = ev { println!("Turn {turn}: {meter}"); }).await {
-                    Ok(ExecutorOutcome::Done { summary, turns, self_prunes, .. }) => { println!("DONE in {turns} turns (self_prunes={self_prunes}): {summary}"); Ok(("done".into(), summary, turns, self_prunes, probes_total)) }
-                    Ok(out @ ExecutorOutcome::EscalatedToUser { .. }) => {
-                        let (esc, turns) = escalation_from_outcome(&out).expect("escalated");
-                        let mut st = PendingCliState::load(&cur_cfg);
-                        st.pending_escalation = Some(SavedEscalation::from_pending(esc.clone()));
-                        let _ = st.save(&cur_cfg);
-                        println!("ESCALATED ({} {}/{}) at turn {turns}: {}\nDetail: {}", esc.kind, esc.probe_name, esc.request_id, esc.question, esc.contradiction);
-                        if !auto_spec && io::stdin().is_terminal() {
-                            print!("Resolution/Verdict + reasoning (Enter to skip): "); io::stdout().flush()?;
-                            let line = tokio::task::spawn_blocking(|| -> Result<String> {
-                                let mut s = String::new();
-                                io::stdin().read_line(&mut s)?;
-                                Ok(s)
-                            }).await.context("read resolution panicked")??;
-                            if !line.trim().is_empty() { record_contradiction_resolution(None, &cur_cfg.training_jsonl_path(), &cur_cfg.project_name, conv_id, &esc.question, &esc.contradiction, line.trim(), line.trim())?; }
-                        }
-                        Ok(("escalated".into(), format!("Escalated ({} {}/{}): {}", esc.kind, esc.probe_name, esc.request_id, esc.question), turns, 0, 0))
-                    }
-                    Ok(ExecutorOutcome::MaxTurnsReached { turns }) => { println!("Stopped at max_turns={turns}"); Ok(("max_turns".into(), format!("Stopped at max_turns={turns}"), turns, 0, 0)) }
-                    Err(e) => Err(e),
+                    let outcome_label = if out.probes_total > 0 && out.probes_passed == out.probes_total { "done" } else { "completed" };
+                    counter.emit_summary(outcome_label.into(), cur_cfg.specifier_model.clone(), out.turns, out.self_prunes, out.probes_total, out.probes_passed, started, 0, started.elapsed().as_millis() as u64, &cur_cfg.conversation_dir);
+                    return Ok(());
                 }
-            }
-        };
-        let exec_ms = exec_t0.elapsed().as_millis() as u64;
-        match exec_res {
-            Ok((outcome_s, run_summary_text, turns, self_prunes, probes_passed)) => {
-                let usage = counter.snapshot();
-                let escalated = outcome_s == "escalated";
-                let tel = crate::report::RunTelemetrySnapshot {
-                    turns,
-                    wall_ms: started.elapsed().as_millis() as u64,
-                    input_tokens: usage.input_tokens,
-                    cached_tokens: usage.cached_tokens,
-                    cache_hit_pct: usage.cache_hit_pct(),
-                    output_tokens: usage.output_tokens,
-                    reasoning_tokens: usage.reasoning_tokens,
-                    cost_usd: usage.cost_usd,
-                    self_prunes: self_prunes.max(usage.self_prunes),
-                    model: cur_cfg.executor_model.clone(),
-                };
-                match crate::report::finalize_run_walkthrough(
-                    &cur_cfg, task.to_string(), run_summary_text, escalated, false, &specs_for_report, judge_for_report, tel,
-                ).await {
-                    Ok(rep) => println!("[report] {} ({}/{} probes, {} visual proofs) · {}", rep.verdict.label(), rep.probes_passed(), rep.probes.len(), rep.visual_proof_count(), rep.html_path.display()),
-                    Err(e) => eprintln!("[report] Warning: failed to generate walkthrough report: {e:#}"),
+                Err(e) => {
+                    if !auto_spec && let Some(next_s) = prompt_model_error_recovery(&cur_settings, ModelRole::Specifier, &e) { cur_cfg = cur_cfg.with_settings(&next_s); cur_settings = next_s; continue; }
+                    counter.emit_summary(format!("error: {e}"), cur_cfg.specifier_model.clone(), 0, 0, 0, 0, started, 0, 0, &cur_cfg.conversation_dir);
+                    return Err(e);
                 }
-                counter.emit_summary(outcome_s, cur_cfg.executor_model.clone(), turns, self_prunes, probes_total, probes_passed, started, spec_ms, exec_ms, &cur_cfg.conversation_dir);
-                return Ok(());
-            }
-            Err(e) => {
-                if !auto_spec && let Some(next_s) = prompt_model_error_recovery(&cur_settings, ModelRole::Executor, &e) { cur_cfg = cur_cfg.with_settings(&next_s); cur_settings = next_s; continue; }
-                counter.emit_summary(format!("error: {e}"), cur_cfg.executor_model.clone(), 0, 0, probes_total, 0, started, spec_ms, exec_ms, &cur_cfg.conversation_dir);
-                return Err(e);
             }
         }
+
+        // Explicit `--spec` mode: load supplied Probes and execute via unified `ExecutorPool`.
+        let (specs_owned, cache_bins, sandbox) = (specs_in.to_vec(), cur_cfg.cache_dir.join("probe_bins"), cur_cfg.sandbox_enabled);
+        let loaded: Vec<(PathBuf, crate::probe::ProbeSpec)> = tokio::task::spawn_blocking(move || {
+            specs_owned.into_iter().map(|p| load_rust_probe_caged(&p, &cache_bins, None, sandbox).map(|s| (p, s))).collect::<Result<Vec<_>>>()
+        }).await.context("load probes panicked")??;
+        let probes_total = loaded.len();
+        let mut pool = ExecutorPool::new(cur_cfg.clone(), cur_settings.clone(), Arc::clone(&llm), Some(approver), 4).with_shared_usage(usage_totals);
+        for (pdir, spec) in loaded { let pname = spec.name.clone(); pool.spawn_or_update(&pname, spec, pdir, task.to_string())?; }
+        let mut escalated = None;
+        while let Some(ev) = pool.recv_event().await {
+            match ev {
+                PoolEvent::ExecutorEvent { probe_name, event: ExecutorEvent::TurnStarted { turn, meter } } => { println!("[{probe_name}] Turn {turn}: {meter}"); let _ = io::stdout().flush(); }
+                PoolEvent::ExecutorFinished { probe_name, passed, merged, summary, .. } => println!("[{probe_name}] passed={passed} merged={merged}: {summary}"),
+                PoolEvent::ExecutorEscalated { escalation, .. } => {
+                    println!("ESCALATED ({}/{}): {}", escalation.probe_name, escalation.request_id, escalation.question);
+                    if escalated.is_none() { escalated = Some(escalation); }
+                }
+                PoolEvent::ExecutorFailed { probe_name, error } => eprintln!("[{probe_name}] error: {error}"),
+                _ => {}
+            }
+        }
+        if let Some(esc) = escalated {
+            save_pending_escalation(&cur_cfg, esc);
+            counter.emit_summary("escalated".into(), cur_cfg.executor_model.clone(), 0, 0, probes_total, 0, started, 0, started.elapsed().as_millis() as u64, &cur_cfg.conversation_dir);
+            return Ok(());
+        }
+        let (tot, passed) = pool.probe_counts();
+        if pool.all_passed() {
+            match pool.finalize_all(task).await? {
+                FinalizeOutcome::Verified(rep) => println!("[report] {} ({}/{} probes, {} visual proofs) · {}", rep.verdict.label(), rep.probes_passed(), rep.probes.len(), rep.visual_proof_count(), rep.html_path.display()),
+                FinalizeOutcome::Escalated(esc) => save_pending_escalation(&cur_cfg, esc),
+                FinalizeOutcome::Unresolved(detail) => eprintln!("[reconcile] unresolved: {detail}"),
+            }
+        }
+        let outcome = if passed == tot && tot > 0 { "done" } else { "partial" };
+        counter.emit_summary(outcome.into(), cur_cfg.executor_model.clone(), 0, 0, tot, passed, started, 0, started.elapsed().as_millis() as u64, &cur_cfg.conversation_dir);
+        return Ok(());
     }
 }
 
@@ -698,8 +613,7 @@ pub fn prompt_model_error_recovery(settings: &UserSettings, role: ModelRole, err
             match next.apply_profile(&picked) {
                 Ok(applied) => {
                     if let Err(se) = next.save_to(UserSettings::config_file_path()) { f.err(format!("Failed to save config: {se}")); return None; }
-                    eprintln!("  Switched to profile '{applied}'.");
-                    Some(next)
+                    eprintln!("  Switched to profile '{applied}'."); Some(next)
                 }
                 Err(e) => { f.err(e.to_string()); None }
             }
@@ -719,7 +633,7 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
         let client = SystemLogLlmClient::new(Arc::new(raw_client));
         f.heading(&format!("Provider Smoke Test · {}", cur_settings.active_profile_name()));
         let mut failed: Option<(ModelRole, anyhow::Error)> = None;
-        for (role, model) in [(ModelRole::Companion, cur_cfg.companion_model.as_str()), (ModelRole::Executor, cur_cfg.executor_model.as_str())] {
+        for (role, model) in [(ModelRole::Specifier, cur_cfg.specifier_model.as_str()), (ModelRole::Executor, cur_cfg.executor_model.as_str())] {
             let sid = format!("mochi:cli:smoke:smoke:{}", role.label().to_ascii_lowercase());
             print!("  {}◆{} {}{:<10}{} {}{:<36}{} →  ", f.accent, f.reset, f.bold, role.label(), f.reset, f.blue, model, f.reset);
             let _ = io::stdout().flush();
@@ -738,22 +652,19 @@ pub async fn run_smoke_cmd(cfg: &MochiConfig, settings: &UserSettings) -> Result
             if let Some(next_s) = prompt_model_error_recovery(&cur_settings, role, &err) { cur_settings = next_s; continue; }
             return Err(err);
         }
-        println!();
-        return Ok(());
+        println!(); return Ok(());
     }
 }
 
 pub async fn run_learn_cmd(cfg: &MochiConfig, settings: &UserSettings, focus: Option<&str>) -> Result<()> {
     let f = CliFmt::auto();
-    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.responses_url))
-        .context("No provider credentials configured. Run `mochi auth login` or `mochi setup`.")?;
+    let chain = ProviderChainClient::from_settings(settings, Some(&cfg.responses_url)).context("No provider credentials configured. Run `mochi auth login` or `mochi setup`.")?;
     let llm: Arc<dyn LlmClient> = Arc::new(
         SystemLogLlmClient::with_shared_and_log(Arc::new(chain), Arc::new(Mutex::new(TokenUsageTotals::default())), global_log())
-            .with_run_context(Instant::now(), cfg.enhancer_model.clone(), cfg.conversation_dir.clone(), cfg.project_id.clone(), cfg.conversation_id.clone()),
+            .with_run_context(Instant::now(), cfg.specifier_model.clone(), cfg.conversation_dir.clone(), cfg.project_id.clone(), cfg.conversation_id.clone()),
     );
     f.info("Running SystemEnhancer `/learn` review on active conversation...");
-    let outcome = crate::ext_maintainer::run_learn_from_conversation(cfg, llm, focus).await?;
-    f.ok(outcome);
+    f.ok(crate::ext_maintainer::run_learn_from_conversation(cfg, llm, focus).await?);
     Ok(())
 }
 
@@ -762,12 +673,10 @@ pub fn run_log_cmd(tail: usize, kind: Option<&str>, agent: Option<&str>, summary
     if summary {
         let agg = summarize_system_log_file(&path, kind, agent)?;
         if json_out { println!("{}", serde_json::to_string_pretty(&agg)?); return Ok(()); }
-        let (f, u64v, gs) = (CliFmt::auto(), |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap_or(0), &agg["guard_summary"]);
+        let (f, u64v) = (CliFmt::auto(), |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap_or(0));
         f.heading("Mochi System Log Summary"); f.kv("File", path.display()); f.kv("Events", u64v(&agg, "total_events"));
         if let Some(ms) = agg["startup_ms"].as_u64() { f.kv("Last startup", format!("{ms}ms")); }
         f.kv("LLM / Decider", format!("{} LLM calls · {} Decider calls · {} in ({:.1}% cached) · {} out · ${:.4}", u64v(&agg, "llm_calls"), u64v(&agg, "decider_calls"), u64v(&agg, "input_tokens"), agg["cache_hit_pct"].as_f64().unwrap_or(0.0), u64v(&agg, "output_tokens"), agg["cost_usd"].as_f64().unwrap_or(0.0)));
-        f.kv("ToolGuard", format!("{} checks · {} allowed · {} stage1 blocked · {} stage2 blocked", u64v(gs, "total_checks"), u64v(gs, "allowed"), u64v(gs, "stage1_blocked"), u64v(gs, "stage2_blocked")));
-        if let Some(modes) = gs["by_mode_failures"].as_object() && !modes.is_empty() { f.kv("Guard modes", modes.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")); }
         println!(); return Ok(());
     }
     let events = read_system_log_filtered(&path, kind, agent, if tail == 0 { None } else { Some(tail) })?;
@@ -784,10 +693,9 @@ pub fn run_log_cmd(tail: usize, kind: Option<&str>, agent: Option<&str>, summary
             SystemEventKind::DownloadEvent { target, status, bytes, duration_ms, .. } => format!("{target} {status} {bytes}B {duration_ms}ms"),
             SystemEventKind::ExtensionEvent { action, kind, name, ok, detail } => format!("{action} {kind}:{name} ok={ok} {detail}"),
             SystemEventKind::SandboxEvent { command, denied_paths, denied_network, decision, .. } => format!("{decision} denied_paths={denied_paths} net={denied_network} cmd={}", command.chars().take(60).collect::<String>()),
-            SystemEventKind::ToolGuard(g) => format!("tool={} stage={} {} scores={:?} {}ms {}", g.tool, g.stage, if g.passed { "ALLOW" } else { "BLOCK" }, g.scores, g.latency_ms, if g.failed_modes.is_empty() { String::new() } else { format!("failed={:?}", g.failed_modes) }),
             SystemEventKind::LlmCall(c) => format!("model={} in={} cached={}({:.0}%) out={} {}ms ${:.4}{}", c.model, c.input_tokens, c.cached_tokens, c.cache_hit_pct, c.output_tokens, c.latency_ms, c.cost_usd, c.error.as_deref().map(|e| format!(" err={e}")).unwrap_or_default()),
             SystemEventKind::DeciderCall { model, mode_count, latency_ms, scores, backend, .. } => format!("{backend} model={model} modes={mode_count} {latency_ms}ms scores={scores:?}"),
-            SystemEventKind::ToolExec { tool, ok, duration_ms, out_chars, withheld_budget, .. } => format!("{tool} ok={ok} {duration_ms}ms out={out_chars}c{}", if *withheld_budget { " [budget_withheld]" } else { "" }),
+            SystemEventKind::ToolExec { tool, ok, duration_ms, out_chars, .. } => format!("{tool} ok={ok} {duration_ms}ms out={out_chars}c"),
             SystemEventKind::RunSummary(s) => format!("outcome={} turns={} probes={}/{} llm={} decider={} cached={:.1}% cost=${:.4} wall={:.1}s", s.outcome, s.turns, s.probes_passed, s.probes_total, s.llm_calls, s.decider_calls, s.cache_hit_pct, s.cost_usd, s.wall_sec),
             other => serde_json::to_string(other).unwrap_or_default(),
         };
@@ -797,94 +705,59 @@ pub fn run_log_cmd(tail: usize, kind: Option<&str>, agent: Option<&str>, summary
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_stats_cmd(
-    data_dir: &Path, workspace: &Path, project_only: bool, range: &str,
-    json_out: bool, card: bool, export: Option<&Path>, open_after: bool,
-) -> Result<()> {
+pub fn run_stats_cmd(data_dir: &Path, workspace: &Path, project_only: bool, range: &str, json_out: bool, card: bool, export: Option<&Path>, open_after: bool) -> Result<()> {
     use crate::usage_card::{export_share_card, render_cli_dashboard, render_share_card_text};
     use crate::usage_stats::{UsageFilter, UsageRange, load_usage_report};
     let parsed_range = UsageRange::parse(range)?;
     let (project_id, scope_label) = if project_only {
-        let store = crate::session::SessionStore::new(data_dir.to_path_buf());
-        let canon_ws = crate::session::canonicalize_abs(workspace);
+        let (store, canon_ws) = (crate::session::SessionStore::new(data_dir.to_path_buf()), crate::session::canonicalize_abs(workspace));
         match store.list_projects()?.into_iter().find(|p| crate::session::canonicalize_abs(&p.root_path) == canon_ws) {
             Some(p) => (Some(p.id), Some(p.name)),
-            None => {
-                let name = canon_ws.file_name().and_then(|n| n.to_str()).unwrap_or("workspace").to_string();
-                (Some(format!("__missing__:{}", canon_ws.display())), Some(name))
-            }
+            None => (Some(format!("__missing__:{}", canon_ws.display())), Some(canon_ws.file_name().and_then(|n| n.to_str()).unwrap_or("workspace").to_string())),
         }
-    } else {
-        (None, None)
-    };
-    let report = load_usage_report(data_dir, UsageFilter { range: parsed_range, project_id, scope_label, today: None })?;
-    let f = CliFmt::auto();
-    let mut exported_path: Option<PathBuf> = None;
-    if let Some(dest) = export {
+    } else { (None, None) };
+    let (report, f) = (load_usage_report(data_dir, UsageFilter { range: parsed_range, project_id, scope_label, today: None })?, CliFmt::auto());
+    let exported_path = if let Some(dest) = export {
         let saved = export_share_card(&report, dest)?;
         if !json_out { f.ok(format!("Exported usage share card to {}", saved.display())); }
-        exported_path = Some(saved);
+        Some(saved)
     } else if open_after {
         let dest = data_dir.join("exports").join(format!("mochi-usage-{}.svg", report.range.short_label().to_ascii_lowercase()));
         let saved = export_share_card(&report, &dest)?;
         if !json_out { f.ok(format!("Saved shareable SVG card to {}", saved.display())); }
-        exported_path = Some(saved);
-    }
-    if open_after && let Some(ref p) = exported_path {
-        open::that(p).with_context(|| format!("open {}", p.display()))?;
-    }
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if card {
-        print!("{}", render_share_card_text(&report));
-    } else if export.is_none() || open_after {
-        print!("{}", render_cli_dashboard(&report, cli_color_enabled()));
-    }
+        Some(saved)
+    } else { None };
+    if open_after && let Some(ref p) = exported_path { open::that(p).with_context(|| format!("open {}", p.display()))?; }
+    if json_out { println!("{}", serde_json::to_string_pretty(&report)?); }
+    else if card { print!("{}", render_share_card_text(&report)); }
+    else if export.is_none() || open_after { print!("{}", render_cli_dashboard(&report, cli_color_enabled())); }
     Ok(())
 }
 
-pub async fn run_report_cmd(
-    cfg: &MochiConfig, run_id: Option<&str>, list: bool, open_after: bool,
-    verify: bool, export: Option<&Path>, json_out: bool,
-) -> Result<()> {
-    use crate::report::{
-        export_walkthrough, list_walkthroughs, load_latest_walkthrough, load_walkthrough,
-        render_walkthrough_terminal, verify_walkthrough_live,
-    };
+pub async fn run_report_cmd(cfg: &MochiConfig, run_id: Option<&str>, list: bool, open_after: bool, verify: bool, export: Option<&Path>, json_out: bool) -> Result<()> {
+    use crate::report::{export_walkthrough, list_walkthroughs, load_latest_walkthrough, load_walkthrough, render_walkthrough_terminal, verify_walkthrough_live};
     let f = CliFmt::auto();
     if list {
         let entries = list_walkthroughs(&cfg.conversation_dir)?;
         if json_out { println!("{}", serde_json::to_string_pretty(&entries)?); return Ok(()); }
-        if entries.is_empty() {
-            f.info(format!("No walkthrough reports yet for conversation '{}'.", cfg.conversation_title));
-            return Ok(());
-        }
+        if entries.is_empty() { f.info(format!("No walkthrough reports yet for conversation '{}'.", cfg.conversation_title)); return Ok(()); }
         f.heading(&format!("Walkthrough Reports · {}", cfg.conversation_title));
-        for e in &entries {
-            println!("  {:<26} [{:<13}]  probes {}/{} · {} proof(s)  {}", e.run_id, e.verdict.label(), e.probes_passed, e.probes_total, e.visual_proofs, e.goal_preview);
-        }
-        println!();
-        return Ok(());
+        for e in &entries { println!("  {:<26} [{:<13}]  probes {}/{} · {} proof(s)  {}", e.run_id, e.verdict.label(), e.probes_passed, e.probes_total, e.visual_proofs, e.goal_preview); }
+        println!(); return Ok(());
     }
     let report = match run_id {
         Some(id) => load_walkthrough(&cfg.conversation_dir, id)?,
         None => match load_latest_walkthrough(&cfg.conversation_dir)? {
             Some(r) => r,
-            None => {
-                if json_out { println!("null"); } else { f.info(format!("No walkthrough report yet for conversation '{}'. Run a task first.", cfg.conversation_title)); }
-                return Ok(());
-            }
+            None => { if json_out { println!("null"); } else { f.info(format!("No walkthrough report yet for conversation '{}'. Run a task first.", cfg.conversation_title)); } return Ok(()); }
         },
     };
     let mut exported_html: Option<PathBuf> = None;
     if let Some(dest) = export {
         let saved = export_walkthrough(&report, dest)?;
         if !json_out { f.ok(format!("Exported walkthrough report to {}", saved.display())); }
-        if saved.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html")) {
-            exported_html = Some(saved);
-        } else if saved.is_dir() && saved.join("walkthrough.html").is_file() {
-            exported_html = Some(saved.join("walkthrough.html"));
-        }
+        if saved.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html")) { exported_html = Some(saved); }
+        else if saved.is_dir() && saved.join("walkthrough.html").is_file() { exported_html = Some(saved.join("walkthrough.html")); }
     }
     if open_after {
         let target = exported_html.as_ref().unwrap_or(&report.html_path);
@@ -892,16 +765,9 @@ pub async fn run_report_cmd(
     }
     if verify {
         let live = verify_walkthrough_live(&report, &cfg.probes_dir(), &cfg.cache_dir, cfg.sandbox_enabled).await?;
-        if json_out {
-            println!("{}", serde_json::to_string_pretty(&live)?);
-        } else {
-            let status = if live.matches_report && live.all_passed_now {
-                f.pill("MATCHES REPORT", (166, 227, 161))
-            } else {
-                f.pill("DRIFTED", (243, 139, 168))
-            };
-            f.heading(&format!("Live Report Verification · {}", report.run_id));
-            f.kv("Status", status);
+        if json_out { println!("{}", serde_json::to_string_pretty(&live)?); } else {
+            let status = if live.matches_report && live.all_passed_now { f.pill("MATCHES REPORT", (166, 227, 161)) } else { f.pill("DRIFTED", (243, 139, 168)) };
+            f.heading(&format!("Live Report Verification · {}", report.run_id)); f.kv("Status", status);
             for p in &live.probes {
                 let tag = if p.missing { "MISSING" } else if p.live_passed { "PASS" } else { "FAIL" };
                 let hash_note = if p.source_hash_matched { "hash=ok" } else { "hash=DRIFTED" };
@@ -909,15 +775,10 @@ pub async fn run_report_cmd(
             }
             println!();
         }
-        if !live.matches_report || !live.all_passed_now {
-            anyhow::bail!("live verification drifted from recorded report '{}'", report.run_id);
-        }
+        if !live.matches_report || !live.all_passed_now { anyhow::bail!("live verification drifted from recorded report '{}'", report.run_id); }
         return Ok(());
     }
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if export.is_none() || open_after {
-        print!("{}", render_walkthrough_terminal(&report, cli_color_enabled()));
-    }
+    if json_out { println!("{}", serde_json::to_string_pretty(&report)?); }
+    else if export.is_none() || open_after { print!("{}", render_walkthrough_terminal(&report, cli_color_enabled())); }
     Ok(())
 }

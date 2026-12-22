@@ -141,7 +141,7 @@ fn backfill_multi_day_multi_project_multi_model_and_scoping() {
             utc_ms(2026, 6, 10, 10, 1, 0),
             Some(&proj_a.id),
             Some(&conv_heavy_tokens.id),
-            "Companion",
+            "Specifier",
             "gpt-5.4",
             10_000,
             5_000,
@@ -174,7 +174,7 @@ fn backfill_multi_day_multi_project_multi_model_and_scoping() {
             utc_ms(2026, 6, 11, 14, 31, 0),
             Some(&proj_a.id),
             Some(&conv_many_turns.id),
-            "SPECIFIER-probe-0",
+            "HARDENER-probe-0",
             "gpt-5.4",
             2_000,
             1_000,
@@ -190,7 +190,7 @@ fn backfill_multi_day_multi_project_multi_model_and_scoping() {
             utc_ms(2026, 6, 12, 16, 2, 0),
             Some(&proj_b.id),
             Some(&conv_b.id),
-            "research",
+            "web_research",
             "gemini-2.5-pro",
             20_000,
             10_000,
@@ -287,7 +287,7 @@ fn backfill_multi_day_multi_project_multi_model_and_scoping() {
 
     // Role normalization check
     let role_names: Vec<&str> = global.by_role.iter().map(|r| r.role.as_str()).collect();
-    assert_eq!(role_names, vec!["research", "companion", "executor", "specifier"]);
+    assert_eq!(role_names, vec!["research", "specifier", "executor", "hardener"]);
 
     // Project A scoped report excludes Project B completely
     let rep_a = store
@@ -341,7 +341,7 @@ fn incremental_sync_never_double_counts_and_handles_partial_trailing_line() {
         utc_ms(2026, 6, 10, 12, 0, 0),
         Some("proj-1"),
         Some("conv-1"),
-        "companion",
+        "specifier",
         "gpt-5.4",
         1_000,
         200,
@@ -394,7 +394,7 @@ fn incremental_sync_never_double_counts_and_handles_partial_trailing_line() {
         utc_ms(2026, 6, 10, 12, 6, 0),
         Some("proj-1"),
         Some("conv-1"),
-        "companion",
+        "Enhancer-1",
         "gpt-5.4",
         500,
         0,
@@ -429,6 +429,8 @@ fn incremental_sync_never_double_counts_and_handles_partial_trailing_line() {
     assert_eq!(rep.output_tokens, 800);
     assert_eq!(rep.total_tokens, 4_300);
     assert!((rep.cost_usd - 0.35).abs() < 1e-6);
+    let role_names: Vec<&str> = rep.by_role.iter().map(|r| r.role.as_str()).collect();
+    assert_eq!(role_names, vec!["executor", "specifier", "enhancer"]);
 }
 
 #[test]
@@ -445,7 +447,7 @@ fn log_rotation_and_truncation_reset_stale_rollups() {
                 utc_ms(2026, 6, 10, 10, i as i8, 0),
                 Some("proj-old"),
                 Some("conv-old"),
-                "companion",
+                "specifier",
                 "old-model",
                 5_000,
                 1_000,
@@ -569,7 +571,7 @@ fn bounded_line_cap_and_corrupt_lines_resilience() {
         utc_ms(2026, 6, 10, 10, 0, 0),
         Some("proj-res"),
         Some("conv-res"),
-        "companion",
+        "specifier",
         "gpt-5.4",
         1_000,
         500,
@@ -660,7 +662,7 @@ fn streak_edge_cases_and_timezone_rollover_boundary() {
                 utc_ms(y, m, d, 12, 0, 0),
                 Some("proj-s"),
                 None,
-                "companion",
+                "specifier",
                 "gpt-5.4",
                 500,
                 0,
@@ -724,7 +726,7 @@ fn streak_edge_cases_and_timezone_rollover_boundary() {
         ts_boundary,
         Some("tz-proj"),
         None,
-        "companion",
+        "specifier",
         "gpt-5.4",
         1_000,
         0,
@@ -797,7 +799,7 @@ fn heatmap_alignment_future_flags_and_quartile_levels() {
                 utc_ms(2026, 6, day, 12, 0, 0),
                 Some("proj-hm"),
                 None,
-                "companion",
+                "specifier",
                 "gpt-5.4",
                 tok,
                 0,
@@ -1016,7 +1018,7 @@ fn range_filtering_and_deferred_title_refresh() {
                 utc_ms(2026, 5, 3, 12, 0, 0),
                 Some(&proj.id),
                 Some(&conv_old.id),
-                "companion",
+                "specifier",
                 "claude-opus-4",
                 50_000,
                 10_000,
@@ -1126,8 +1128,8 @@ fn failed_zero_token_calls_ignored_session_scope_fallback_and_tui_stats_modal() 
         conversation_id: Some("conv-err".into()),
         kind: SystemEventKind::LlmCall(LlmCallTrace {
             call_seq: 1,
-            session: "companion".into(),
-            session_id: "mochi:proj-a:conv-err:companion:1".into(),
+            session: "specifier".into(),
+            session_id: "mochi:proj-a:conv-err:specifier:1".into(),
             model: "gpt-5.4".into(),
             latency_ms: 150,
             input_items: 2,

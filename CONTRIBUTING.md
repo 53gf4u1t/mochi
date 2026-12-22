@@ -10,21 +10,20 @@ Mochi uses a flat, modular layout under `src/` grouped by subsystem:
 mochi/
 ├── src/
 │   ├── main.rs, cli.rs, cli_stateful.rs     # Entry point, sync CLI fast path & stateful workflows
-│   ├── companion.rs, research.rs            # Companion alignment loop & persistent ProjectFactAgent
-│   ├── probe_hub.rs, probe_workers.rs,      # Per-Probe Specifiers, concurrent Exploiter hardening
-│   │   exploit_sandbox.rs                   #   & isolated exploit sandboxes
+│   ├── specifier.rs, hardener.rs,           # Unified Specifier, conversational Hardener & live
+│   │   executor.rs, executor_pool.rs        #   parallel worktree ExecutorPool with steering
 │   ├── probe.rs, rust_probe.rs,             # Rust 2024 Probe/Adapter compilation, shared crate pool,
 │   │   probe_crates.rs, probe_runner.rs     #   stdio NDJSON runner & blake3 verification cache
-│   ├── executor.rs, fast_path.rs,           # Worktree Executors, Fast Path, Merger, Circuit Breaker
-│   │   worktree.rs, worktree_merge.rs, circuit.rs
+│   ├── worktree.rs, worktree_merge.rs,      # Git worktree isolation, clean incremental merges &
+│   │   agent_runtime.rs, report.rs          #   shared Freehand runtime, PlanGate & $0 Walkthroughs
 │   ├── agent_bridge.rs, sandbox.rs,         # Authenticated loopback bridge, procage OS sandboxing,
 │   │   sandbox_procage.rs, shell.rs         #   and capability-scoped command execution
 │   ├── ext_*.rs, skills.rs, mcp_*.rs,       # Git-versioned Extensions (Skills, MCP, Plugins) &
 │   │   plugins.rs                           #   SystemEnhancer self-evolution
 │   ├── web_research.rs, web_search.rs,      # Async WebResearchAgent, TinyFish, Firecrawl, Exa,
 │   │   web_fetch.rs, tinyfish.rs, exa.rs    #   FreeLLMApi, RustXNG & SSRF-guarded Readability fetcher
-│   ├── scheduler.rs, freehand.rs,           # Native schedule timers/crons, mark_prunable GC,
-│   │   transcript.rs, archive.rs, fuzzy.rs  #   append-only transcripts & unified fuzzy ranking
+│   ├── scheduler.rs, transcript.rs,         # Native schedule timers/crons, mark_prunable GC,
+│   │   archive.rs, fuzzy.rs, usage_*.rs     #   append-only transcripts, fuzzy ranking & usage stats
 │   ├── clone.rs, clone_data.rs, rag.rs,     # User Clone Judge, QLoRA dataset/trainer, hybrid
 │   │   rag_index.rs, ragd.rs, vl_embedder.rs#   USearch + FTS5 RAG & shared ragd daemon
 │   ├── llm.rs, auth.rs, config.rs,          # Multi-provider LLM client (OpenCode/OpenRouter/FreeLLMApi),

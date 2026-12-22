@@ -1,6 +1,6 @@
 use crate::{config::MochiConfig, session::SessionStore};
 use async_trait::async_trait;
-use std::{fs, io::{self, BufRead, Write}, path::{Component, Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}}};
+use std::{fs, io::{self, BufRead, IsTerminal, Write}, path::{Component, Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}}};
 
 pub use crate::sandbox_procage::{
     AdapterChild, CagedRunOutput, detect_sandbox_backend, run_caged_command_with_net,
@@ -48,15 +48,11 @@ impl PermissionApprover for TerminalApprover {
         if let Some(store) = &self.store && let Some(pid) = &self.project_id {
             match dec {
                 PermissionDecision::AllowForProject => for p in &req.outside_paths {
-                    if let Err(e) = store.add_project_allowed_path(pid, p.clone()) {
-                        eprintln!("[Sandbox] Warning: failed to persist project allowed path {}: {e:#}", p.display());
-                    }
+                    if let Err(e) = store.add_project_allowed_path(pid, p.clone()) { eprintln!("[Sandbox] Warning: failed to persist project allowed path {}: {e:#}", p.display()); }
                 },
                 PermissionDecision::AllowForConversation => if let Some(cid) = &self.conversation_id {
                     for p in &req.outside_paths {
-                        if let Err(e) = store.add_conversation_allowed_path(pid, cid, p.clone()) {
-                            eprintln!("[Sandbox] Warning: failed to persist conversation allowed path {}: {e:#}", p.display());
-                        }
+                        if let Err(e) = store.add_conversation_allowed_path(pid, cid, p.clone()) { eprintln!("[Sandbox] Warning: failed to persist conversation allowed path {}: {e:#}", p.display()); }
                     }
                 },
                 _ => {}
@@ -64,6 +60,12 @@ impl PermissionApprover for TerminalApprover {
         }
         dec
     }
+}
+
+pub fn terminal_or_deny_approver(cfg: &MochiConfig, interactive: bool) -> Arc<dyn PermissionApprover> {
+    if interactive && io::stdin().is_terminal() {
+        Arc::new(TerminalApprover { store: SessionStore::from_project_data_dir(&cfg.project_data_dir), project_id: cfg.project_id.clone(), conversation_id: cfg.conversation_id.clone() })
+    } else { Arc::new(DenyAllApprover) }
 }
 
 #[derive(Debug, Clone)]
@@ -107,26 +109,14 @@ impl SandboxPolicy {
         for p in paths { let c = canonicalize_best_effort(&p); if !self.readonly_paths.contains(&c) { self.readonly_paths.push(c); } }
         self
     }
-    pub fn with_hidden_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        for p in paths { let c = canonicalize_best_effort(&p); if !self.hidden_paths.contains(&c) { self.hidden_paths.push(c); } }
-        self
-    }
     /// Grants read-only visibility on `probes/<slug>/probe.rs` + `public/` while hiding every `probes/<slug>/private/`.
-    pub fn with_probes_public_only(mut self, probes_dir: PathBuf) -> Self {
-        self.probes_public_only_dir = Some(canonicalize_best_effort(&probes_dir));
-        self
-    }
+    pub fn with_probes_public_only(mut self, probes_dir: PathBuf) -> Self { self.probes_public_only_dir = Some(canonicalize_best_effort(&probes_dir)); self }
     /// Marks a Probe folder (or probes root) as strictly read-only even under `--no-sandbox` (never skipping `target/`).
     pub fn with_protected_probe_dir(mut self, dir: PathBuf) -> Self {
-        let c = canonicalize_best_effort(&dir);
-        if !self.protected_probe_dirs.contains(&c) { self.protected_probe_dirs.push(c); }
-        self
+        let c = canonicalize_best_effort(&dir); if !self.protected_probe_dirs.contains(&c) { self.protected_probe_dirs.push(c); } self
     }
     /// Marks an original repository root read-only while running inside an isolated worktree under `--no-sandbox`.
-    pub fn with_protected_repo_root(mut self, root: PathBuf) -> Self {
-        self.protected_repo_root = Some(canonicalize_best_effort(&root));
-        self
-    }
+    pub fn with_protected_repo_root(mut self, root: PathBuf) -> Self { self.protected_repo_root = Some(canonicalize_best_effort(&root)); self }
     pub fn with_extensions_from_config(mut self, cfg: &MochiConfig, writable: bool) -> Self {
         let ext_dir = crate::ext_store::ensure_extensions_repo(&cfg.resolved_data_dir()).unwrap_or_else(|_| cfg.extensions_dir());
         let eph_dir = cfg.ephemeral_extensions_dir(); let _ = fs::create_dir_all(&eph_dir);
@@ -141,12 +131,7 @@ impl SandboxPolicy {
     pub fn set_allow_network(&self, allowed: bool) { self.allow_network.store(allowed, Ordering::Release); }
     pub fn is_network_allowed(&self) -> bool { self.allow_network.load(Ordering::Acquire) }
     pub fn persist_project_allow_network(&self, allow: bool) -> anyhow::Result<bool> {
-        let (Some(pid), Some(store)) = (
-            self.project_id.as_deref(),
-            SessionStore::from_project_data_dir(&self.project_data_dir),
-        ) else {
-            return Ok(false);
-        };
+        let (Some(pid), Some(store)) = (self.project_id.as_deref(), SessionStore::from_project_data_dir(&self.project_data_dir)) else { return Ok(false); };
         store.set_project_allow_network(pid, allow)?;
         Ok(true)
     }

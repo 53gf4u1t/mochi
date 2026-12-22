@@ -20,29 +20,22 @@ const MAX_ACTIVE_SCHEDULES: usize = 32;
 
 pub fn is_schedule_tool(name: &str) -> bool { name == "schedule" }
 
-pub fn schedule_tool_def(allow_daemon: bool) -> ToolDefinition {
-    let mut props = json!({
-        "action": { "type": "string", "enum": ["set", "list", "cancel"], "description": "set|list|cancel." },
-        "duration_sec": { "type": ["integer", "null"], "minimum": 1, "maximum": 31536000, "description": "Delay sec or null." },
-        "cron": { "type": ["string", "null"], "description": "5-field UTC cron or null." },
-        "prompt": { "type": ["string", "null"], "description": "Wakeup prompt (for set) or null." },
-        "timer_condition": { "type": ["string", "null"], "description": "Early cancel: never|any|web_research|probe_hub|user, or null." },
-        "schedule_id": { "type": ["string", "null"], "description": "Cancel ID or null." }
-    });
-    let mut req: Vec<&str> = vec!["action", "duration_sec", "cron", "prompt", "timer_condition", "schedule_id"];
-    if allow_daemon && let Some(obj) = props.as_object_mut() {
-        obj.insert("wake_at".into(), json!({ "type": ["string", "null"], "description": "RFC3339 UTC time or null." }));
-        obj.insert("max_iterations".into(), json!({ "type": ["integer", "null"], "minimum": 1, "description": "Max cron runs or null." }));
-        obj.insert("exact_timing".into(), json!({ "type": ["boolean", "null"], "description": "Exact cron time (null=jitter)." }));
-        obj.insert("is_daemon".into(), json!({ "type": ["boolean", "null"], "description": "Persist across tasks or null." }));
-        req.extend(["wake_at", "max_iterations", "exact_timing", "is_daemon"]);
-    }
-    let desc = if allow_daemon {
-        "Schedule async timer (`duration_sec`), `wake_at`, or UTC `cron` (set `is_daemon: true` only for standing jobs), or `list`/`cancel`. Never use `bash` `sleep`."
-    } else {
-        "Schedule session-scoped async timer (`duration_sec`) or UTC `cron`, or `list`/`cancel`. Never use `bash` `sleep`."
-    };
-    ToolDefinition::function("schedule", desc, json!({ "type": "object", "properties": props, "required": req, "additionalProperties": false }))
+pub fn schedule_tool_def() -> ToolDefinition {
+    ToolDefinition::function(
+        "schedule",
+        "Async timer (duration_sec|wake_at|5-field UTC cron) or list/cancel. timer_condition: never|any|web_research|executor|user. No bash sleep.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["set", "list", "cancel"]},
+                "duration_sec": {"type": "integer"}, "cron": {"type": "string"}, "wake_at": {"type": "string"},
+                "prompt": {"type": "string"}, "timer_condition": {"type": "string"},
+                "max_iterations": {"type": "integer"}, "exact_timing": {"type": "boolean"},
+                "is_daemon": {"type": "boolean"}, "schedule_id": {"type": "string"}
+            },
+            "required": ["action"]
+        }),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,30 +48,17 @@ pub enum ScheduleTrigger {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleEntry {
-    pub id: String,
-    pub owner_role: String,
-    #[serde(default)] pub conversation_id: Option<String>,
-    #[serde(default)] pub workspace_dir: Option<String>,
-    pub trigger: ScheduleTrigger,
-    pub prompt: String,
+    pub id: String, pub owner_role: String,
+    #[serde(default)] pub conversation_id: Option<String>, #[serde(default)] pub workspace_dir: Option<String>,
+    pub trigger: ScheduleTrigger, pub prompt: String,
     #[serde(default = "default_timer_condition")] pub timer_condition: String,
     #[serde(default)] pub is_daemon: bool,
-    pub created_at_ms: i64,
-    pub next_fire_ms: i64,
-    #[serde(default)] pub iterations_fired: usize,
+    pub created_at_ms: i64, pub next_fire_ms: i64, #[serde(default)] pub iterations_fired: usize,
 }
-
 fn default_timer_condition() -> String { "never".into() }
 
 #[derive(Debug, Clone)]
-pub struct ScheduleNotification {
-    pub schedule_id: String,
-    pub prompt: String,
-    pub iteration: usize,
-    pub is_daemon: bool,
-    pub remaining: Option<usize>,
-}
-
+pub struct ScheduleNotification { pub schedule_id: String, pub prompt: String, pub iteration: usize, pub is_daemon: bool, pub remaining: Option<usize> }
 impl ScheduleNotification {
     pub fn format_message(&self) -> String {
         let iter_tag = match self.remaining {
@@ -91,15 +71,7 @@ impl ScheduleNotification {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CronExpr {
-    minutes: Vec<u8>,
-    hours: Vec<u8>,
-    doms: Vec<u8>,
-    months: Vec<u8>,
-    dows: Vec<u8>,
-    dom_any: bool,
-    dow_any: bool,
-}
+pub struct CronExpr { minutes: Vec<u8>, hours: Vec<u8>, doms: Vec<u8>, months: Vec<u8>, dows: Vec<u8>, dom_any: bool, dow_any: bool }
 
 impl CronExpr {
     pub fn parse(raw: &str) -> Result<Self> {
@@ -298,21 +270,15 @@ impl ScheduleStore {
 struct LiveSlot { entry: ScheduleEntry, handle: JoinHandle<()>, active: Arc<AtomicBool> }
 
 pub struct ScheduleManager {
-    store: ScheduleStore,
-    owner_role: String,
-    conversation_id: Option<String>,
-    workspace_dir: Option<String>,
-    allow_daemon: bool,
-    next_id: AtomicUsize,
-    slots: HashMap<String, LiveSlot>,
-    tx: mpsc::UnboundedSender<ScheduleNotification>,
-    rx: mpsc::UnboundedReceiver<ScheduleNotification>,
+    store: ScheduleStore, owner_role: String, conversation_id: Option<String>, workspace_dir: Option<String>,
+    next_id: AtomicUsize, slots: HashMap<String, LiveSlot>,
+    tx: mpsc::UnboundedSender<ScheduleNotification>, rx: mpsc::UnboundedReceiver<ScheduleNotification>,
 }
 
 impl ScheduleManager {
-    pub fn new(data_dir: PathBuf, owner_role: impl Into<String>, conversation_id: Option<String>, workspace_dir: Option<String>, allow_daemon: bool) -> Self {
+    pub fn new(data_dir: PathBuf, owner_role: impl Into<String>, conversation_id: Option<String>, workspace_dir: Option<String>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { store: ScheduleStore::new(data_dir), owner_role: owner_role.into(), conversation_id, workspace_dir, allow_daemon, next_id: AtomicUsize::new(1), slots: HashMap::new(), tx, rx }
+        Self { store: ScheduleStore::new(data_dir), owner_role: owner_role.into(), conversation_id, workspace_dir, next_id: AtomicUsize::new(1), slots: HashMap::new(), tx, rx }
     }
 
     pub fn active_count(&self) -> usize { self.slots.values().filter(|s| s.active.load(Ordering::Relaxed)).count() }
@@ -368,7 +334,7 @@ impl ScheduleManager {
 
     fn format_list(&self) -> String {
         let mut lines: Vec<String> = self.slots.values().filter(|s| s.active.load(Ordering::Relaxed)).map(|s| format_entry_line(&s.entry)).collect();
-        if self.allow_daemon && let Ok(persisted) = self.store.list_all() {
+        if let Ok(persisted) = self.store.list_all() {
             lines.extend(persisted.iter().filter(|e| !self.slots.contains_key(&e.id)).map(format_entry_line));
         }
         lines.sort();
@@ -378,7 +344,7 @@ impl ScheduleManager {
     fn cancel_by_id(&mut self, id: &str) -> String {
         let mut removed = false;
         if let Some(slot) = self.slots.remove(id) { slot.active.store(false, Ordering::Relaxed); slot.handle.abort(); removed = true; }
-        if self.allow_daemon && self.store.remove(id).unwrap_or(false) { removed = true; }
+        if self.store.remove(id).unwrap_or(false) { removed = true; }
         if removed { format!("ok (cancelled {id})") } else { format!("schedule not found: {id}") }
     }
 
@@ -391,7 +357,6 @@ impl ScheduleManager {
         let prompt = trim_opt("prompt").ok_or_else(|| anyhow!("non-empty `prompt` is required"))?;
         if prompt.chars().count() > MAX_PROMPT_CHARS { bail!("`prompt` exceeds {MAX_PROMPT_CHARS} chars"); }
         let is_daemon = v.get("is_daemon").and_then(Value::as_bool).unwrap_or(false);
-        if is_daemon && !self.allow_daemon { bail!("`is_daemon: true` is restricted to Companion; omit or set false"); }
         if is_daemon && duration_sec.is_some() { bail!("`is_daemon: true` is only supported for `cron` or `wake_at` schedules"); }
         let timer_condition = trim_opt("timer_condition").unwrap_or("never").to_string();
         let max_iterations = v.get("max_iterations").and_then(Value::as_u64).map(|n| n as usize);

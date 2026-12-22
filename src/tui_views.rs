@@ -1,3 +1,4 @@
+use crate::agent_runtime::StepStatus;
 use crate::banner::ASCII_LINES;
 use crate::ledger::RequirementStatus;
 use crate::theme::Theme;
@@ -9,7 +10,7 @@ use crate::tui_dock::{ChatDock, PermissionCard};
 use crate::tui_modals::ModalsLayer;
 use crate::tui_progress_rail::ProgressRail;
 use crate::tui_state::{
-    ActiveView, AppState, ChatFocus, CompanionPhase, PipelinePhase, SettingsFocus,
+    ActiveView, AppState, ChatFocus, PipelinePhase, SettingsFocus, SpecifierPhase,
 };
 use crate::tui_toast::{ToastHost, ToastItem};
 use crate::tui_views_extra::{CloneView, SettingsView};
@@ -23,9 +24,9 @@ fn req_status_col(status: RequirementStatus, stage: Option<&str>, t: &Theme) -> 
     match status {
         RequirementStatus::Pass => t.green,
         RequirementStatus::Fail => t.red,
-        RequirementStatus::Appeal | RequirementStatus::Escalated => t.peach,
+        RequirementStatus::Escalated => t.peach,
         RequirementStatus::Pending => match stage {
-            Some("COMPILED") => t.blue, Some("HARDENING") => t.accent, _ => t.yellow,
+            Some("RUNNING") => t.teal, Some("BLOCKED") => t.peach, Some("HARDENING") => t.accent, _ => t.yellow,
         },
     }
 }
@@ -96,7 +97,7 @@ impl MochiUi {
         let streaming_card = left_card(app, t.teal, Some(t.mantle), 2, 1).gap(1).shrink(0.0).visible(false).child(&streaming_hdr).child(&streaming_md);
 
         let (workspace_rail, progress_rail) = (WorkspaceTreeRail::new(app, t), ProgressRail::new(app, t));
-        let (zoom_left, zoom_back_btn) = (Text::new(app, "").shrink(0.0), pill_text(app, t, "← Companion (esc)", t.subtext1, t.surface0, t.mantle));
+        let (zoom_left, zoom_back_btn) = (Text::new(app, "").shrink(0.0), pill_text(app, t, "← Specifier (esc)", t.subtext1, t.surface0, t.mantle));
         let zoom_bar = left_card(app, t.lavender, Some(t.mantle), 2, 1).row().justify(Justify::SpaceBetween)
             .align_items(Align::Center).gap(2).margin_edge(Edge::Bottom, 1).shrink(0.0).visible(false).child(&zoom_left).child(&zoom_back_btn);
 
@@ -107,7 +108,7 @@ impl MochiUi {
 
         let probe_kpis = [
             KpiCard::new(app, "Probes Passed", t), KpiCard::new(app, "Pipeline Stage", t),
-            KpiCard::new(app, "Circuit Breaker", t), KpiCard::new(app, "Resource Meter", t),
+            KpiCard::new(app, "Active Executors", t), KpiCard::new(app, "Resource Meter", t),
         ];
         let probe_kpi_row = View::new(app).row().gap(2).child(&probe_kpis[0].card).child(&probe_kpis[1].card).child(&probe_kpis[2].card).child(&probe_kpis[3].card);
         let probe_table_title = Text::new(app, "LivingLedger & Compiled Rust Probes").fg(t.text).bold().shrink(0.0);
@@ -220,17 +221,18 @@ impl MochiUi {
             .justify(if show_left || show_right { Justify::Start } else { Justify::Center });
 
         if show_left {
-            let spec_active = matches!(s.pipeline_phase, PipelinePhase::PlanningProbes | PipelinePhase::HardeningProbes { .. });
-            let exec_active = matches!(s.pipeline_phase, PipelinePhase::FastPathExecuting { .. } | PipelinePhase::FastPathReviewing { .. } | PipelinePhase::ExecutingWorktrees { .. });
+            let hardener_active = matches!(s.specifier_phase, SpecifierPhase::Hardening);
+            let exec_active = s.active_executors > 0 || matches!(s.pipeline_phase, PipelinePhase::ExecutingWorktrees { .. });
             self.workspace_rail.sync(
-                &s.workspace_tree, s.conv_id.as_deref(), &s.active_thread, spec_active, exec_active,
-                s.companion_phase != CompanionPhase::Idle, s.spinner_tick,
+                &s.workspace_tree, s.conv_id.as_deref(), &s.active_thread, hardener_active, exec_active,
+                s.specifier_phase.is_active(), s.spinner_tick,
                 s.chat_focus == ChatFocus::WorkspaceTree && !s.has_blocking_modal(), t,
             );
         }
         if show_right {
             self.progress_rail.sync(
-                &s.ledger, &s.probe_stages, &s.pipeline_phase, s.phase_started_at.map(|st| st.elapsed().as_secs()),
+                &s.ledger, &s.probe_stages, &s.step_checklists, &s.pipeline_phase,
+                s.phase_started_at.map(|st| st.elapsed().as_secs()),
                 s.spinner_tick, s.progress_cursor, s.chat_focus == ChatFocus::ProgressRail && !s.has_blocking_modal(), t,
             );
         }
@@ -243,7 +245,7 @@ impl MochiUi {
             let mut zl = t.pill_spans(s.active_thread.label(), t.crust, badge_col, t.mantle);
             zl.push(format!("  {} › {}", s.project_label, s.conv_label).fg(t.subtext0));
             self.zoom_left.set_text(zl);
-            self.zoom_back_btn.set_text(t.pill_spans("← Companion (esc)", t.subtext1, t.surface0, t.mantle));
+            self.zoom_back_btn.set_text(t.pill_spans("← Specifier (esc)", t.subtext1, t.surface0, t.mantle));
 
             if !self.rendered_zoom_mode.get() || self.rendered_zoom_epoch.get() != s.zoomed_epoch {
                 self.chat_scroll.clear();
@@ -298,8 +300,8 @@ impl MochiUi {
         let draft_lines = s.input.split('\n').count().clamp(1, 6) as u32;
         let comp_bg = if comp_focused { t.surface0 } else { t.mantle };
         let placeholder: String = if s.active_question_expanded() { "Press Esc to minimize question & message Mochi…".into() }
-            else if zoomed && !s.active_thread.is_direct_steerable() { format!("Read-only {} thread — press Esc to return to Companion…", s.active_thread.label()) }
-            else if zoomed { format!("Send direct message to {}…  (esc back to Companion)", s.active_thread.label()) }
+            else if zoomed && !s.active_thread.is_direct_steerable() { format!("Read-only {} thread — press Esc to return to Specifier…", s.active_thread.label()) }
+            else if zoomed { format!("Send direct steering to {}…  (esc back to Specifier)", s.active_thread.label()) }
             else if s.pending_question.is_some() && s.question_minimized { "Message Mochi or steer the build…  (↑ resume question · / commands)".into() }
             else if is_home { "Ask Mochi anything…  (type / for commands)".into() }
             else { "Message Mochi or steer the build…  (/ for commands)".into() };
@@ -310,9 +312,9 @@ impl MochiUi {
             .padding_x(if tw < 96 { 2 } else { 3 }).padding_y(u32::from(!compact_comp));
         if self.ans_input.text() != s.input { self.ans_input.set_text(&s.input); }
 
-        let (comp_prov, _) = crate::config::parse_model_ref(&s.settings.companion_model, s.settings.active_provider());
-        let prov_lbl = crate::config::UserSettings::provider_label_for(comp_prov);
-        let model_name = s.wizard.display_name_for_model(&s.settings.companion_model);
+        let (spec_prov, _) = crate::config::parse_model_ref(&s.settings.specifier_model, s.settings.active_provider());
+        let prov_lbl = crate::config::UserSettings::provider_label_for(spec_prov);
+        let model_name = s.wizard.display_name_for_model(&s.settings.specifier_model);
         let (clean_model, effective_prov) = if let Some((base, rest)) = model_name.rsplit_once(" (") && let Some(tag) = rest.strip_suffix(')') {
             (base.to_string(), tag.to_string())
         } else { (model_name, prov_lbl.to_string()) };
@@ -362,7 +364,7 @@ impl MochiUi {
                 vec![ans.to_string().fg(t.text), format!("\nNote: {}", note.trim_end_matches(']')).fg(t.overlay1)]
             } else { vec![clean_rest.to_string().fg(t.text)] };
             self.add_user_card(t, "You", ts_label.as_deref(), body);
-        } else if let Some(rest) = line.strip_prefix("Companion: ") {
+        } else if let Some(rest) = line.strip_prefix("Specifier: ").or_else(|| line.strip_prefix("Mochi: ")) {
             self.add_md_card(t, "Mochi", t.accent, ts, rest);
         } else {
             self.chat_scroll.add(&Text::new(&self.app, format!("  {line}")).fg(t.overlay1).wrap(WrapMode::Word));
@@ -389,7 +391,9 @@ impl MochiUi {
         self.probe_kpis[0].sync(t, pass_border, format!("{pass} / {total}"), pass_col, px);
         let active = s.pipeline_phase.is_active();
         self.probe_kpis[1].sync(t, if active { t.accent } else { t.lavender }, s.pipeline_phase.short_label(), if active { t.accent } else { t.subtext1 }, px);
-        self.probe_kpis[2].sync(t, t.peach, format!("{} consecutive", s.settings.circuit_breaker_threshold), t.peach, px);
+        let exec_lbl = if s.active_executors > 0 { format!("{} running", s.active_executors) } else { "Idle".into() };
+        let exec_col = if s.active_executors > 0 { t.teal } else { t.subtext1 };
+        self.probe_kpis[2].sync(t, if s.active_executors > 0 { t.teal } else { t.surface2 }, exec_lbl, exec_col, px);
         self.probe_kpis[3].sync(t, t.teal, compact_meter(&s.meter_line), t.teal, px);
 
         let perm_docked = s.pending_permission.is_some();
@@ -430,9 +434,27 @@ impl MochiUi {
             }
             if let Some(sel_w) = pool.get(cur) { self.probe_scroll.scroll_into_view(&sel_w.row); }
             if let Some(sel) = s.ledger.requirements.get(cur) {
-                let mut sp = vec![format!("{} · @{}  ", sel.probe_name.as_deref().unwrap_or("-"), sel.id).fg(t.accent).bold()];
+                let pname = sel.probe_name.as_deref().unwrap_or("-");
+                let mut sp = vec![format!("{pname} · @{}  ", sel.id).fg(t.accent).bold()];
                 sp.extend(t.pill_spans(sel.status.badge(), t.crust, req_status_col(sel.status, None, t), t.mantle));
                 sp.push(format!("  stake {}/10  ·  {}", sel.stake, sel.summary).fg(t.subtext1));
+                if let Some(steps) = s.step_checklists.get(&format!("executor:{pname}"))
+                    .or_else(|| s.step_checklists.get(&format!("hardener:{pname}")))
+                    && !steps.is_empty()
+                {
+                    sp.push("\n".into());
+                    for st in steps.iter().take(6) {
+                        let (g, c) = match st.status {
+                            StepStatus::Done => ("✓ ", t.green),
+                            StepStatus::InProgress => ("▸ ", t.teal),
+                            StepStatus::Pending => ("○ ", t.overlay1),
+                            StepStatus::Skipped => ("– ", t.overlay0),
+                            StepStatus::Failed => ("✗ ", t.red),
+                        };
+                        sp.push(g.fg(c).bold());
+                        sp.push(format!("{}   ", st.title).fg(if st.status == StepStatus::InProgress { t.text } else { t.subtext0 }));
+                    }
+                }
                 self.probe_detail.set_text(sp).visible(true);
             }
         }
@@ -485,7 +507,7 @@ impl MochiUi {
                     ActiveView::Chat if s.chat_focus == ChatFocus::QuestionNote => &[("tab", "options"), ("enter", "submit"), ("esc", "options")],
                     ActiveView::Chat if s.chat_focus == ChatFocus::WorkspaceTree => &[("↑/↓", "move"), ("←/→", "fold"), ("enter", "open"), ("n", "new"), ("tab", "chat"), ("esc", "composer")],
                     ActiveView::Chat if s.chat_focus == ChatFocus::ProgressRail => &[("↑/↓", "select"), ("enter", "inspect in Probes"), ("tab", "chat"), ("esc", "composer")],
-                    ActiveView::Chat if s.is_zoomed_thread() => &[("enter", "steer"), ("esc", "back to Companion"), ("tab", "panes")],
+                    ActiveView::Chat if s.is_zoomed_thread() => &[("enter", "steer"), ("esc", "back to Specifier"), ("tab", "panes")],
                     ActiveView::Chat if s.is_busy() && tw < 96 => &[("esc", "stop"), ("enter", "send")],
                     ActiveView::Chat if s.is_busy() => &[("esc", "stop"), ("enter", "send"), ("tab", "panes")],
                     ActiveView::Chat if tw < 96 => &[("enter", "send"), ("/", "commands")],
@@ -517,13 +539,15 @@ impl MochiUi {
 
 fn format_feed_line_spans(ev: &str, t: &Theme) -> Vec<Span<'static>> {
     if ev.starts_with("Idle ") || ev.starts_with("Idle —") { return vec![ev.to_string().fg(t.overlay1)]; }
-    let (badge, badge_col, body, body_col) = if let Some(rest) = ev.strip_prefix("Specifier<-Comp:").or_else(|| ev.strip_prefix("Specifier:")) {
+    let (badge, badge_col, body, body_col) = if let Some(rest) = ev.strip_prefix("Specifier:") {
         ("Specifier", t.accent, rest.trim(), t.subtext1)
+    } else if let Some(rest) = ev.strip_prefix("Hardener:") {
+        ("Hardener", t.peach, rest.trim(), t.subtext1)
     } else if ev.eq_ignore_ascii_case("Stopped by user") || ev.contains("Stopped by user") {
         ("Stopped", t.yellow, ev.trim(), t.subtext0)
     } else if ev.starts_with('✓') || ev.contains("passed") { ("Passed", t.green, ev.trim_start_matches('✓').trim(), t.text) }
     else if ev.starts_with('✗') || ev.contains("FAIL") || ev.contains("Error") { ("Error", t.red, ev.trim_start_matches('✗').trim(), t.text) }
-    else if ev.starts_with('⚠') || ev.contains("retry") || ev.contains("Appeal") { ("Notice", t.peach, ev.trim_start_matches('⚠').trim(), t.subtext1) }
+    else if ev.starts_with('⚠') || ev.contains("retry") || ev.contains("BLOCKED") { ("Notice", t.peach, ev.trim_start_matches('⚠').trim(), t.subtext1) }
     else if ev.starts_with('▸') || ev.starts_with('→') { ("Executor", t.teal, ev.trim_start_matches(['▸', '→']).trim(), t.subtext1) }
     else { ("Pipeline", t.blue, ev.trim(), t.subtext1) };
     let mut sp = t.pill_spans(badge, t.crust, badge_col, t.mantle);

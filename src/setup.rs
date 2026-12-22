@@ -1,5 +1,5 @@
 use crate::{
-    banner::CliFmt, config::{DEFAULT_COMPANION_MODEL, DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, UserSettings},
+    banner::CliFmt, config::{DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_SPECIFIER_MODEL, UserSettings},
     embedder_policy::{hardware_has_gpu, install_single_embedder, is_embedder_installed, preferred_embedder_for_hardware_in},
     setup_wizard::run_interactive_setup_wizard, vl_embedder::Qwen3VlEmbedder,
     web_search::{ensure_rustxng_config, find_rustxng_binary, install_rustxng},
@@ -105,7 +105,7 @@ fn ensure_git_installed(on_step: &mut dyn FnMut(&str)) {
     else if cfg!(target_os = "linux") { &[("apt-get", &["install", "-y", "-qq", "git"]), ("dnf", &["install", "-y", "-q", "git"]), ("pacman", &["-S", "--noconfirm", "--needed", "git"]), ("apk", &["add", "--no-cache", "git"]), ("zypper", &["--non-interactive", "install", "git"])] }
     else { &[("winget", &["install", "--id", "Git.Git", "-e", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"])] };
     for &(bin, args) in candidates { if find_in_path(bin) && run_command_streaming(Command::new(bin).args(args), &format!("install git via {bin}"), on_step).is_ok() && find_in_path("git") { return; } }
-    on_step("git is still missing — install git on your system PATH to enable worktrees and fast-path branches.");
+    on_step("git is still missing — install git on your system PATH to enable parallel git worktrees.");
 }
 
 pub fn bootstrap_resources(cfg_path: &Path, data_dir: &Path, settings: &UserSettings, skip_downloads: bool, on_step: &mut dyn FnMut(&str)) -> Result<SetupReadiness> {
@@ -140,7 +140,7 @@ pub fn run_setup_wizard(cfg_path: &Path, data_dir: &Path, skip_downloads: bool, 
     let mut settings = if cfg_path.exists() { UserSettings::load_from(cfg_path)? } else { UserSettings::default() };
     let f = CliFmt::auto();
     let show = |r: &SetupReadiness| for l in r.checklist_lines() { if let Some(rest) = l.strip_prefix("[x] ") { f.ok(rest); } else { f.warn(l.trim_start_matches("[ ] ")); } };
-    f.heading("Mochi Setup"); f.kv("Defaults", format!("Comp/Spec {DEFAULT_COMPANION_MODEL} · Exec {DEFAULT_EXECUTOR_MODEL} · Decider {DEFAULT_DECIDER_MODEL}")); println!();
+    f.heading("Mochi Setup"); f.kv("Defaults", format!("Spec/Hard {DEFAULT_SPECIFIER_MODEL} · Exec {DEFAULT_EXECUTOR_MODEL} · Decider {DEFAULT_DECIDER_MODEL}")); println!();
     show(&check_readiness(cfg_path, data_dir, &settings));
     if io::stdin().is_terminal() {
         let p = prompt_line(&format!("\nProvider (openrouter / opencode / freellmapi) [current: {}] (Enter to keep): ", settings.provider))?.trim().to_ascii_lowercase();

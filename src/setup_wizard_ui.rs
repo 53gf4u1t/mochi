@@ -79,9 +79,9 @@ impl WizardPanel {
         let m = |r| w.display_name_for_model(w.model_for(r));
         let mut sp = vec!["  Providers     ".fg(t.overlay1), format!("{provs}\n").fg(t.green).bold(), "  Profile       ".fg(t.overlay1), format!("{}\n", w.active_profile_name()).fg(t.teal).bold()];
         for (k, v, c) in [
-            ("  Companion     ", format!("{}\n", m(ModelRole::Companion)), t.text), ("  Specifier     ", format!("{}\n", m(ModelRole::Specifier)), t.text),
+            ("  Specifier     ", format!("{}\n", m(ModelRole::Specifier)), t.text), ("  Hardener      ", format!("{}\n", m(ModelRole::Hardener)), t.text),
             ("  Executor      ", format!("{}\n", m(ModelRole::Executor)), t.text), ("  Decider       ", format!("{} ({:?})\n", m(ModelRole::Decider), w.decider_kind()), t.blue),
-            ("  Web Research  ", format!("{}\n", m(ModelRole::Research)), t.text), ("  Enhancer      ", format!("{}\n", m(ModelRole::SystemEnhancer)), t.text),
+            ("  Web Research  ", format!("{}\n", m(ModelRole::Research)), t.text),
             ("  Web Search    ", format!("{}\n", w.active_search_summary()), t.blue), ("  Extensions    ", format!("{}\n", w.extensions_summary()), t.teal),
             ("  Clone Tier    ", cap_first(w.clone_preset.label()), t.accent),
         ] { sp.push(k.fg(t.overlay1)); sp.push(v.fg(c)); }

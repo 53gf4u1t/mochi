@@ -1,76 +1,75 @@
+//! TUI runtime: single-owner `Specifier` actor (with live `ExecutorPool` event loop + instant cancel)
+//! and off-thread utility command runner (setup, extensions, stats, reports, sessions, `/learn`).
 use crate::{
-    bg_worker::{BgMsg, RagRecord, SharedRag, index_rag_realtime, resolve_user_escalation},
-    clone::{CloneBackend, OptiqCloneClient},
-    companion::Companion,
+    clone::{CloneBackend, JudgeEscalation, OptiqCloneClient, RagRecord, SharedRag, index_rag_realtime},
     config::{MochiConfig, ModelRole, UserSettings, parse_model_ref},
-    llm::LlmClient,
-    provider_chain::ProviderChainClient,
-    sandbox::{PermissionApprover, PermissionDecision, PermissionRequest},
-    session::SessionStore,
-    session_cli::handle_tui_chat_action,
-    setup::bootstrap_resources,
-    system_log::{SystemEventKind, SystemLogLlmClient, TokenUsageTotals},
-    tui_modals::PendingPermissionView,
-    tui_state::{CompanionPhase, PendingProviderError, RetryableAction, UiCommand, UiUpdate},
-    tui_workspace_tree::ThreadTarget,
+    executor_pool::{PoolEvent, SendOutcome}, ledger::LivingLedger, llm::{LlmClient, TextDeltaCallback},
+    provider_chain::ProviderChainClient, sandbox::{PermissionApprover, PermissionDecision, PermissionRequest},
+    session::SessionStore, session_cli::handle_tui_chat_action, setup::bootstrap_resources,
+    specifier::{ClarifyingQuestion, Specifier, SpecifierEvent, SpecifierTurnOutcome, UserAnswer},
+    system_log::{SystemLogLlmClient, TokenUsageTotals}, tui_modals::PendingPermissionView,
+    tui_state::{PendingProviderError, PipelinePhase, RetryableAction, SpecifierPhase, UiCommand, UiUpdate},
+    tui_workspace_tree::ThreadTarget, usage_stats::{UsageFilter, UsageRange},
 };
 use async_trait::async_trait;
 use opentui::prelude::AppProxy;
-use std::{path::PathBuf, sync::{Arc, Mutex}};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 fn send_scoped(proxy: &AppProxy, conv_id: Option<&str>, upd: UiUpdate) {
-    let _ = proxy.send(match conv_id {
-        Some(id) => UiUpdate::Scoped { conv_id: id.to_string(), inner: Box::new(upd) },
-        None => upd,
-    });
+    let _ = proxy.send(match conv_id { Some(id) => UiUpdate::Scoped { conv_id: id.to_string(), inner: Box::new(upd) }, None => upd });
 }
-
-fn send_comp_err(proxy: &AppProxy, conv_id: Option<&str>, provider: String, model: String, error: String, retry_action: Option<RetryableAction>) {
-    send_scoped(proxy, conv_id, UiUpdate::ProviderError(PendingProviderError { role: ModelRole::Companion, provider, model, error, retry_action }));
+fn send_spec_err(proxy: &AppProxy, conv_id: Option<&str>, provider: String, model: String, error: String, retry_action: Option<RetryableAction>) {
+    send_scoped(proxy, conv_id, UiUpdate::ProviderError(PendingProviderError { role: ModelRole::Specifier, provider, model, error, retry_action }));
 }
-
-async fn draft_next_question(orch: &mut Companion, proxy: &AppProxy, conv_id: Option<&str>, provider: String, model: String) {
-    match orch.draft_next_question().await {
-        Ok(q) => send_scoped(proxy, conv_id, UiUpdate::QuestionReady(q)),
-        Err(e) => send_comp_err(proxy, conv_id, provider, model, e.to_string(), None),
+fn make_logged_llm(chain: ProviderChainClient, session_usage: Arc<Mutex<TokenUsageTotals>>, cfg: &MochiConfig) -> Arc<dyn LlmClient> {
+    Arc::new(SystemLogLlmClient::with_shared(Arc::new(chain), session_usage).with_run_context(
+        Instant::now(), cfg.specifier_model.clone(), cfg.conversation_dir.clone(), cfg.project_id.clone(), cfg.conversation_id.clone(),
+    ))
+}
+fn make_delta_cb(proxy: &AppProxy, conv_id: Option<String>) -> TextDeltaCallback {
+    let spx = proxy.clone(); Arc::new(move |delta: &str| send_scoped(&spx, conv_id.as_deref(), UiUpdate::ChatStreamDelta(delta.to_string())))
+}
+fn cancel_specifier(specifier: &mut Option<Specifier>, proxy: &AppProxy, conv: Option<&str>) {
+    if let Some(mut s) = specifier.take() { s.shutdown(); }
+    send_scoped(proxy, conv, UiUpdate::SpecifierPhase(SpecifierPhase::Idle));
+    send_scoped(proxy, conv, UiUpdate::PipelinePhase(PipelinePhase::Idle));
+}
+fn reload_specifier_runtime(specifier: &mut Option<Specifier>, config: &MochiConfig, config_path: &Path, session_usage: &Arc<Mutex<TokenUsageTotals>>) {
+    if let Some(spec) = specifier.as_mut() && let Ok(settings) = load_settings_checked(config_path)
+        && let Some(chain) = ProviderChainClient::from_settings(&settings, None)
+    {
+        let run_cfg = config.clone().with_settings(&settings);
+        let llm = make_logged_llm(chain, Arc::clone(session_usage), &run_cfg);
+        spec.update_runtime(run_cfg, settings, llm);
     }
 }
-
-pub(crate) struct ActiveConvScope {
-    pub store: Option<SessionStore>,
-    pub project_id: Option<String>,
-    pub conversation_id: Option<String>,
+fn join_anyhow<T>(res: Result<anyhow::Result<T>, tokio::task::JoinError>, label: &str) -> std::result::Result<T, String> {
+    match res { Ok(Ok(v)) => Ok(v), Ok(Err(e)) => Err(format!("{e:#}")), Err(e) => Err(format!("{label} panicked: {e}")) }
+}
+fn usage_filter_for(config: &MochiConfig, range: UsageRange, project_only: bool) -> UsageFilter {
+    UsageFilter { range, project_id: project_only.then(|| config.project_id.clone()).flatten(), scope_label: project_only.then(|| config.project_name.clone()), today: None }
+}
+fn load_settings_checked(config_path: &Path) -> Result<UserSettings, String> {
+    if config_path.exists() { UserSettings::load_from(config_path).map_err(|e| format!("Failed to load config ({}): {e}", config_path.display())) } else { Ok(UserSettings::default()) }
 }
 
-pub(crate) struct TuiPermissionApprover {
-    pub proxy: AppProxy,
-    pub prompt_tx: mpsc::UnboundedSender<oneshot::Sender<PermissionDecision>>,
-    pub scope: Arc<parking_lot::RwLock<ActiveConvScope>>,
-}
+pub(crate) struct ActiveConvScope { pub store: Option<SessionStore>, pub project_id: Option<String>, pub conversation_id: Option<String> }
+pub(crate) struct TuiPermissionApprover { pub proxy: AppProxy, pub prompt_tx: mpsc::UnboundedSender<oneshot::Sender<PermissionDecision>>, pub scope: Arc<parking_lot::RwLock<ActiveConvScope>> }
 
 #[async_trait]
 impl PermissionApprover for TuiPermissionApprover {
     async fn approve(&self, req: &PermissionRequest) -> PermissionDecision {
         let (tx, rx) = oneshot::channel();
-        let (store, pid, cid) = {
-            let s = self.scope.read();
-            (s.store.clone(), s.project_id.clone(), s.conversation_id.clone())
-        };
-        send_scoped(&self.proxy, cid.as_deref(), UiUpdate::PermissionNeeded(PendingPermissionView {
-            paths: req.outside_paths.clone(), command: req.command.clone(), reason: req.reason.clone(),
-        }));
+        let (store, pid, cid) = { let s = self.scope.read(); (s.store.clone(), s.project_id.clone(), s.conversation_id.clone()) };
+        send_scoped(&self.proxy, cid.as_deref(), UiUpdate::PermissionNeeded(PendingPermissionView { paths: req.outside_paths.clone(), command: req.command.clone(), reason: req.reason.clone() }));
         if self.prompt_tx.send(tx).is_err() { return PermissionDecision::Deny; }
         let dec = rx.await.unwrap_or(PermissionDecision::Deny);
-        if let Some(store) = store && let Some(pid) = pid {
+        if let (Some(store), Some(pid)) = (store, pid) {
             let paths = req.outside_paths.clone();
             let _ = tokio::task::spawn_blocking(move || match dec {
-                PermissionDecision::AllowForProject => {
-                    for p in paths { let _ = store.add_project_allowed_path(&pid, p); }
-                }
-                PermissionDecision::AllowForConversation => if let Some(cid) = cid {
-                    for p in paths { let _ = store.add_conversation_allowed_path(&pid, &cid, p); }
-                },
+                PermissionDecision::AllowForProject => for p in paths { let _ = store.add_project_allowed_path(&pid, p); },
+                PermissionDecision::AllowForConversation => if let Some(cid) = cid { for p in paths { let _ = store.add_conversation_allowed_path(&pid, &cid, p); } },
                 _ => {}
             }).await;
         }
@@ -78,54 +77,201 @@ impl PermissionApprover for TuiPermissionApprover {
     }
 }
 
+pub(crate) enum ActorMsg {
+    SendUserMessage { text: String, sent_ms: u64 },
+    AnswerPendingQuestion { question: ClarifyingQuestion, answer: UserAnswer },
+    ResolveEscalation { escalation: JudgeEscalation, resolution: String, reasoning: String },
+    SteerExecutor { probe_name: String, target: ThreadTarget, text: String },
+    ReloadSettings, SwitchConversation(Box<MochiConfig>), UpdateConfig(Box<MochiConfig>),
+}
+
+fn build_specifier_instance(
+    base_config: &MochiConfig, settings: &UserSettings, session_usage: &Arc<Mutex<TokenUsageTotals>>,
+    approver: &Arc<dyn PermissionApprover>, proxy: &AppProxy,
+) -> std::result::Result<Specifier, (String, String, String)> {
+    let (p, b) = parse_model_ref(&settings.specifier_model, settings.active_provider());
+    let (prov, bare) = (p.to_string(), b.to_string());
+    let Some(chain) = ProviderChainClient::from_settings(settings, None) else {
+        return Err((prov.clone(), bare, format!("No credentials configured for {}. Sign in or switch model/profile.", UserSettings::provider_label_for(&prov))));
+    };
+    let config = base_config.clone().with_settings(settings);
+    let llm = make_logged_llm(chain, Arc::clone(session_usage), &config);
+    let clone_backend: Arc<dyn CloneBackend> = Arc::new(OptiqCloneClient::new(config.clone_url.clone(), config.clone_model.clone(), config.clone_adapter.clone()));
+    let (conv_id, ledger_path, ev_proxy) = (config.conversation_id.clone(), config.ledger_path(), proxy.clone());
+    let on_event = Arc::new(move |ev: SpecifierEvent| {
+        let cid = conv_id.as_deref();
+        match ev {
+            SpecifierEvent::Status(msg) => if msg.to_ascii_lowercase().contains("hardener") { send_scoped(&ev_proxy, cid, UiUpdate::SpecifierPhase(SpecifierPhase::Hardening)); },
+            SpecifierEvent::StepsUpdated { target, steps } => send_scoped(&ev_proxy, cid, UiUpdate::StepsUpdated { target, steps }),
+            SpecifierEvent::HardenerReply { slug, reply } => {
+                send_scoped(&ev_proxy, cid, UiUpdate::SpecifierPhase(SpecifierPhase::Thinking));
+                if !reply.lines().next().unwrap_or("").trim().is_empty() { send_scoped(&ev_proxy, cid, UiUpdate::ProbeStageUpdated { probe_name: slug, stage: "HARDENED".into() }); }
+            }
+            SpecifierEvent::ProbePublished { probe_name, is_update } => {
+                send_scoped(&ev_proxy, cid, UiUpdate::ProbePublished { probe_name, is_update });
+                if let Ok(ledger) = LivingLedger::load(&ledger_path) { send_scoped(&ev_proxy, cid, UiUpdate::LedgerUpdated(ledger)); }
+            }
+            SpecifierEvent::ExecutorEvent { probe_name, event } => send_scoped(&ev_proxy, cid, UiUpdate::ExecEvent { probe_name, event }),
+            SpecifierEvent::ExecutorFinished { probe_name, passed, merged, summary } => {
+                send_scoped(&ev_proxy, cid, UiUpdate::ExecutorFinished { probe_name, passed, merged, summary });
+                if let Ok(ledger) = LivingLedger::load(&ledger_path) { send_scoped(&ev_proxy, cid, UiUpdate::LedgerUpdated(ledger)); }
+            }
+            SpecifierEvent::JudgeEscalated(esc) => send_scoped(&ev_proxy, cid, UiUpdate::EscalationNeeded(esc)),
+            SpecifierEvent::WalkthroughReady(rep) => send_scoped(&ev_proxy, cid, UiUpdate::ReportReady(rep)),
+        }
+    });
+    Specifier::new(config, settings.clone(), llm)
+        .map(|s| s.with_clone(clone_backend).with_approver(Arc::clone(approver)).with_shared_usage(Arc::clone(session_usage)).with_event_callback(on_event))
+        .map_err(|e| (prov, bare, e.to_string()))
+}
+
+fn deliver_turn_outcome(proxy: &AppProxy, conv_id: Option<&str>, outcome: SpecifierTurnOutcome) {
+    if !outcome.assistant_text.trim().is_empty() { send_scoped(proxy, conv_id, UiUpdate::ChatLine(format!("Specifier: {}", outcome.assistant_text.trim()))); }
+    if let Some(q) = outcome.question { send_scoped(proxy, conv_id, UiUpdate::QuestionReady(q)); }
+    else { send_scoped(proxy, conv_id, UiUpdate::SpecifierPhase(SpecifierPhase::Idle)); }
+    for esc in outcome.escalations { send_scoped(proxy, conv_id, UiUpdate::EscalationNeeded(esc)); }
+}
+
+enum ActorInput { Command(ActorMsg), PoolEvent(PoolEvent) }
+
+/// Spawns the single-owner interactive `Specifier` actor on the tokio runtime.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_ui_command(
+pub(crate) fn spawn_specifier_actor(
+    rt: &tokio::runtime::Handle, initial_config: MochiConfig, config_path: PathBuf, proxy: AppProxy,
+    shared_rag: SharedRag, session_usage: Arc<Mutex<TokenUsageTotals>>,
+    approver: Arc<dyn PermissionApprover>, cancel_notify: Arc<Notify>,
+) -> mpsc::UnboundedSender<ActorMsg> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<ActorMsg>();
+    rt.spawn(async move {
+        let (mut config, mut specifier) = (initial_config, None::<Specifier>);
+        loop {
+            let next = tokio::select! {
+                msg = rx.recv() => match msg { Some(m) => ActorInput::Command(m), None => break },
+                ev = async { match &mut specifier { Some(s) => s.wait_next_pool_event().await, None => std::future::pending().await } } => match ev { Some(e) => ActorInput::PoolEvent(e), None => continue },
+                _ = cancel_notify.notified() => { cancel_specifier(&mut specifier, &proxy, config.conversation_id.as_deref()); continue; }
+            };
+            let scoped_conv = config.conversation_id.clone();
+            let conv = scoped_conv.as_deref();
+            match next {
+                ActorInput::PoolEvent(ev) => {
+                    let Some(spec) = specifier.as_mut() else { continue; };
+                    let (on_delta, settings) = (make_delta_cb(&proxy, scoped_conv.clone()), load_settings_checked(&config_path).unwrap_or_default());
+                    let (p, b) = parse_model_ref(&settings.specifier_model, settings.active_provider());
+                    tokio::select! {
+                        biased;
+                        _ = cancel_notify.notified() => cancel_specifier(&mut specifier, &proxy, conv),
+                        res = spec.handle_background_event(ev, Some(on_delta)) => match res {
+                            Ok(Some(o)) => deliver_turn_outcome(&proxy, conv, o), Ok(None) => {}
+                            Err(e) => send_spec_err(&proxy, conv, p.to_string(), b.to_string(), e.to_string(), None),
+                        }
+                    }
+                }
+                ActorInput::Command(ActorMsg::SwitchConversation(new_cfg)) => { if let Some(mut s) = specifier.take() { s.shutdown(); } config = *new_cfg; }
+                ActorInput::Command(ActorMsg::UpdateConfig(new_cfg)) => { config = *new_cfg; reload_specifier_runtime(&mut specifier, &config, &config_path, &session_usage); }
+                ActorInput::Command(ActorMsg::ReloadSettings) => reload_specifier_runtime(&mut specifier, &config, &config_path, &session_usage),
+                ActorInput::Command(ActorMsg::SteerExecutor { probe_name, target, text }) => {
+                    let Some(spec) = specifier.as_mut() else { send_scoped(&proxy, conv, UiUpdate::WorkerError(format!("No active Executor for Probe '{probe_name}'."))); continue; };
+                    match spec.steer_executor(&probe_name, &format!("[Direct User Steering]: {text}")) {
+                        Ok(SendOutcome::DeliveredResumed) => send_scoped(&proxy, conv, UiUpdate::ThreadMessageDone { target, reply: format!("Delivered steering to Executor '{probe_name}' (resumed).") }),
+                        Ok(SendOutcome::Queued { seq }) => send_scoped(&proxy, conv, UiUpdate::ThreadMessageDone { target, reply: format!("Queued steering #{seq} for Executor '{probe_name}' (delivers before next turn).") }),
+                        Err(e) => send_scoped(&proxy, conv, UiUpdate::WorkerError(format!("Failed to steer '{probe_name}': {e:#}"))),
+                    }
+                }
+                ActorInput::Command(cmd) => {
+                    let settings = match load_settings_checked(&config_path) { Ok(s) => s, Err(e) => { send_scoped(&proxy, conv, UiUpdate::WorkerError(e)); continue; } };
+                    if specifier.is_none() {
+                        match build_specifier_instance(&config, &settings, &session_usage, &approver, &proxy) {
+                            Ok(s) => specifier = Some(s),
+                            Err((prov, bare, err)) => {
+                                let retry = match cmd {
+                                    ActorMsg::SendUserMessage { text, .. } => Some(RetryableAction::SendUserMessage(text)),
+                                    ActorMsg::AnswerPendingQuestion { question, answer } => Some(RetryableAction::AnswerPendingQuestion { question, answer }),
+                                    _ => None,
+                                };
+                                send_spec_err(&proxy, conv, prov, bare, err, retry); continue;
+                            }
+                        }
+                    }
+                    let (p, b) = parse_model_ref(&settings.specifier_model, settings.active_provider());
+                    let (spec_prov, spec_bare, on_delta) = (p.to_string(), b.to_string(), make_delta_cb(&proxy, scoped_conv.clone()));
+                    match cmd {
+                        ActorMsg::SendUserMessage { text, sent_ms } => {
+                            send_scoped(&proxy, conv, UiUpdate::SpecifierPhase(SpecifierPhase::Thinking));
+                            let spec = specifier.as_mut().expect("initialized");
+                            tokio::select! {
+                                biased;
+                                _ = cancel_notify.notified() => cancel_specifier(&mut specifier, &proxy, conv),
+                                res = spec.run_user_message_at(&text, sent_ms, &[], Some(on_delta)) => match res {
+                                    Ok(o) => deliver_turn_outcome(&proxy, conv, o),
+                                    Err(e) => send_spec_err(&proxy, conv, spec_prov, spec_bare, e.to_string(), Some(RetryableAction::SendUserMessage(text))),
+                                }
+                            }
+                        }
+                        ActorMsg::AnswerPendingQuestion { question, answer } => {
+                            send_scoped(&proxy, conv, UiUpdate::SpecifierPhase(SpecifierPhase::Thinking));
+                            let (cid_str, spec) = (config.conversation_id.clone().unwrap_or_else(|| "tui".into()), specifier.as_mut().expect("initialized"));
+                            let (train_path, proj_name) = (spec.config().training_jsonl_path(), spec.config().project_name.clone());
+                            match spec.ingest_user_answer(&question, &answer, None, Some(&train_path), &proj_name, &cid_str).await {
+                                Ok(ts) => {
+                                    let (cfg_r, set_r, rag_r) = (spec.config().clone(), settings.clone(), Arc::clone(&shared_rag));
+                                    let rec = RagRecord { project: proj_name, chat_id: cid_str, prompt: ts.question.clone(), verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(), source: "specifier_qa".into(), media_paths: ts.media_paths.clone() };
+                                    tokio::task::spawn_blocking(move || index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec));
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_notify.notified() => cancel_specifier(&mut specifier, &proxy, conv),
+                                        res = spec.continue_after_answer(Some(on_delta)) => match res {
+                                            Ok(o) => deliver_turn_outcome(&proxy, conv, o),
+                                            Err(e) => send_spec_err(&proxy, conv, spec_prov, spec_bare, e.to_string(), Some(RetryableAction::AnswerPendingQuestion { question, answer })),
+                                        }
+                                    }
+                                }
+                                Err(e) => send_spec_err(&proxy, conv, spec_prov, spec_bare, e.to_string(), Some(RetryableAction::AnswerPendingQuestion { question, answer })),
+                            }
+                        }
+                        ActorMsg::ResolveEscalation { escalation, resolution, reasoning } => {
+                            let cid_str = config.conversation_id.clone().unwrap_or_else(|| "tui".into());
+                            match specifier.as_mut().expect("initialized").resolve_judge_escalation(&escalation, &resolution, &reasoning, &shared_rag, &cid_str).await {
+                                Ok(msg) => send_scoped(&proxy, conv, UiUpdate::PhaseMilestone(format!("⚠ {msg}"))),
+                                Err(e) => send_scoped(&proxy, conv, UiUpdate::WorkerError(format!("Escalation failed: {e:#}"))),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(mut s) = specifier.take() { s.shutdown(); }
+    });
+    tx
+}
+
+/// Spawns off-thread utility commands that never block or mutate the active `Specifier` conversation.
+pub(crate) fn spawn_utility_command(
     rt: &tokio::runtime::Handle, cmd: UiCommand, config: MochiConfig, config_path: PathBuf,
-    proxy: AppProxy, shared_rag: SharedRag, bg_spec_tx: Option<mpsc::UnboundedSender<BgMsg>>,
-    session_usage: Arc<Mutex<TokenUsageTotals>>, companion_lock: Arc<AsyncMutex<()>>,
-    approver: Arc<dyn PermissionApprover>,
+    proxy: AppProxy, session_usage: Arc<Mutex<TokenUsageTotals>>,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
         let scoped_conv = config.conversation_id.clone();
-        let settings = if config_path.exists() {
-            match UserSettings::load_from(&config_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError(format!("Failed to load config ({}): {e}", config_path.display())));
-                    return;
-                }
-            }
-        } else { UserSettings::default() };
+        let settings = match load_settings_checked(&config_path) { Ok(s) => s, Err(e) => { send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError(e)); return; } };
         match cmd {
             UiCommand::RunSetupBootstrap => {
                 let (data_dir, px) = (UserSettings::data_dir(), proxy.clone());
-                let upd = match tokio::task::spawn_blocking(move || {
-                    bootstrap_resources(&config_path, &data_dir, &settings, false, &mut |m| { let _ = px.send(UiUpdate::SetupProgress(m.into())); })
-                }).await {
-                    Ok(Ok(r)) => UiUpdate::SetupFinished(r),
-                    Ok(Err(e)) => UiUpdate::SetupProgress(format!("Bootstrap failed: {e:#}")),
-                    Err(e) => UiUpdate::SetupProgress(format!("Bootstrap panicked: {e}")),
-                };
-                let _ = proxy.send(upd);
+                let res = tokio::task::spawn_blocking(move || bootstrap_resources(&config_path, &data_dir, &settings, false, &mut |m| { let _ = px.send(UiUpdate::SetupProgress(m.into())); })).await;
+                let _ = proxy.send(match join_anyhow(res, "Bootstrap") { Ok(r) => UiUpdate::SetupFinished(r), Err(e) => UiUpdate::SetupProgress(format!("Bootstrap failed: {e}")) });
             }
             UiCommand::RefreshReadiness => {
                 let data_dir = UserSettings::data_dir();
-                if let Ok(r) = tokio::task::spawn_blocking(move || crate::setup::check_readiness(&config_path, &data_dir, &settings)).await {
-                    let _ = proxy.send(UiUpdate::ReadinessLoaded(r));
-                }
+                if let Ok(r) = tokio::task::spawn_blocking(move || crate::setup::check_readiness(&config_path, &data_dir, &settings)).await { let _ = proxy.send(UiUpdate::ReadinessLoaded(r)); }
             }
             UiCommand::RefreshExtData { rev } => {
                 let (ws, data_dir) = (config.workspace_dir.clone(), UserSettings::data_dir());
-                if let Ok((rows, git_commits)) = tokio::task::spawn_blocking(move || crate::tui_views_extra::load_ext_snapshot(&ws, &config_path, &data_dir)).await {
-                    let _ = proxy.send(UiUpdate::ExtDataLoaded { rev, rows, git_commits });
-                }
+                if let Ok((rows, git_commits)) = tokio::task::spawn_blocking(move || crate::tui_views_extra::load_ext_snapshot(&ws, &config_path, &data_dir)).await { let _ = proxy.send(UiUpdate::ExtDataLoaded { rev, rows, git_commits }); }
             }
             UiCommand::SyncExtensions { ok_prefix, rev } => {
                 let (ws, data_dir, cp2) = (config.workspace_dir.clone(), UserSettings::data_dir(), config_path.clone());
                 let res = tokio::task::spawn_blocking(move || {
                     let summary = crate::ext_store::sync_from_settings(&ws, &data_dir, &settings).map(|rep| match ok_prefix {
-                        Some(m) => format!("{m} · {}", rep.summary()),
-                        None => format!("Extensions sync: {}", rep.summary()),
+                        Some(m) => format!("{m} · {}", rep.summary()), None => format!("Extensions sync: {}", rep.summary()),
                     }).map_err(|e| e.to_string());
                     let (rows, git_commits) = crate::tui_views_extra::load_ext_snapshot(&ws, &cp2, &data_dir);
                     (summary, rows, git_commits)
@@ -137,114 +283,56 @@ pub(crate) fn spawn_ui_command(
             }
             UiCommand::RefreshSessions => {
                 let (data_dir, pid, cid) = (UserSettings::data_dir(), config.project_id.clone(), config.conversation_id.clone());
-                if let Ok(items) = tokio::task::spawn_blocking(move || crate::tui_sessions::load_all_sessions(&data_dir, pid.as_deref(), cid.as_deref())).await {
-                    let _ = proxy.send(UiUpdate::SessionsLoaded(items));
-                }
+                if let Ok(items) = tokio::task::spawn_blocking(move || crate::tui_sessions::load_all_sessions(&data_dir, pid.as_deref(), cid.as_deref())).await { let _ = proxy.send(UiUpdate::SessionsLoaded(items)); }
             }
             UiCommand::LoadStats { range, project_only } => {
-                let (data_dir, pid, scope_label) = (
-                    UserSettings::data_dir(),
-                    if project_only { config.project_id.clone() } else { None },
-                    if project_only { Some(config.project_name.clone()) } else { None },
-                );
-                let res = tokio::task::spawn_blocking(move || {
-                    crate::usage_stats::load_usage_report(&data_dir, crate::usage_stats::UsageFilter { range, project_id: pid, scope_label, today: None })
-                }).await;
-                let upd = match res {
-                    Ok(Ok(rep)) => UiUpdate::StatsLoaded(Ok(Box::new(rep))),
-                    Ok(Err(e)) => UiUpdate::StatsLoaded(Err(format!("{e:#}"))),
-                    Err(e) => UiUpdate::StatsLoaded(Err(format!("stats task panicked: {e}"))),
-                };
-                let _ = proxy.send(upd);
+                let (data_dir, filter) = (UserSettings::data_dir(), usage_filter_for(&config, range, project_only));
+                let res = tokio::task::spawn_blocking(move || crate::usage_stats::load_usage_report(&data_dir, filter)).await;
+                let _ = proxy.send(UiUpdate::StatsLoaded(join_anyhow(res, "stats task").map(Box::new)));
             }
             UiCommand::ExportStatsCard { range, project_only, open_after } => {
-                let (data_dir, pid, scope_label) = (
-                    UserSettings::data_dir(),
-                    if project_only { config.project_id.clone() } else { None },
-                    if project_only { Some(config.project_name.clone()) } else { None },
-                );
+                let (data_dir, filter) = (UserSettings::data_dir(), usage_filter_for(&config, range, project_only));
                 let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
-                    let rep = crate::usage_stats::load_usage_report(&data_dir, crate::usage_stats::UsageFilter { range, project_id: pid, scope_label, today: None })?;
-                    let dest = data_dir.join("exports").join(format!("mochi-usage-{}.svg", rep.range.short_label().to_ascii_lowercase()));
-                    let saved = crate::usage_card::export_share_card(&rep, &dest)?;
-                    if open_after { open::that(&saved)?; }
-                    Ok(saved)
+                    let rep = crate::usage_stats::load_usage_report(&data_dir, filter)?;
+                    let saved = crate::usage_card::export_share_card(&rep, &data_dir.join("exports").join(format!("mochi-usage-{}.svg", rep.range.short_label().to_ascii_lowercase())))?;
+                    if open_after { open::that(&saved)?; } Ok(saved)
                 }).await;
-                let upd = match res {
-                    Ok(Ok(p)) => UiUpdate::StatsExported(Ok(p)),
-                    Ok(Err(e)) => UiUpdate::StatsExported(Err(format!("{e:#}"))),
-                    Err(e) => UiUpdate::StatsExported(Err(format!("export task panicked: {e}"))),
-                };
-                let _ = proxy.send(upd);
+                let _ = proxy.send(UiUpdate::StatsExported(join_anyhow(res, "export task")));
             }
             UiCommand::LoadLatestReport => {
                 let cdir = config.conversation_dir.clone();
                 let res = tokio::task::spawn_blocking(move || crate::report::load_latest_walkthrough(&cdir)).await;
-                let upd = match res {
-                    Ok(Ok(opt)) => UiUpdate::ReportLoaded(Ok(opt.map(Box::new))),
-                    Ok(Err(e)) => UiUpdate::ReportLoaded(Err(format!("{e:#}"))),
-                    Err(e) => UiUpdate::ReportLoaded(Err(format!("report load panicked: {e}"))),
-                };
-                send_scoped(&proxy, scoped_conv.as_deref(), upd);
+                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ReportLoaded(join_anyhow(res, "report load").map(|o| o.map(Box::new))));
             }
             UiCommand::VerifyLatestReport => {
                 let cdir = config.conversation_dir.clone();
-                let loaded = tokio::task::spawn_blocking(move || crate::report::load_latest_walkthrough(&cdir)).await;
-                let upd = match loaded {
-                    Ok(Ok(Some(rep))) => match crate::report::verify_walkthrough_live(&rep, &config.probes_dir(), &config.cache_dir, config.sandbox_enabled).await {
-                        Ok(live) => UiUpdate::ReportVerified(Ok(live)),
-                        Err(e) => UiUpdate::ReportVerified(Err(format!("{e:#}"))),
-                    },
-                    Ok(Ok(None)) => UiUpdate::ReportVerified(Err("No walkthrough report found for this conversation.".into())),
-                    Ok(Err(e)) => UiUpdate::ReportVerified(Err(format!("{e:#}"))),
-                    Err(e) => UiUpdate::ReportVerified(Err(format!("report verify panicked: {e}"))),
+                let res = match join_anyhow(tokio::task::spawn_blocking(move || crate::report::load_latest_walkthrough(&cdir)).await, "report verify") {
+                    Ok(Some(rep)) => crate::report::verify_walkthrough_live(&rep, &config.probes_dir(), &config.cache_dir, config.sandbox_enabled).await.map_err(|e| format!("{e:#}")),
+                    Ok(None) => Err("No walkthrough report found for this conversation.".into()), Err(e) => Err(e),
                 };
-                send_scoped(&proxy, scoped_conv.as_deref(), upd);
+                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ReportVerified(res));
             }
             UiCommand::ExportLatestReport => {
                 let (cdir, data_dir) = (config.conversation_dir.clone(), UserSettings::data_dir());
                 let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
-                    let Some(rep) = crate::report::load_latest_walkthrough(&cdir)? else {
-                        anyhow::bail!("No walkthrough report found for this conversation.");
-                    };
-                    let dest = data_dir.join("exports").join(format!("{}.html", rep.run_id));
-                    crate::report::export_walkthrough(&rep, &dest)
+                    let Some(rep) = crate::report::load_latest_walkthrough(&cdir)? else { anyhow::bail!("No walkthrough report found for this conversation."); };
+                    crate::report::export_walkthrough(&rep, &data_dir.join("exports").join(format!("{}.html", rep.run_id)))
                 }).await;
-                let upd = match res {
-                    Ok(Ok(p)) => UiUpdate::ReportExported(Ok(p)),
-                    Ok(Err(e)) => UiUpdate::ReportExported(Err(format!("{e:#}"))),
-                    Err(e) => UiUpdate::ReportExported(Err(format!("report export panicked: {e}"))),
-                };
-                send_scoped(&proxy, scoped_conv.as_deref(), upd);
+                send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::ReportExported(join_anyhow(res, "report export")));
             }
-            UiCommand::OpenPath(path) => {
-                let res = tokio::task::spawn_blocking(move || open::that(&path).map_err(|e| format!("Failed to open {}: {e}", path.display()))).await;
-                if let Ok(Err(e)) = res {
-                    send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError(e));
-                }
-            }
+            UiCommand::OpenPath(path) => if let Ok(Err(e)) = tokio::task::spawn_blocking(move || open::that(&path).map_err(|e| format!("Failed to open {}: {e}", path.display()))).await { send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError(e)); },
             UiCommand::ToggleProjectNetwork => {
                 let (pdir, pid_opt, cur_proj_net) = (config.project_data_dir.clone(), config.project_id.clone(), config.project_allow_network);
                 let res = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
                     let Some(pid) = pid_opt else { anyhow::bail!("No active project to update network policy."); };
                     let Some(store) = SessionStore::from_project_data_dir(&pdir) else { anyhow::bail!("Cannot locate session store for project."); };
-                    let next = !cur_proj_net;
-                    store.set_project_allow_network(&pid, next)?;
-                    Ok(next)
+                    let next = !cur_proj_net; store.set_project_allow_network(&pid, next)?; Ok(next)
                 }).await;
-                let upd = match res {
-                    Ok(Ok(allow)) => UiUpdate::NetworkAllowanceUpdated(Ok(allow)),
-                    Ok(Err(e)) => UiUpdate::NetworkAllowanceUpdated(Err(format!("{e:#}"))),
-                    Err(e) => UiUpdate::NetworkAllowanceUpdated(Err(format!("network toggle panicked: {e}"))),
-                };
-                let _ = proxy.send(upd);
+                let _ = proxy.send(UiUpdate::NetworkAllowanceUpdated(join_anyhow(res, "network toggle")));
             }
             UiCommand::RunOAuthLogin { cancel } => {
                 let px = proxy.clone();
-                let res = crate::auth::run_device_login(None, Some(&cancel), &move |url: &str, code: &str| {
-                    crate::auth::open_browser(url);
-                    let _ = px.send(UiUpdate::OAuthCode(url.to_string(), code.to_string()));
-                }).await.map_err(|e| e.to_string());
+                let res = crate::auth::run_device_login(None, Some(&cancel), &move |url: &str, code: &str| { crate::auth::open_browser(url); let _ = px.send(UiUpdate::OAuthCode(url.to_string(), code.to_string())); }).await.map_err(|e| e.to_string());
                 let _ = proxy.send(UiUpdate::OAuthDone(res));
             }
             UiCommand::FetchCatalog(provs) => {
@@ -252,159 +340,25 @@ pub(crate) fn spawn_ui_command(
                 if !models.is_empty() { let _ = proxy.send(UiUpdate::SetupCatalogLoaded(models)); }
             }
             UiCommand::ManageChat(act) => {
-                let upd = match tokio::task::spawn_blocking(move || handle_tui_chat_action(act, &config, &settings)).await {
-                    Ok(Ok(u)) => u,
-                    Ok(Err(e)) => UiUpdate::WorkerError(e.to_string()),
-                    Err(e) => UiUpdate::WorkerError(format!("Conversation action panicked: {e}")),
-                };
-                let _ = proxy.send(upd);
+                let res = tokio::task::spawn_blocking(move || handle_tui_chat_action(act, &config, &settings)).await;
+                let _ = proxy.send(match join_anyhow(res, "Conversation action") { Ok(u) => u, Err(e) => UiUpdate::WorkerError(e) });
             }
-            UiCommand::ProviderSwitched => {
-                if let Some(btx) = bg_spec_tx && btx.send(BgMsg::ReloadSettings).is_err() {
-                    send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError("Background pipeline worker stopped unexpectedly.".into()));
-                }
-            }
-            UiCommand::SendThreadMessage { target, text, sent_ms } => {
-                let conv = scoped_conv.as_deref();
-                match &target {
-                    ThreadTarget::Executor { slug } => {
-                        let slug_s = slug.clone();
-                        let upd = if let Some(btx) = bg_spec_tx {
-                            if btx.send(BgMsg::ResumeExecutor { config: config.with_settings(&settings), probe_name: slug_s.clone(), note: format!("[Direct User Steering]: {text}") }).is_ok() {
-                                UiUpdate::ThreadMessageDone { target, reply: format!("Delivered direct steering note to Executor ({slug_s}).") }
-                            } else {
-                                UiUpdate::WorkerError("Executor background worker channel closed.".into())
-                            }
-                        } else { UiUpdate::WorkerError("Executor worker unavailable.".into()) };
-                        send_scoped(&proxy, conv, upd);
-                    }
-                    ThreadTarget::ProjectFact => {
-                        let Some(llm_client) = ProviderChainClient::from_settings(&settings, None) else {
-                            let (res_prov, _) = parse_model_ref(&settings.research_model, settings.active_provider());
-                            send_scoped(&proxy, conv, UiUpdate::WorkerError(format!("No credentials configured for {} (Project Fact Agent).", UserSettings::provider_label_for(res_prov))));
-                            return;
-                        };
-                        let run_cfg = config.with_settings(&settings);
-                        let counting = Arc::new(SystemLogLlmClient::with_shared(Arc::new(llm_client), session_usage).with_run_context(
-                            std::time::Instant::now(), run_cfg.research_model.clone(), run_cfg.conversation_dir.clone(),
-                            run_cfg.project_id.clone(), run_cfg.conversation_id.clone(),
-                        ));
-                        crate::system_log::emit(run_cfg.project_id.as_deref(), run_cfg.conversation_id.as_deref(),
-                            SystemEventKind::UserMessage { channel: "tui_project_fact".into(), chars: text.len(), attachments: 0 });
-                        let mut agent = crate::research::ProjectFactAgent::new(&run_cfg, counting);
-                        let upd = match agent.ask_at(&text, crate::envelope::Entity::User, sent_ms).await {
-                            Ok(reply) => UiUpdate::ThreadMessageDone { target, reply },
-                            Err(e) => UiUpdate::WorkerError(format!("Project Fact Agent error: {e:#}")),
-                        };
-                        send_scoped(&proxy, conv, upd);
-                    }
-                    ThreadTarget::ProbeWorker { .. } => send_scoped(&proxy, conv, UiUpdate::WorkerError("Completed Probe worker thread is read-only; steer Specifier or Executor instead.".into())),
-                    ThreadTarget::Companion => {}
-                }
-            }
-            UiCommand::ReplyPermission(_) | UiCommand::CancelActiveWork => {}
-            llm_cmd => {
-                let (p, b) = parse_model_ref(&settings.companion_model, settings.active_provider());
-                let (comp_prov, comp_bare) = (p.to_string(), b.to_string());
+            UiCommand::RunLearn { focus, rev } => {
+                let (p, b) = parse_model_ref(&settings.specifier_model, settings.active_provider());
                 let Some(chain) = ProviderChainClient::from_settings(&settings, None) else {
-                    let retry = match llm_cmd {
-                        UiCommand::SendUserMessage { text, .. } => Some(RetryableAction::SendUserMessage(text)),
-                        UiCommand::AnswerPendingQuestion { question, answer } => Some(RetryableAction::AnswerPendingQuestion { question, answer }),
-                        _ => None,
-                    };
-                    let err = format!("No credentials configured for {}. Sign in or switch model/profile.", UserSettings::provider_label_for(&comp_prov));
-                    send_comp_err(&proxy, scoped_conv.as_deref(), comp_prov, comp_bare, err, retry);
-                    return;
+                    send_spec_err(&proxy, scoped_conv.as_deref(), p.to_string(), b.to_string(), format!("No credentials configured for {}. Sign in or switch model/profile.", UserSettings::provider_label_for(p)), None); return;
                 };
-                let config = config.with_settings(&settings);
-                let llm: Arc<dyn LlmClient> = Arc::new(SystemLogLlmClient::with_shared(Arc::new(chain), session_usage).with_run_context(
-                    std::time::Instant::now(), config.companion_model.clone(), config.conversation_dir.clone(), config.project_id.clone(), config.conversation_id.clone(),
-                ));
-                let clone_opt: Option<Arc<dyn CloneBackend>> = Some(Arc::new(OptiqCloneClient::new(config.clone_url.clone(), config.clone_model.clone(), config.clone_adapter.clone())));
-                let (conv_id, conv) = (config.conversation_id.clone().unwrap_or_else(|| "tui".into()), scoped_conv.as_deref());
-                match llm_cmd {
-                    UiCommand::SendUserMessage { text, sent_ms } => {
-                        let _turn_guard = companion_lock.lock().await;
-                        let mut orch = Companion::new(config.clone(), llm, clone_opt).with_approver(Arc::clone(&approver));
-                        send_scoped(&proxy, conv, UiUpdate::CompanionPhase(CompanionPhase::Acknowledging));
-                        let (spx, sconv) = (proxy.clone(), scoped_conv.clone());
-                        let on_delta = Arc::new(move |delta: &str| send_scoped(&spx, sconv.as_deref(), UiUpdate::ChatStreamDelta(delta.to_string())));
-                        let on_plan: Option<crate::companion::PlanDispatchCallback> = bg_spec_tx.map(|btx| {
-                            let (fpx, fconv, fcfg) = (proxy.clone(), scoped_conv.clone(), config.clone());
-                            Arc::new(move |plan: crate::companion::DispatchedPlan| {
-                                send_scoped(&fpx, fconv.as_deref(), UiUpdate::TurnForwarded(plan.summary.clone()));
-                                if btx.send(BgMsg::ExecutePlan { config: fcfg.clone(), plan }).is_err() {
-                                    send_scoped(&fpx, fconv.as_deref(), UiUpdate::WorkerError("Background pipeline worker channel closed while dispatching plan.".into()));
-                                }
-                            }) as crate::companion::PlanDispatchCallback
-                        });
-                        let turn_t0 = std::time::Instant::now();
-                        match orch.handle_user_message_at(&text, sent_ms, Some(on_delta), on_plan).await {
-                            Ok(outcome) => {
-                                if let Some(reply) = outcome.reply { send_scoped(&proxy, conv, UiUpdate::ChatLine(format!("Companion: {reply}"))); }
-                                if let Some(msg) = outcome.fast_path_summary {
-                                    let tel = crate::report::RunTelemetrySnapshot {
-                                        turns: 1, wall_ms: turn_t0.elapsed().as_millis() as u64,
-                                        model: config.executor_model.clone(), ..Default::default()
-                                    };
-                                    if let Ok(rep) = crate::report::finalize_run_walkthrough(&config, text.clone(), msg.clone(), false, false, &[], None, tel).await {
-                                        send_scoped(&proxy, conv, UiUpdate::ReportReady(Box::new(rep)));
-                                    }
-                                    send_scoped(&proxy, conv, UiUpdate::ExecFinished(msg));
-                                }
-                                if let Some(q) = outcome.question { send_scoped(&proxy, conv, UiUpdate::QuestionReady(q)); }
-                                else if outcome.dispatched_plan_summary.is_some() || outcome.plan_committed.is_some() {
-                                    send_scoped(&proxy, conv, UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
-                                    draft_next_question(&mut orch, &proxy, conv, comp_prov, comp_bare).await;
-                                } else { send_scoped(&proxy, conv, UiUpdate::CompanionPhase(CompanionPhase::Idle)); }
-                            }
-                            Err(e) => send_comp_err(&proxy, conv, comp_prov, comp_bare, e.to_string(), Some(RetryableAction::SendUserMessage(text))),
-                        }
+                let run_cfg = config.with_settings(&settings);
+                match crate::ext_maintainer::run_learn_from_conversation(&run_cfg, make_logged_llm(chain, session_usage, &run_cfg), focus.as_deref()).await {
+                    Ok(summary) => {
+                        send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::PhaseMilestone(format!("✦ /learn: {summary}")));
+                        let (ws, data_dir, cp2) = (run_cfg.workspace_dir.clone(), UserSettings::data_dir(), config_path.clone());
+                        if let Ok((rows, git_commits)) = tokio::task::spawn_blocking(move || crate::tui_views_extra::load_ext_snapshot(&ws, &cp2, &data_dir)).await { let _ = proxy.send(UiUpdate::ExtDataLoaded { rev: rev.wrapping_add(1), rows, git_commits }); }
                     }
-                    UiCommand::AnswerPendingQuestion { question, answer } => {
-                        let _turn_guard = companion_lock.lock().await;
-                        let mut orch = Companion::new(config.clone(), llm, clone_opt).with_approver(Arc::clone(&approver));
-                        send_scoped(&proxy, conv, UiUpdate::CompanionPhase(CompanionPhase::DraftingQuestion));
-                        match orch.ingest_user_answer(&question, &answer, None, Some(&config.training_jsonl_path()), &config.project_name, &conv_id).await {
-                            Ok(ts) => {
-                                let (cfg_r, set_r, rag_r) = (config.clone(), settings.clone(), Arc::clone(&shared_rag));
-                                let rec = RagRecord {
-                                    project: config.project_name.clone(), chat_id: conv_id.clone(), prompt: ts.question.clone(),
-                                    verdict: ts.response.clone(), reasoning: ts.note.clone().unwrap_or_default(),
-                                    source: "companion_qa".into(), media_paths: ts.media_paths.clone(),
-                                };
-                                tokio::task::spawn_blocking(move || index_rag_realtime(&rag_r, &cfg_r, &set_r, &rec));
-                                if orch.has_active_requirement() && let Some(btx) = bg_spec_tx {
-                                    let prompt = format!("User answered \"{}\": {} (note: {}). Update Probes via `commit_probe_plan` if this changes requirements.",
-                                        ts.question, ts.response, ts.note.as_deref().unwrap_or("(none)"));
-                                    if btx.send(BgMsg::ResolveContradiction { config: config.clone(), prompt }).is_err() {
-                                        send_scoped(&proxy, conv, UiUpdate::WorkerError("Background pipeline worker channel closed while updating probes.".into()));
-                                    }
-                                }
-                                draft_next_question(&mut orch, &proxy, conv, comp_prov, comp_bare).await;
-                            }
-                            Err(e) => send_comp_err(&proxy, conv, comp_prov, comp_bare, e.to_string(), Some(RetryableAction::AnswerPendingQuestion { question, answer })),
-                        }
-                    }
-                    UiCommand::ResolveEscalation { escalation, resolution, reasoning } => {
-                        let msg = resolve_user_escalation(&config, &settings, llm.as_ref(), &shared_rag, &conv_id, &escalation, &resolution, &reasoning, bg_spec_tx.as_ref()).await;
-                        send_scoped(&proxy, conv, UiUpdate::PhaseMilestone(format!("⚠ {msg}")));
-                    }
-                    UiCommand::RunLearn { focus, rev } => {
-                        match crate::ext_maintainer::run_learn_from_conversation(&config, llm, focus.as_deref()).await {
-                            Ok(summary) => {
-                                send_scoped(&proxy, conv, UiUpdate::PhaseMilestone(format!("✦ /learn: {summary}")));
-                                let (ws, data_dir, cp2) = (config.workspace_dir.clone(), UserSettings::data_dir(), config_path.clone());
-                                if let Ok((rows, git_commits)) = tokio::task::spawn_blocking(move || crate::tui_views_extra::load_ext_snapshot(&ws, &cp2, &data_dir)).await {
-                                    let _ = proxy.send(UiUpdate::ExtDataLoaded { rev: rev.wrapping_add(1), rows, git_commits });
-                                }
-                            }
-                            Err(e) => send_scoped(&proxy, conv, UiUpdate::WorkerError(format!("/learn failed: {e:#}"))),
-                        }
-                    }
-                    _ => {}
+                    Err(e) => send_scoped(&proxy, scoped_conv.as_deref(), UiUpdate::WorkerError(format!("/learn failed: {e:#}"))),
                 }
             }
+            _ => {}
         }
     })
 }

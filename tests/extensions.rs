@@ -96,13 +96,13 @@ async fn skills_parse_validation_install_and_jailed_read() -> Result<()> {
     let src_dir = write_skill(
         tmp.path(),
         "ux-interview",
-        "license: MIT\nmetadata:\n  mochi_agents: companion, specifier\n",
+        "license: MIT\nmetadata:\n  mochi_agents: specifier, hardener\n",
         "# UX Interview Guide\nAsk concrete questions.",
     )?;
     let parsed = parse_skill_md(&src_dir, "user")?;
     assert_eq!(parsed.name, "ux-interview");
     assert_eq!(parsed.license.as_deref(), Some("MIT"));
-    assert_eq!(parsed.mochi_agents, Some(vec![AgentRole::Companion, AgentRole::Specifier]));
+    assert_eq!(parsed.mochi_agents, Some(vec![AgentRole::Specifier, AgentRole::Hardener]));
 
     // Folder mismatch must fail strict agentskills.io validation
     let bad = tmp.path().join("wrong-folder");
@@ -120,7 +120,7 @@ async fn skills_parse_validation_install_and_jailed_read() -> Result<()> {
 }
 
 #[tokio::test]
-async fn rmcp_stdio_client_annotations_resources_trust_and_fact_readonly_guard() -> Result<()> {
+async fn rmcp_stdio_client_annotations_resources_trust_and_hardener_readonly_guard() -> Result<()> {
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
     let cfg_dir = tmp.path().join("cfg");
@@ -141,7 +141,7 @@ async fn rmcp_stdio_client_annotations_resources_trust_and_fact_readonly_guard()
     let mut store = ExtensionsStore::default();
     store.mcps.insert("docs".into(), mochi::ext_router::ExtensionRoute {
         enabled: true,
-        agents: vec![AgentRole::FactAgent, AgentRole::Specifier, AgentRole::Executor],
+        agents: vec![AgentRole::Hardener, AgentRole::Specifier, AgentRole::Executor],
         rationale: "test".into(), locked: false, source: "project".into(),
     });
     let untrusted = discover_mcp_servers(&ws, &data_dir, &store, &[]);
@@ -164,36 +164,37 @@ async fn rmcp_stdio_client_annotations_resources_trust_and_fact_readonly_guard()
     assert!(is_tool_read_only(ro_tool));
     assert!(!is_tool_read_only(rw_tool));
 
-    // FactAgent CAN call read_docs, CANNOT call delete_item!
-    let ok_ro = mgr.call_tool("docs", "read_docs", serde_json::json!({"topic": "probes"}), AgentRole::FactAgent).await;
+    // Hardener CAN call read_docs, CANNOT call delete_item!
+    let ok_ro = mgr.call_tool("docs", "read_docs", serde_json::json!({"topic": "probes"}), AgentRole::Hardener).await;
     assert!(ok_ro.contains("called read_docs"), "got: {ok_ro}");
-    let blocked_rw = mgr.call_tool("docs", "delete_item", serde_json::json!({"id": "1"}), AgentRole::FactAgent).await;
-    assert!(blocked_rw.contains("read-only"), "FactAgent must be blocked from mutating MCP tool: {blocked_rw}");
+    let blocked_rw = mgr.call_tool("docs", "delete_item", serde_json::json!({"id": "1"}), AgentRole::Hardener).await;
+    assert!(blocked_rw.contains("read-only"), "Hardener must be blocked from mutating MCP tool: {blocked_rw}");
 
     // Executor CAN call delete_item, and MCP resources/read works!
     let ok_rw = mgr.call_tool("docs", "delete_item", serde_json::json!({"id": "1"}), AgentRole::Executor).await;
     assert!(ok_rw.contains("called delete_item"));
-    let res = mgr.read_resource("docs", "doc://architecture", AgentRole::FactAgent).await;
+    let res = mgr.read_resource("docs", "doc://architecture", AgentRole::Hardener).await;
     assert!(res.contains("Mochi clean architecture notes"));
 
-    // Index omits mutating tool for FactAgent
-    let fact_idx = mgr.format_index_for(AgentRole::FactAgent).await;
-    assert!(fact_idx.contains("read_docs") && !fact_idx.contains("delete_item") && fact_idx.contains("doc://architecture"));
+    // Index omits mutating tool for Hardener
+    let hardener_idx = mgr.format_index_for(AgentRole::Hardener).await;
+    assert!(hardener_idx.contains("read_docs") && !hardener_idx.contains("delete_item") && hardener_idx.contains("doc://architecture"));
     Ok(())
 }
 
 #[tokio::test]
 async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
     let tmp = tempdir()?;
-    // Code/write skill -> Companion & FactAgent blocked by Tier 2 safety matrix
+    // Skills permit Specifier, Hardener, and Executor; removed legacy roles must fail closed.
     let code_skill_dir = write_skill(tmp.path(), "rust-refactor", "allowed-tools: Bash Write\n", "Write Rust code")?;
     let code_subj = parse_skill_md(&code_skill_dir, "user")?.to_route_subject();
     let allowed = permitted_roles(&code_subj);
-    assert!(!allowed.contains(&AgentRole::Companion));
-    assert!(!allowed.contains(&AgentRole::FactAgent));
-    assert!(allowed.contains(&AgentRole::Specifier) && allowed.contains(&AgentRole::Executor));
+    assert_eq!(allowed, vec![AgentRole::Specifier, AgentRole::Hardener, AgentRole::Executor]);
+    assert!(AgentRole::parse_csv("companion").is_err());
+    assert!(AgentRole::parse_csv("fact_agent").is_err());
+    assert!(AgentRole::parse_csv("exploiter").is_err());
 
-    // Mock Decisions API returning calibrated choice scores across <=4-question chunked requests
+    // Mock Decisions API returning calibrated choice scores across the 3-role skill batch
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -205,11 +206,9 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
             let _ = sock.read(&mut buf).await;
             let body = serde_json::json!({
                 "results": {
-                    "companion":  { "probabilities": { "useful_for_role": 0.89, "not_relevant": 0.11 } },
-                    "fact_agent": { "probabilities": { "useful_for_role": 0.15, "not_relevant": 0.85 } },
-                    "specifier":  { "probabilities": { "useful_for_role": 0.72, "not_relevant": 0.28 } },
-                    "exploiter":  { "probabilities": { "useful_for_role": 0.12, "not_relevant": 0.88 } },
-                    "executor":   { "probabilities": { "useful_for_role": 0.20, "not_relevant": 0.80 } }
+                    "specifier": { "probabilities": { "useful_for_role": 0.89, "not_relevant": 0.11 } },
+                    "hardener":  { "probabilities": { "useful_for_role": 0.72, "not_relevant": 0.28 } },
+                    "executor":  { "probabilities": { "useful_for_role": 0.20, "not_relevant": 0.80 } }
                 }
             }).to_string();
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -222,13 +221,15 @@ async fn three_tier_multi_agent_router_safety_and_mock_decider() -> Result<()> {
     let mut settings = UserSettings { decider_kind: DeciderKind::Decision, ..Default::default() };
     settings.set_api_key_for("openrouter", "sk-or-v1-mock".into());
     let route = auto_route(&ux_subj, None, "user", &settings, Some(&format!("http://{addr}/decisions"))).await;
-    assert_eq!(route.agents, vec![AgentRole::Companion, AgentRole::Specifier]);
+    assert_eq!(route.agents, vec![AgentRole::Specifier, AgentRole::Hardener]);
     assert!(route.rationale.contains("decider("));
-    assert!(req_count.load(std::sync::atomic::Ordering::SeqCst) >= 2, "5-role decision batch must chunk <=4 questions per request");
+    assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 1, "3-role decision batch fits in a single request");
 
-    // Read-only MCP subject permits FactAgent + Specifier + Executor, NEVER Companion
+    // MCP subjects permit Specifier + Executor, NEVER Hardener
     let mcp_subj = mcp_route_subject("docs", None);
-    assert!(!permitted_roles(&mcp_subj).contains(&AgentRole::Companion));
+    let mcp_allowed = permitted_roles(&mcp_subj);
+    assert_eq!(mcp_allowed, vec![AgentRole::Specifier, AgentRole::Executor]);
+    assert!(!mcp_allowed.contains(&AgentRole::Hardener));
     Ok(())
 }
 
@@ -253,7 +254,7 @@ async fn plugin_marketplace_install_enable_disable_and_remove_atomic() -> Result
         plug_dir.join(".claude-plugin/plugin.json"),
         serde_json::json!({ "name": "acme-kit", "version": "1.2.0", "description": "UX & docs bundle" }).to_string(),
     )?;
-    write_skill(&plug_dir.join("skills"), "clean-copy", "metadata:\n  mochi_agents: companion\n", "Write concise copy.")?;
+    write_skill(&plug_dir.join("skills"), "clean-copy", "metadata:\n  mochi_agents: specifier\n", "Write concise copy.")?;
     let py_srv = tmp.path().join("plug_mcp.py");
     fs::write(&py_srv, MOCK_STDIO_MCP_PY)?;
     let mut mcp = McpConfigFile::default();
@@ -271,14 +272,17 @@ async fn plugin_marketplace_install_enable_disable_and_remove_atomic() -> Result
     assert_eq!(rec.mcps, vec!["acme-docs"]);
 
     let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
-    assert!(store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Companion));
-    assert!(store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::FactAgent));
+    assert!(store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Specifier));
+    assert!(store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::Specifier));
+    assert!(store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::Executor));
+    assert!(!store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::Hardener));
 
     // Disable plugin -> atomically disables both bundled skill and MCP!
     set_plugin_enabled("acme-kit", false, &cfg_dir)?;
     let store = ExtensionsStore::load_from(&ExtensionsStore::path_in(&cfg_dir));
-    assert!(!store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Companion));
-    assert!(!store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::FactAgent));
+    assert!(!store.is_enabled_for(ExtensionKind::Skill, "clean-copy", AgentRole::Specifier));
+    assert!(!store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::Specifier));
+    assert!(!store.is_enabled_for(ExtensionKind::Mcp, "acme-docs", AgentRole::Executor));
 
     // Remove plugin -> atomically removes files + routes
     assert!(remove_plugin("acme-kit", &cfg_dir, &data_dir)?);

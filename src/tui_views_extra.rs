@@ -182,7 +182,7 @@ pub fn load_ext_snapshot(workspace_dir: &Path, config_path: &Path, data_dir: &Pa
 pub struct SettingsView {
     app: App, pub root: View, rail_box: View, rail_title: Text,
     pub sidebar_rows: [View; 9], sidebar_labels: [Text; 9], detail_wrap: View,
-    general_wrap: View, general_title: Text, general_sub: Text, pub general_rows: [OptionRow; 3],
+    general_wrap: View, general_title: Text, general_sub: Text, pub general_rows: [OptionRow; 2],
     pub config_pane: ConfigPaneWidget,
     appearance_wrap: View, appearance_title: Text, appearance_sub: Text,
     swatch_card: SwatchCard, pub theme_rows: [OptionRow; 4], appearance_foot: Text,
@@ -202,7 +202,7 @@ impl SettingsView {
         for row in &sidebar_rows { rail_list = rail_list.child(row); }
         let rail_box = View::new(app).bg(t.mantle).padding_x(2).padding_y(2).gap(0).width(26).shrink(0.0).child(&rail_title).child(&rail_list);
 
-        let (general_hdr, general_title, general_sub) = sec_hdr(app, t, "General", "Core execution budgets, verdict evaluation, and safety thresholds.");
+        let (general_hdr, general_title, general_sub) = sec_hdr(app, t, "General", "Core execution budgets and subjective verdict evaluation.");
         let general_rows = std::array::from_fn(|_| OptionRow::new(app, t));
         let general_wrap = View::new(app).gap(0).grow(1.0).visible(false).child(&general_hdr).child(&option_list(app, &general_rows));
         let config_pane = ConfigPaneWidget::new(app, t);
@@ -297,8 +297,8 @@ impl SettingsView {
 
     fn sync_general(&self, s: &AppState, t: &Theme, focused: bool, avail_w: usize, avail_h: u16) {
         self.general_title.fg(t.text); self.general_sub.fg(t.subtext0);
-        let (pad_x, show_desc, cur) = (if avail_w < 68 { 1 } else { 2 }, avail_h >= 24, s.general_cursor.min(2));
-        let (budget, cb_lbl) = (s.turn_budget_label(), format!("{} consecutive", s.settings.circuit_breaker_threshold));
+        let (pad_x, show_desc, cur) = (if avail_w < 68 { 1 } else { 2 }, avail_h >= 24, s.general_cursor.min(1));
+        let budget = s.turn_budget_label();
         let (dec_lbl, dec_col) = match s.settings.decider_kind {
             crate::config::DeciderKind::Decision => ("Decision API", t.accent),
             crate::config::DeciderKind::Llm => ("LLM", t.blue),
@@ -306,7 +306,6 @@ impl SettingsView {
         for (i, (title, badge, desc)) in [
             ("Turn budget", RowBadge::Pill(&budget, t.teal), "Maximum Specifier & Executor turns per task (Enter to cycle)"),
             ("Judge / Decider mode", RowBadge::Pill(dec_lbl, dec_col), "How Mochi evaluates subjective probe verdicts and escalations (Enter to toggle)"),
-            ("Circuit breaker", RowBadge::Pill(&cb_lbl, t.peach), "Consecutive probe failures before Executor submits a formal Appeal (Enter to cycle)"),
         ].into_iter().enumerate() {
             self.general_rows[i].set(t, cur == i, focused, pad_x, show_desc, false, title, badge, desc);
         }
@@ -395,8 +394,9 @@ impl SettingsView {
                 for (ai, role) in item.agents.iter().enumerate() {
                     if ai > 0 { rsp.push("·".fg(t.surface2)); }
                     let (lbl, col) = match role {
-                        AgentRole::Companion => ("Comp", t.pink), AgentRole::Specifier => ("Spec", t.lavender),
-                        AgentRole::Exploiter => ("Expl", t.peach), AgentRole::Executor => ("Exec", t.blue), AgentRole::FactAgent => ("Fact", t.teal),
+                        AgentRole::Specifier => ("Spec", t.lavender),
+                        AgentRole::Hardener => ("Hard", t.peach),
+                        AgentRole::Executor => ("Exec", t.blue),
                     };
                     rsp.push(lbl.fg(if item.enabled || sel { col } else { t.overlay0 }));
                 }

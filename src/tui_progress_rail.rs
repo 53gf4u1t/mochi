@@ -1,4 +1,11 @@
-use crate::{fs_util::truncate_chars, ledger::{LivingLedger, RequirementStatus}, theme::Theme, tui_components::SPINNER, tui_state::PipelinePhase};
+use crate::{
+    agent_runtime::{StepItem, StepStatus},
+    fs_util::truncate_chars,
+    ledger::{LivingLedger, RequirementStatus},
+    theme::Theme,
+    tui_components::SPINNER,
+    tui_state::PipelinePhase,
+};
 use opentui::prelude::*;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -32,7 +39,8 @@ impl ProgressRail {
 
     #[allow(clippy::too_many_arguments)]
     pub fn sync(
-        &self, ledger: &LivingLedger, probe_stages: &BTreeMap<String, String>, phase: &PipelinePhase,
+        &self, ledger: &LivingLedger, probe_stages: &BTreeMap<String, String>,
+        step_checklists: &BTreeMap<String, Vec<StepItem>>, phase: &PipelinePhase,
         elapsed_secs: Option<u64>, spinner_tick: usize, cursor: usize, focused: bool, t: &Theme,
     ) {
         self.root.bg(t.mantle).border_color(if focused { t.accent } else { t.surface1 });
@@ -50,9 +58,8 @@ impl ProgressRail {
             let stage_col = match phase {
                 PipelinePhase::Idle => t.green,
                 PipelinePhase::WaitingPermission { .. } => t.red,
-                PipelinePhase::WaitingEscalation { .. } | PipelinePhase::HardeningProbes { .. } => t.peach,
-                PipelinePhase::PlanningProbes => t.lavender,
-                _ => t.teal,
+                PipelinePhase::WaitingEscalation { .. } => t.peach,
+                PipelinePhase::ExecutingWorktrees { .. } => t.teal,
             };
             let lbl = if matches!(phase, PipelinePhase::Idle) { "Verified".into() } else { phase.short_label() };
             let mut st_sp = t.pill_spans(lbl, t.crust, stage_col, t.mantle);
@@ -104,23 +111,34 @@ impl ProgressRail {
         for (idx, (row, req)) in pool.iter().zip(ledger.requirements.iter()).enumerate() {
             let is_sel = focused && idx == sel;
             let row_bg = if is_sel { t.surface0 } else { t.base };
-            let st_low = req.probe_name.as_deref().and_then(|p| probe_stages.get(p)).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            let is_hard = st_low.contains("harden") || st_low.contains("exploit");
+            let p_name = req.probe_name.as_deref().unwrap_or(&req.id);
+            let st_low = probe_stages.get(p_name).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let is_hard = st_low.contains("harden");
+            let is_blocked = st_low.contains("block");
             let is_run = st_low.contains("run") || st_low.contains("build") || (req.status == RequirementStatus::Pending && phase.is_active());
             let (glyph, gcol, plbl, pfg, pbg, border_col) = match req.status {
                 RequirementStatus::Pass => ("✓ ", t.green, "Pass", t.crust, t.green, t.green),
                 RequirementStatus::Fail => ("✗ ", t.red, "Fail", t.crust, t.red, t.red),
-                RequirementStatus::Appeal => ("! ", t.peach, "Appeal", t.crust, t.peach, t.peach),
                 RequirementStatus::Escalated => ("! ", t.yellow, "Esc", t.crust, t.yellow, t.yellow),
+                RequirementStatus::Pending if is_blocked => ("! ", t.peach, "Block", t.crust, t.peach, t.peach),
                 RequirementStatus::Pending if is_hard => ("◆ ", t.peach, "Hard", t.crust, t.peach, t.peach),
                 RequirementStatus::Pending if is_run => (spin_pfx.as_str(), t.teal, "Run", t.crust, t.teal, t.teal),
                 RequirementStatus::Pending => ("○ ", t.overlay1, "Wait", t.subtext1, t.surface1, t.surface1),
             };
             row.card.bg(row_bg).border_color(if is_sel { t.accent } else { border_col });
-            let name = truncate_chars(req.probe_name.as_deref().unwrap_or(&req.id), 16);
+            let name = truncate_chars(p_name, 16);
             row.top_left.set_text(vec![glyph.to_string().fg(gcol).bold(), if is_sel { name.fg(t.text).bold() } else { name.fg(t.subtext1) }]);
             row.top_right.set_text(t.pill_spans(plbl, pfg, pbg, row_bg));
-            row.summary.set_text(format!("  {}", truncate_chars(&req.summary, 24)).fg(t.overlay1));
+            let active_step = step_checklists.get(&format!("executor:{p_name}"))
+                .or_else(|| step_checklists.get(&format!("hardener:{p_name}")))
+                .and_then(|steps| {
+                    let done = steps.iter().filter(|s| s.status == StepStatus::Done).count();
+                    let cur = steps.iter().find(|s| s.status == StepStatus::InProgress)
+                        .or_else(|| steps.iter().find(|s| s.status == StepStatus::Pending))?;
+                    Some(format!("{done}/{} {}", steps.len(), cur.title))
+                });
+            let sub = active_step.as_deref().unwrap_or(&req.summary);
+            row.summary.set_text(format!("  {}", truncate_chars(sub, 24)).fg(if active_step.is_some() { t.teal } else { t.overlay1 }));
         }
         if focused { self.scroll.scroll_to(0.0, (sel * 3).saturating_sub(3) as f64); }
     }

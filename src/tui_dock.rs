@@ -175,9 +175,9 @@ impl EscalationCard {
     }
     pub fn sync(&self, s: &AppState, t: &Theme, tw: u16) {
         let Some(esc) = show_dock(&self.root, &s.pending_escalation, !s.esc_deferred && s.pending_permission.is_none(), tw) else { return; };
-        self.hdr_title.set_text(format!("{} · {}/{}", if esc.kind == "judge" { "Judge Escalation" } else { "Contradiction" }, esc.probe_name, esc.request_id).fg(t.accent).bold());
+        self.hdr_title.set_text(format!("Judge Escalation · {}/{}", esc.probe_name, esc.request_id).fg(t.accent).bold());
         let mut sp = vec![
-            format!("{}\n", esc.question).fg(t.text).bold(), "Context   ".fg(t.overlay0), format!("{}\n", esc.contradiction).fg(t.peach),
+            format!("{}\n", esc.question).fg(t.text).bold(), "Rubric    ".fg(t.overlay0), format!("{}\n", esc.rubric).fg(t.peach),
             "Decider   ".fg(t.overlay0), format!("{} · {:?}", crate::config::bare_model_id(&s.settings.decider_model), s.settings.decider_kind).fg(t.blue),
         ];
         if !esc.media_paths.is_empty() { sp.push("\nMedia     ".fg(t.overlay0)); sp.push(esc.media_paths.join(", ").fg(t.subtext0)); }

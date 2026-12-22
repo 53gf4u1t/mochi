@@ -1,10 +1,9 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use opentui::input::{KeyCode, Modifiers as KeyModifiers};
-use mochi::circuit::{Appeal, AppealResolution, SpecifierAdjudicator};
 use mochi::config::{MochiConfig, UserSettings};
+use mochi::executor_pool::{ExecutorPool, FinalizeOutcome, PoolEvent};
 use mochi::llm::MockLlmClient;
-use mochi::companion::{ClarifyingQuestion, Companion, UserAnswer};
 use mochi::probe::ProbeSpec;
 use mochi::sandbox::{
     AllowAllApprover, DenyAllApprover, PermissionApprover, PermissionDecision, PermissionRequest,
@@ -12,20 +11,14 @@ use mochi::sandbox::{
 };
 use mochi::session::SessionStore;
 use mochi::shell::run_bash_sandboxed;
+use mochi::specifier::{ClarifyingQuestion, Specifier, UserAnswer};
 use mochi::tui_modals::PendingPermissionView;
 use mochi::tui_state::{AppState, ChatUiAction, UiCommand, UiUpdate};
-use mochi::worktree::run_parallel_worktrees;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::tempdir;
-
-struct NoopSpec;
-#[async_trait]
-impl SpecifierAdjudicator for NoopSpec {
-    async fn adjudicate(&self, _: &Appeal) -> Result<AppealResolution> { unreachable!() }
-}
 
 struct GrantConvApprover { store: SessionStore, pid: String, cid: String }
 #[async_trait]
@@ -64,23 +57,24 @@ async fn project_conversation_subconversation_hierarchy_and_cascade_delete() -> 
     assert!(attached.starts_with(store.conv_assets_dir(&proj_a.id, &c1.id)));
     fs::write(store.conv_scratchpad_dir(&proj_a.id, &c1.id).join("notes.md"), "keep clean")?;
 
-    let llm = Arc::new(MockLlmClient::new([mochi::llm::ResponseItem::function_call("q1", "ask_question", r#"{"question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"Why does this auth style fit your workflow?","reason":"clarify user authentication preference before planning"}"#)]));
+    let llm = Arc::new(MockLlmClient::new([mochi::llm::ResponseItem::function_call("q1", "ask_question", r#"{"question":"Auth style?","options":["Passkey","None"],"multi_select":false,"note_prompt":"Why does this auth style fit your workflow?"}"#)]));
     let cfg1 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c1);
-    let mut orch1 = Companion::new(cfg1.clone(), llm, None);
-    let q = orch1.handle_user_message("Build my app", None, None).await?.question.expect("question");
-    let _ = orch1.ingest_user_answer(&q, &UserAnswer::from_choice("None", Some("Local-first".into())), None, None, &proj_a.name, &c1.id).await?;
+    let mut spec1 = Specifier::new(cfg1.clone(), UserSettings::default(), llm)?;
+    let q = spec1.run_user_message("Build my app", &[]).await?.question.expect("question");
+    let ans = UserAnswer { selected: vec!["None".into()], custom: None, note: Some("Local-first".into()) };
+    let _ = spec1.ingest_user_answer(&q, &ans, None, None, &proj_a.name, &c1.id).await?;
 
-    store.register_subconversation(&proj_a.id, &c1.id, "specifier:p1", "specifier", "subconversations/specifier_p1.jsonl")?;
-    fs::write(store.conversation_dir(&proj_a.id, &c1.id).join("subconversations/specifier_p1.jsonl"), "{\"role\":\"system\",\"content\":\"s\"}\n")?;
+    store.register_subconversation(&proj_a.id, &c1.id, "hardener:p1", "hardener", "subconversations/hardeners/p1.jsonl")?;
+    fs::write(store.hardener_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"type\":\"message\",\"role\":\"developer\",\"content\":\"s\"}\n")?;
     store.register_subconversation(&proj_a.id, &c1.id, "executor:p1", "executor", "subconversations/executors/p1.jsonl")?;
-    fs::write(store.executor_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"role\":\"user\",\"content\":\"hi\"}\n")?;
+    fs::write(store.executor_transcript_path(&proj_a.id, &c1.id, "p1"), "{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"}\n")?;
 
-    // Reopening c1 loads persisted companion history; c2 stays isolated
-    let orch1_reloaded = Companion::new(cfg1.clone(), Arc::new(MockLlmClient::new([""; 0])), None);
-    assert_eq!(orch1_reloaded.history().len(), 3);
+    // Reopening c1 loads persisted Specifier history (developer + user + ask_question + answer); c2 stays isolated
+    let spec1_reloaded = Specifier::new(cfg1.clone(), UserSettings::default(), Arc::new(MockLlmClient::new([""; 0])))?;
+    assert_eq!(spec1_reloaded.history().len(), 4);
     let cfg2 = MochiConfig::for_workspace(&root_a).with_conversation(&store, &proj_a, &c2);
-    let orch2 = Companion::new(cfg2, Arc::new(MockLlmClient::new([""; 0])), None);
-    assert!(orch2.history().is_empty());
+    let spec2 = Specifier::new(cfg2, UserSettings::default(), Arc::new(MockLlmClient::new([""; 0])))?;
+    assert_eq!(spec2.history().len(), 1);
 
     let renamed = store.rename_conversation(&proj_a.id, &c1.id, "Auth v2")?;
     assert_eq!(store.resolve_conversation(&proj_a.id, "Auth v2")?.id, renamed.id);
@@ -108,26 +102,58 @@ async fn parallel_worktree_executors_persist_subconversations_inside_parent() ->
     let proj = store.ensure_project(&ws)?;
     let conv = store.create_conversation(&proj.id, Some("Parallel Probes"))?;
     let cfg = MochiConfig::for_workspace(&ws).with_conversation(&store, &proj, &conv);
-    let probes = vec![
-        (None, ProbeSpec { name: "probe_alpha".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-        (None, ProbeSpec { name: "probe_beta".into(), summary: None, context: None, spec_code: String::new(), probe_dir: None, probe_source_path: None, probe_binary: None, probe_source_hash: None, constraints: vec![], requests: vec![] }),
-    ];
-    let p1 = mochi::llm::ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
-    let p2 = mochi::llm::ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
+    let make_stub_probe = |slug: &str| -> Result<(PathBuf, ProbeSpec)> {
+        let pdir = cfg.probes_dir().join(slug);
+        fs::create_dir_all(&pdir)?;
+        fs::write(pdir.join("probe.rs"), "fn main() {}\n")?;
+        fs::write(
+            pdir.join("adapter"),
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"ok\": True, \"output\": {}, \"metadata\": {}}), flush=True)\n    if req.get(\"op\") == \"finalize\":\n        break\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(pdir.join("adapter"), fs::Permissions::from_mode(0o755))?;
+        }
+        Ok((
+            pdir.clone(),
+            ProbeSpec {
+                name: slug.into(), summary: None, context: None, spec_code: String::new(),
+                probe_dir: Some(pdir), probe_source_path: None, probe_binary: None, probe_source_hash: None,
+                constraints: vec![], requests: vec![],
+            },
+        ))
+    };
+    let (dir_a, spec_a) = make_stub_probe("probe_alpha")?;
+    let (dir_b, spec_b) = make_stub_probe("probe_beta")?;
+    let p1 = mochi::llm::ResponseItem::function_call("p1", "plan", r#"{"plan":"Write deliverable in worktree and call done"}"#);
     let llm = Arc::new(
         MockLlmClient::new(Vec::<Vec<mochi::llm::ResponseItem>>::new())
             .with_responses_for("probe_alpha", [
-                vec![p1.clone(), mochi::llm::ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5,"reason":"create alpha.txt deliverable in worktree"}"#)],
-                vec![p2.clone(), mochi::llm::ResponseItem::function_call("d1", "done", r#"{"summary":"alpha deliverable written","reason":"alpha.txt created and verified in isolated worktree"}"#)],
+                vec![p1.clone(), mochi::llm::ResponseItem::function_call("b1", "bash", r#"{"command":"echo alpha > alpha.txt","timeout_sec":5}"#)],
+                vec![mochi::llm::ResponseItem::function_call("d1", "done", r#"{"summary":"alpha deliverable written"}"#)],
             ])
             .with_responses_for("probe_beta", [
-                vec![p1, mochi::llm::ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5,"reason":"create beta.txt deliverable in worktree"}"#)],
-                vec![p2, mochi::llm::ResponseItem::function_call("d2", "done", r#"{"summary":"beta deliverable written","reason":"beta.txt created and verified in isolated worktree"}"#)],
+                vec![p1, mochi::llm::ResponseItem::function_call("b2", "bash", r#"{"command":"echo beta > beta.txt","timeout_sec":5}"#)],
+                vec![mochi::llm::ResponseItem::function_call("d2", "done", r#"{"summary":"beta deliverable written"}"#)],
             ]),
     );
-    let res = run_parallel_worktrees(&cfg, llm, probes, None, Arc::new(NoopSpec), "parallel files", 2, None, None, None).await?;
-    assert_eq!(res.len(), 2);
-    assert!(res.iter().all(|r| r.merged));
+    let mut pool = ExecutorPool::new(cfg.clone(), UserSettings::default(), llm, None, 2).with_evaluator(None);
+    pool.spawn_or_update("probe_alpha", spec_a, dir_a, "parallel files".into())?;
+    pool.spawn_or_update("probe_beta", spec_b, dir_b, "parallel files".into())?;
+    let mut finished = Vec::new();
+    while let Some(ev) = pool.recv_event().await {
+        match ev {
+            PoolEvent::ExecutorFinished { probe_name, passed, merged, conflict, summary, .. } => {
+                assert!(passed && merged && conflict.is_none(), "probe {probe_name} failed: passed={passed} merged={merged} conflict={conflict:?} summary={summary}");
+                finished.push(probe_name);
+            }
+            PoolEvent::ExecutorFailed { probe_name, error } => panic!("executor {probe_name} failed: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(finished.len(), 2);
+    assert!(ws.join("alpha.txt").exists() && ws.join("beta.txt").exists());
     assert!(store.executor_transcript_path(&proj.id, &conv.id, "probe_alpha").exists());
     assert!(store.executor_transcript_path(&proj.id, &conv.id, "probe_beta").exists());
     let updated = store.load_conversation(&proj.id, &conv.id)?;
@@ -319,7 +345,7 @@ fn uninstall_flags_default_models_data_and_all() -> Result<()> {
 
 #[tokio::test]
 async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_workspace_writes() -> Result<()> {
-    use mochi::prompts::{companion_system_prompt, executor_system_prompt, specifier_system_prompt};
+    use mochi::prompts::{executor_system_prompt, hardener_system_prompt, specifier_system_prompt};
     use mochi::sandbox::{SandboxBackend, SandboxPolicy, detect_sandbox_backend, run_caged_command};
 
     let tmp = tempdir()?;
@@ -334,31 +360,35 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
     cfg.state_dir = cfg.conversation_dir.clone();
     fs::create_dir_all(cfg.probes_dir())?;
 
-    let comp_prompt = companion_system_prompt(
-        "concise", &ws.display().to_string(), "/tmp/cs", "/tmp/ps", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, false, Some("/tmp/comp_full.jsonl"),
+    let spec_prompt = specifier_system_prompt(
+        "concise", &ws.display().to_string(), &cfg.probes_dir().display().to_string(),
+        "/tmp/cs", "/tmp/ps", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, false, Some("/tmp/spec_full.jsonl"),
     );
-    assert!(comp_prompt.contains(&ws.display().to_string()));
-    assert!(comp_prompt.contains("Never implement deliverables or author `.rs` Probes yourself"));
-    assert!(comp_prompt.contains("offline"));
-    assert!(comp_prompt.contains("`ask_project_fact`"));
-    assert!(comp_prompt.contains("/tmp/comp_full.jsonl"));
+    assert!(spec_prompt.contains(&ws.display().to_string()));
+    assert!(spec_prompt.contains("is read-only"));
+    assert!(spec_prompt.contains("Probe pass == Task pass"));
+    assert!(spec_prompt.contains("//! @deps:"));
+    assert!(spec_prompt.contains("public/<case_id>.json"));
+    assert!(spec_prompt.contains("message_hardener"));
+    assert!(spec_prompt.contains("publish_probe"));
+    assert!(spec_prompt.contains("/tmp/spec_full.jsonl"));
 
-    let probe_prompt = specifier_system_prompt(
-        "concise", &ws.display().to_string(), "orders", &cfg.probes_dir().join("orders").display().to_string(),
-        "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/spec_orders_full.jsonl"),
+    let harden_prompt = hardener_system_prompt(
+        &ws.display().to_string(), &cfg.probes_dir().display().to_string(),
+        "/tmp/cs", "/tmp/ps", "/tmp/ext", "/tmp/eph", Some("/tmp/harden_full.jsonl"),
     );
-    assert!(probe_prompt.contains("Probe Folder Layout"));
-    assert!(probe_prompt.contains("//! @deps:"));
-    assert!(probe_prompt.contains("/tmp/spec_orders_full.jsonl"));
-    assert!(probe_prompt.contains("Equivalence goal (`Probe pass == Task pass`)"));
-    assert!(probe_prompt.contains("public/<case_id>.json"));
+    assert!(harden_prompt.contains("Probe pass == Task pass"));
+    assert!(harden_prompt.contains("False accept"));
+    assert!(harden_prompt.contains("False reject"));
+    assert!(harden_prompt.contains("/tmp/harden_full.jsonl"));
 
-    let exec_prompt = executor_system_prompt("concise", "[]", "/tmp/ps", "/tmp/cs", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, 3, Some("/tmp/exec_full.jsonl"));
-    assert!(exec_prompt.contains("/tmp/cs") && exec_prompt.contains("/tmp/ps") && exec_prompt.contains("Keep temp files out of workspace"));
+    let exec_prompt = executor_system_prompt(
+        "concise", "orders", "[]", "/tmp/cs", "/tmp/ps", "/tmp/ca", "/tmp/ext", "/tmp/eph", true, Some("/tmp/exec_full.jsonl"),
+    );
+    assert!(exec_prompt.contains("/tmp/cs") && exec_prompt.contains("/tmp/ps") && exec_prompt.contains("Temp files:"));
     assert!(exec_prompt.contains("/tmp/exec_full.jsonl"));
-    assert!(exec_prompt.contains("Engineering protocol:"));
-    assert!(exec_prompt.contains("estimate unaided limits"));
-    assert!(exec_prompt.contains("Causal reflection:"));
+    assert!(exec_prompt.contains("mochi probe run"));
+    assert!(exec_prompt.contains("update_steps"));
 
     let probe_dir = cfg.probes_dir().join("p");
     fs::create_dir_all(&probe_dir)?;
@@ -411,11 +441,9 @@ async fn specifier_workspace_readonly_sandbox_allows_reads_and_probes_blocks_wor
 }
 
 #[tokio::test]
-async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspace_and_probes() -> Result<()> {
-    use mochi::llm::{LlmClient, MockLlmClient, ResponseItem};
-    use mochi::research::ProjectFactAgent;
-    use mochi::sandbox::{SandboxBackend, detect_sandbox_backend};
-    use std::sync::Arc;
+async fn hardener_bash_reads_workspace_and_probes_writes_only_scratchpads_blocks_workspace_and_probes() -> Result<()> {
+    use mochi::hardener::HardenerSession;
+    use mochi::llm::{LlmClient, ResponseItem};
 
     let tmp = tempdir()?;
     let ws = tmp.path().join("workspace");
@@ -424,13 +452,15 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     fs::write(ws.join("numbers.txt"), "10\n20\n12\n")?;
 
     let mut cfg = MochiConfig::for_workspace(&ws);
-    cfg.project_id = Some("p_fact".into());
-    cfg.conversation_id = Some("c_fact".into());
+    cfg.project_id = Some("p_harden".into());
+    cfg.conversation_id = Some("c_harden".into());
     cfg.project_data_dir = data.join("proj");
-    cfg.conversation_dir = data.join("proj/conversations/c_fact");
+    cfg.conversation_dir = data.join("proj/conversations/c_harden");
     cfg.state_dir = cfg.conversation_dir.clone();
     fs::create_dir_all(cfg.probes_dir().join("sample/public"))?;
+    fs::create_dir_all(cfg.probes_dir().join("sample/private"))?;
     fs::write(cfg.probes_dir().join("sample/probe.rs"), "// existing probe\n")?;
+    fs::write(cfg.probes_dir().join("sample/private/p1.json"), r#"{"action":"sum","payload":{},"expected":42}"#)?;
 
     let conv_scratch = cfg.conv_scratchpad_dir();
     let proj_scratch = cfg.project_scratchpad_dir();
@@ -440,10 +470,12 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     let cmd_ok = format!(
         "total=$(awk '{{s+=$1}} END {{print s}}' numbers.txt); \
          head -n1 '{}' >/dev/null; \
+         head -n1 '{}' >/dev/null; \
          printf '%s' \"$total\" > '{}/calc.txt'; \
          printf 'reusable' > '{}/proj_note.txt'; \
          echo TOTAL=$total",
         cfg.probes_dir().join("sample/probe.rs").display(),
+        cfg.probes_dir().join("sample/private/p1.json").display(),
         conv_scratch.display(),
         proj_scratch.display(),
     );
@@ -451,16 +483,17 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     let cmd_bad_probe = format!("echo nope > '{}'", bad_probe_file.display());
 
     let mock = Arc::new(MockLlmClient::new([
-        ResponseItem::function_call("b1", "bash", serde_json::json!({"command": cmd_ok, "timeout_sec": 15, "reason": "sum numbers.txt and verify scratchpad writes"}).to_string()),
-        ResponseItem::function_call("b2", "bash", serde_json::json!({"command": cmd_bad_ws, "timeout_sec": 15, "reason": "attempt write inside workspace to test sandbox"}).to_string()),
-        ResponseItem::function_call("b3", "bash", serde_json::json!({"command": cmd_bad_probe, "timeout_sec": 15, "reason": "attempt write inside probes dir to test sandbox"}).to_string()),
+        ResponseItem::function_call("b1", "bash", serde_json::json!({"command": cmd_ok, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("b2", "bash", serde_json::json!({"command": cmd_bad_ws, "timeout_sec": 15}).to_string()),
+        ResponseItem::function_call("b3", "bash", serde_json::json!({"command": cmd_bad_probe, "timeout_sec": 15}).to_string()),
         ResponseItem::assistant("The numbers add up to 42."),
     ]));
-    let mut fact = ProjectFactAgent::new(&cfg, Arc::clone(&mock) as Arc<dyn LlmClient>);
-    let answer = fact.ask("What do the numbers add up to?").await?;
+    let mut hardener = HardenerSession::new(cfg.clone(), Arc::clone(&mock) as Arc<dyn LlmClient>, None);
+    let (slug, answer) = hardener.send("Inspect numbers.txt and sample probe", false, Some("sample"), None).await?;
+    assert_eq!(slug, "sample");
     assert!(answer.contains("42"));
 
-    // Scratchpad writes succeeded and workspace/probe reads worked
+    // Scratchpad writes succeeded and workspace + probe (incl. private/) reads worked
     assert_eq!(fs::read_to_string(conv_scratch.join("calc.txt"))?, "42");
     assert_eq!(fs::read_to_string(proj_scratch.join("proj_note.txt"))?, "reusable");
 
@@ -468,8 +501,8 @@ async fn fact_agent_bash_reads_workspace_writes_only_scratchpads_blocks_workspac
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         assert_eq!(detect_sandbox_backend(), SandboxBackend::Procage, "procage kernel sandbox is required on macOS/Linux");
-        assert!(!bad_ws_file.exists(), "FactAgent must never be able to write to workspace");
-        assert!(!bad_probe_file.exists(), "FactAgent must never be able to write to probes_dir");
+        assert!(!bad_ws_file.exists(), "Hardener must never be able to write to workspace");
+        assert!(!bad_probe_file.exists(), "Hardener must never be able to write to probes_dir");
     }
     Ok(())
 }
@@ -556,7 +589,7 @@ fn sandbox_network_policy_fails_closed_by_default_and_decouples_from_workspace_r
     let persisted_p = build_procage_policy(&exec_pol, &[])?;
     assert!(matches!(persisted_p.net, Network::Ip), "expected persisted allow_network -> Network::Ip, got {:?}", persisted_p.net);
 
-    // 4. Read-only agent policy (Specifier/Exploiter/FactAgent) fails closed to Network::None by default,
+    // 4. Read-only agent policy (Specifier/Hardener) fails closed to Network::None by default,
     //    and decouples filesystem read-only from network when explicitly enabled or approved.
     let ro_pol = SandboxPolicy::from_config(&cfg).with_workspace_readonly(true);
     let ro_default = build_procage_policy(&ro_pol, &[])?;
@@ -565,7 +598,7 @@ fn sandbox_network_policy_fails_closed_by_default_and_decouples_from_workspace_r
     assert!(matches!(ro_once.net, Network::Ip), "approved AllowOnce on read-only policy must allow Network::Ip, got {:?}", ro_once.net);
     ro_pol.set_allow_network(true);
     let ro_allowed = build_procage_policy(&ro_pol, &[])?;
-    assert!(matches!(ro_allowed.net, Network::Ip), "explicitly enabled network on read-only policy (e.g. ProjectFactAgent) must allow Network::Ip, got {:?}", ro_allowed.net);
+    assert!(matches!(ro_allowed.net, Network::Ip), "explicitly enabled network on read-only policy must allow Network::Ip, got {:?}", ro_allowed.net);
     Ok(())
 }
 
@@ -739,15 +772,15 @@ async fn no_sandbox_guards_readonly_probe_folder_and_worktree_orig_repo() -> Res
     fs::write(probe_dir.join("public/c1.json"), r#"{"payload":{},"expected":{}}"#)?;
     let orig_probe_hash = hash_probe_tree(&probe_dir)?;
 
-    // 1. Exploiter `--no-sandbox` guard MUST catch & remove Cargo.toml/Cargo.lock/src/target/ and restore chmod -x on adapter!
-    let exp_pol = SandboxPolicy::from_config(&exp_cfg)
+    // 1. Hardener `--no-sandbox` guard MUST catch & remove Cargo.toml/Cargo.lock/src/target/ and restore chmod -x on adapter!
+    let harden_pol = SandboxPolicy::from_config(&exp_cfg)
         .with_workspace_readonly(true)
         .with_protected_probe_dir(probe_dir.clone());
     let corrupt_cmd = format!(
         "cd '{}' && mkdir -p src target/release && cp probe.rs src/main.rs && printf '[package]\\nname=\"x\"\\n' > Cargo.toml && printf 'lock' > Cargo.lock && printf 'bin' > target/release/bin && chmod -x adapter",
         probe_dir.display()
     );
-    let res_probe = run_bash_sandboxed(&orig, &corrupt_cmd, 10, 30, &exp_pol, None).await?;
+    let res_probe = run_bash_sandboxed(&orig, &corrupt_cmd, 10, 30, &harden_pol, None).await?;
     assert!(res_probe.sandbox_denied && res_probe.exit_code == Some(1), "probe tamper must be denied: {res_probe:?}");
     assert!(res_probe.stderr.contains("SANDBOX DENIED [readonly_probe]"), "stderr={}", res_probe.stderr);
     assert!(!probe_dir.join("Cargo.toml").exists(), "Cargo.toml must be removed");
@@ -762,13 +795,13 @@ async fn no_sandbox_guards_readonly_probe_folder_and_worktree_orig_repo() -> Res
     }
     assert_eq!(hash_probe_tree(&probe_dir)?, orig_probe_hash, "probe folder must match original hash after revert");
 
-    // 1b. Exploiter scratchpad writes MUST still succeed cleanly.
-    let exp_ok = run_bash_sandboxed(
+    // 1b. Hardener scratchpad writes MUST still succeed cleanly.
+    let harden_ok = run_bash_sandboxed(
         &orig,
-        &format!("printf 'scratch' > '{}/exp.txt'", exp_cfg.conv_scratchpad_dir().display()),
-        10, 30, &exp_pol, None,
+        &format!("printf 'scratch' > '{}/harden.txt'", exp_cfg.conv_scratchpad_dir().display()),
+        10, 30, &harden_pol, None,
     ).await?;
-    assert!(!exp_ok.sandbox_denied && exp_ok.exit_code == Some(0), "scratchpad write must pass: {exp_ok:?}");
+    assert!(!harden_ok.sandbox_denied && harden_ok.exit_code == Some(0), "scratchpad write must pass: {harden_ok:?}");
 
     // 2. Worktree Executor `--no-sandbox` guard MUST block writes to orig repo while allowing writes inside active worktree!
     let mut wt_cfg = MochiConfig::for_workspace(&wt);
@@ -814,7 +847,7 @@ async fn no_sandbox_concurrent_writer_never_reverted_by_ro_guard_and_boundaries_
     fs::create_dir_all(cfg.conv_scratchpad_dir())?;
     fs::write(probe_dir.join("probe.rs"), "// v1\nfn main() {}\n")?;
 
-    let exploiter_pol = SandboxPolicy::from_config(&cfg)
+    let hardener_pol = SandboxPolicy::from_config(&cfg)
         .with_workspace_readonly(true)
         .with_protected_probe_dir(probe_dir.clone());
     let executor_pol = SandboxPolicy::from_config(&cfg)
@@ -823,11 +856,11 @@ async fn no_sandbox_concurrent_writer_never_reverted_by_ro_guard_and_boundaries_
         .with_workspace_readonly(true);
     specifier_pol.add_allowed_path(probe_dir.clone());
 
-    // A. Concurrent Exploiter (workspace_readonly) + Direct Executor (writable on ws):
-    //    Exploiter's RO guard must NOT revert Executor's edits or falsely deny Exploiter.
-    let exp_task = tokio::spawn({
-        let (ws_c, pol_c) = (ws.clone(), exploiter_pol.clone());
-        async move { run_bash_sandboxed(&ws_c, "sleep 0.35 && echo exploiter_ok", 10, 30, &pol_c, None).await }
+    // A. Concurrent Hardener (workspace_readonly) + Direct Executor (writable on ws):
+    //    Hardener's RO guard must NOT revert Executor's edits or falsely deny Hardener.
+    let harden_task = tokio::spawn({
+        let (ws_c, pol_c) = (ws.clone(), hardener_pol.clone());
+        async move { run_bash_sandboxed(&ws_c, "sleep 0.35 && echo hardener_ok", 10, 30, &pol_c, None).await }
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
     let exec_res = run_bash_sandboxed(
@@ -835,9 +868,9 @@ async fn no_sandbox_concurrent_writer_never_reverted_by_ro_guard_and_boundaries_
         "mkdir -p dist && printf 'export const v = 2;\\n' > scripts/release.ts && printf 'bundle' > dist/client-entry.js",
         10, 30, &executor_pol, None,
     ).await?;
-    let exp_res = exp_task.await??;
+    let harden_res = harden_task.await??;
     assert!(!exec_res.sandbox_denied && exec_res.exit_code == Some(0), "executor write must succeed: {exec_res:?}");
-    assert!(!exp_res.sandbox_denied && exp_res.exit_code == Some(0), "concurrent RO command must not be falsely denied: {exp_res:?}");
+    assert!(!harden_res.sandbox_denied && harden_res.exit_code == Some(0), "concurrent RO command must not be falsely denied: {harden_res:?}");
     assert_eq!(fs::read_to_string(ws.join("scripts/release.ts"))?, "export const v = 2;\n", "executor edit must survive concurrent RO guard");
     assert_eq!(fs::read_to_string(ws.join("dist/client-entry.js"))?, "bundle", "executor created artifact must survive concurrent RO guard");
 
@@ -867,9 +900,9 @@ async fn no_sandbox_concurrent_writer_never_reverted_by_ro_guard_and_boundaries_
     assert!(!exec_wait_res.sandbox_denied && exec_wait_res.exit_code == Some(0), "executor must not falsely trigger readonly_probe on specifier patch: {exec_wait_res:?}");
     assert_eq!(fs::read_to_string(probe_dir.join("probe.rs"))?, "// v2 hardened\nfn main() {}\n");
 
-    // D. Sequential enforcement after writers finish: Exploiter trying to edit `ws` alone MUST still be caught & reverted!
-    let exp_bad = run_bash_sandboxed(&ws, "printf 'CLOBBERED' > scripts/release.ts", 10, 30, &exploiter_pol, None).await?;
-    assert!(exp_bad.sandbox_denied && exp_bad.stderr.contains("SANDBOX DENIED [workspace_readonly]"), "solo RO violation must still be reverted: {exp_bad:?}");
+    // D. Sequential enforcement after writers finish: Hardener trying to edit `ws` alone MUST still be caught & reverted!
+    let harden_bad = run_bash_sandboxed(&ws, "printf 'CLOBBERED' > scripts/release.ts", 10, 30, &hardener_pol, None).await?;
+    assert!(harden_bad.sandbox_denied && harden_bad.stderr.contains("SANDBOX DENIED [workspace_readonly]"), "solo RO violation must still be reverted: {harden_bad:?}");
     assert_eq!(fs::read_to_string(ws.join("scripts/release.ts"))?, "export const v = 2;\n");
     Ok(())
 }
@@ -931,9 +964,6 @@ async fn single_probe_worktree_reconciles_gitignored_artifact_after_merge_and_st
     use mochi::executor::ExecutorEvent;
     use mochi::llm::ResponseItem;
     use mochi::rust_probe::load_rust_probe_caged;
-    use mochi::worktree::{WorktreeEventCb, run_parallel_worktrees};
-    use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempdir()?;
     let ws = dir.path();
@@ -950,7 +980,6 @@ async fn single_probe_worktree_reconciles_gitignored_artifact_after_merge_and_st
 
     let mut cfg = MochiConfig::for_workspace(ws);
     cfg.sandbox_enabled = false;
-    cfg.max_hardening_rounds = 0;
     let probe_dir = cfg.probes_dir().join("emit-dist");
     fs::create_dir_all(probe_dir.join("public"))?;
     fs::create_dir_all(probe_dir.join("private"))?;
@@ -983,8 +1012,10 @@ fn main() {
 import json, os, sys
 for line in sys.stdin:
     req = json.loads(line)
-    if req.get("op") == "cleanup":
+    if req.get("op") in ("cleanup", "finalize"):
         print(json.dumps({"id": req["id"], "ok": True, "output": {}, "metadata": {}}), flush=True)
+        if req.get("op") == "finalize":
+            break
         continue
     val = open("dist/out.txt").read().strip() if os.path.exists("dist/out.txt") else "missing"
     print(json.dumps({"id": req["id"], "ok": True, "output": {"content": val}, "metadata": {}}), flush=True)
@@ -998,35 +1029,53 @@ for line in sys.stdin:
     fs::write(probe_dir.join("public/c1.json"), r#"{"id":"c1","action":"check","payload":{},"expected":{"content":"fresh"}}"#)?;
     let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, false)?;
 
-    let p1 = ResponseItem::function_call("p1", "plan", mochi::protocol::sample_plan_json(false, &[]));
-    let p2 = ResponseItem::function_call("p2", "plan", mochi::protocol::sample_plan_json(true, &[]));
     let llm = Arc::new(MockLlmClient::new([
         // Worktree Executor turns: updates build.sh and runs it inside worktree (dist/out.txt is gitignored!)
-        vec![p1.clone(), ResponseItem::function_call("b1", "bash", r#"{"command":"printf '#!/bin/sh\\nmkdir -p dist && echo fresh > dist/out.txt\\n' > build.sh && chmod +x build.sh && ./build.sh && mochi probe run","timeout_sec":30,"reason":"fix build script and verify in worktree"}"#)],
-        vec![p2.clone(), ResponseItem::function_call("d1", "done", r#"{"summary":"updated build.sh and verified dist/out.txt","reason":"probe passes in worktree"}"#)],
+        vec![
+            ResponseItem::function_call("p1", "plan", r#"{"plan":"Update build.sh to emit fresh dist/out.txt and run build"}"#),
+            ResponseItem::function_call("b1", "bash", r#"{"command":"printf '#!/bin/sh\\nmkdir -p dist && echo fresh > dist/out.txt\\n' > build.sh && chmod +x build.sh && ./build.sh && mochi probe run","timeout_sec":30}"#),
+        ],
+        vec![ResponseItem::function_call("d1", "done", r#"{"summary":"updated build.sh and verified dist/out.txt"}"#)],
         // Post-merge Merger Executor turns (triggered because dist/ is gitignored so ws/dist/out.txt is absent after git merge!):
-        vec![p1, ResponseItem::function_call("m1", "bash", r#"{"command":"./build.sh && mochi probe run","timeout_sec":30,"reason":"rebuild gitignored dist/ artifact in merged workspace"}"#)],
-        vec![p2, ResponseItem::function_call("md1", "done", r#"{"summary":"rebuilt gitignored dist/out.txt on merged workspace","reason":"post-merge probe now passes 100%"}"#)],
+        vec![
+            ResponseItem::function_call("mp1", "plan", r#"{"plan":"Rebuild gitignored dist/out.txt on merged workspace"}"#),
+            ResponseItem::function_call("m1", "bash", r#"{"command":"./build.sh && mochi probe run","timeout_sec":30}"#),
+        ],
+        vec![ResponseItem::function_call("md1", "done", r#"{"summary":"rebuilt gitignored dist/out.txt on merged workspace"}"#)],
     ]));
 
-    let turns_seen = Arc::new(AtomicUsize::new(0));
-    let turns_c = Arc::clone(&turns_seen);
-    let cb: WorktreeEventCb = Arc::new(move |pname, ev| {
-        assert_eq!(pname, "emit-dist");
-        if matches!(ev, ExecutorEvent::TurnStarted { .. }) {
-            turns_c.fetch_add(1, Ordering::SeqCst);
+    let mut pool = ExecutorPool::new(
+        cfg.clone(),
+        UserSettings::default(),
+        Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>,
+        None,
+        1,
+    )
+    .with_evaluator(None);
+    pool.spawn_or_update("emit-dist", spec, probe_dir, "Emit fresh dist/out.txt".into())?;
+
+    let mut turns_seen = 0usize;
+    let mut finished_merged = false;
+    while let Some(ev) = pool.recv_event().await {
+        match ev {
+            PoolEvent::ExecutorEvent { probe_name, event: ExecutorEvent::TurnStarted { .. } } => {
+                assert_eq!(probe_name, "emit-dist");
+                turns_seen += 1;
+            }
+            PoolEvent::ExecutorFinished { probe_name, passed, merged, conflict, summary, .. } => {
+                assert_eq!(probe_name, "emit-dist");
+                assert!(passed && merged && conflict.is_none(), "single-probe worktree must pass & merge cleanly: passed={passed} merged={merged} conflict={conflict:?} summary={summary}");
+                finished_merged = true;
+            }
+            PoolEvent::ExecutorFailed { probe_name, error } => panic!("executor {probe_name} failed: {error}"),
+            _ => {}
         }
-    });
-
-    let results = run_parallel_worktrees(
-        &cfg, Arc::clone(&llm) as Arc<dyn mochi::llm::LlmClient>,
-        vec![(Some(probe_dir), spec)], None, Arc::new(NoopSpec), "Emit fresh dist/out.txt", 1, None, None, Some(cb),
-    ).await?;
-
-    assert_eq!(results.len(), 1);
-    assert!(results[0].merged && results[0].merge_conflict.is_none(), "single-probe worktree must merge & reconcile cleanly: {results:?} calls={}", llm.recorded_calls().len());
-    assert!(turns_seen.load(Ordering::SeqCst) >= 2, "WorktreeEventCb must stream Executor TurnStarted events");
-    assert_eq!(llm.recorded_calls().len(), 4, "post-merge check must invoke Merger Executor to rebuild gitignored dist/; results={results:?}");
+    }
+    assert!(finished_merged);
+    assert!(turns_seen >= 2, "PoolEvent must stream Executor TurnStarted events (got {turns_seen})");
+    let fin = pool.finalize_all("Emit fresh dist/out.txt").await?;
+    assert!(matches!(fin, FinalizeOutcome::Verified(_)), "post-merge reconciliation must verify cleanly: {fin:?}");
+    assert_eq!(llm.recorded_calls().len(), 4, "post-merge check must invoke Merger Executor to rebuild gitignored dist/");
     assert_eq!(fs::read_to_string(ws.join("dist/out.txt"))?.trim(), "fresh", "gitignored dist/out.txt must exist on final merged workspace");
     Ok(())
 }
@@ -1183,57 +1232,36 @@ async fn no_sandbox_ro_revert_blocks_symlink_follow_dir_replace_readonly_restore
 }
 
 #[tokio::test]
-async fn fast_output_budget_exempts_mochi_subcommands_and_preserves_nonzero_exit_output() -> Result<()> {
+async fn inline_bash_output_preserves_medium_stdout_and_head_tail_truncates_over_64kib() -> Result<()> {
     let tmp = tempdir()?;
     let ws = tmp.path().join("ws");
-    let fake_bin = tmp.path().join("bin");
     fs::create_dir_all(&ws)?;
-    fs::create_dir_all(&fake_bin)?;
-
-    let fake_mochi = fake_bin.join("mochi");
-    fs::write(
-        &fake_mochi,
-        "#!/usr/bin/env python3\nprint('HEAD_PROBE')\nprint('P' * 40000)\nprint('TAIL_PROBE')\n",
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_mochi, fs::Permissions::from_mode(0o755))?;
-    }
 
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.sandbox_enabled = false;
     let pol = SandboxPolicy::from_config(&cfg);
 
-    // 1. Ordinary fast exit=0 command over 32 KiB is still withheld.
-    let withheld = run_bash_sandboxed(&ws, "python3 -c \"print('A' * 40000)\"", 10, 30, &pol, None).await?;
-    assert!(withheld.withheld_budget && withheld.stdout.is_empty() && withheld.stderr.contains("Output withheld:"), "got: {withheld:?}");
+    // 1. Medium output (40 KiB <= 64 KiB INLINE_OUTPUT_LIMIT_BYTES) stays completely inline (no withholding).
+    let medium = run_bash_sandboxed(
+        &ws,
+        "python3 -c \"print('MED_HEAD'); print('A' * 40000); print('MED_TAIL')\"",
+        10, 30, &pol, None,
+    ).await?;
+    assert_eq!(medium.exit_code, Some(0));
+    assert!(medium.stdout.contains("MED_HEAD") && medium.stdout.contains("MED_TAIL"));
+    assert!(!medium.stdout.contains("omitted"));
 
-    // 2. Non-zero exit command over 32 KiB MUST NOT be wiped — preserves head+tail inline output.
+    // 2. Output exceeding 64 KiB preserves head + tail with an omission marker.
     let failed = run_bash_sandboxed(
         &ws,
         "python3 -c \"print('ERR_HEAD'); print('E' * 70000); print('ERR_TAIL'); import sys; sys.exit(1)\"",
         10, 30, &pol, None,
     ).await?;
-    assert!(!failed.withheld_budget && failed.exit_code == Some(1), "non-zero exit must not be withheld: {failed:?}");
+    assert_eq!(failed.exit_code, Some(1));
     assert!(
         failed.stdout.contains("ERR_HEAD") && failed.stdout.contains("ERR_TAIL") && failed.stdout.contains("omitted"),
         "head+tail truncation must preserve head & tail: {}", failed.stdout.len()
     );
-
-    // 3. `mochi probe` (and `mochi --workspace . rust`) are exempt from fast-output withholding.
-    let probe_cmd = format!("'{}' probe run", fake_mochi.display());
-    let probe_res = run_bash_sandboxed(&ws, &probe_cmd, 10, 30, &pol, None).await?;
-    assert!(!probe_res.withheld_budget && probe_res.exit_code == Some(0), "mochi probe must be exempt: {probe_res:?}");
-    assert!(probe_res.stdout.contains("HEAD_PROBE") && probe_res.stdout.contains("TAIL_PROBE"));
-
-    let rust_cmd = format!("'{}' --workspace . rust build", fake_mochi.display());
-    let rust_res = run_bash_sandboxed(&ws, &rust_cmd, 10, 30, &pol, None).await?;
-    assert!(!rust_res.withheld_budget && rust_res.exit_code == Some(0), "mochi rust must be exempt: {rust_res:?}");
-
-    // 4. Mentioning `mochi probe` inside a quoted echo string must NOT bypass the budget for a subsequent noisy command.
-    let spoof = run_bash_sandboxed(&ws, "echo 'mochi probe run' && python3 -c \"print('Z' * 40000)\"", 10, 30, &pol, None).await?;
-    assert!(spoof.withheld_budget, "quoted string must not falsely exempt fast output: {spoof:?}");
     Ok(())
 }
 
@@ -1338,7 +1366,7 @@ fn ensure_workspace_git_repo_fails_closed_on_unreadable_file_and_ignores_gpgsign
 #[cfg(unix)]
 #[tokio::test]
 async fn baseline_copy_preserves_execute_only_binaries_across_snapshot_and_procage() -> Result<()> {
-    use mochi::exploit_sandbox::{ExploitWorkspaceGuard, snapshot_baseline_copy, verify_probe_baseline};
+    use mochi::probe_runner::{snapshot_baseline_copy, verify_probe_baseline};
     use mochi::rust_probe::load_rust_probe_caged;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1370,29 +1398,14 @@ async fn baseline_copy_preserves_execute_only_binaries_across_snapshot_and_proca
     // Sanity: host process cannot read the execute-only binary, only execute it.
     assert_eq!(fs::read(&ref_bin).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
 
-    // 1. Two-hop baseline snapshot -> ExploitWorkspaceGuard succeeds without PermissionDenied.
+    // 1. Baseline snapshot preserves execute-only binary cleanly without PermissionDenied.
     let snap = tmp.path().join("snap");
     snapshot_baseline_copy(&ws, &snap)?;
     let scratch = tmp.path().join("scratch");
-    let guard = ExploitWorkspaceGuard::create_from_baseline(&ws, &scratch, None, Some(&snap))?;
-    let wt_bin = guard.workspace_dir().join("artifacts/ref-tool");
-    let out = Command::new(&wt_bin).output()?;
-    assert!(out.status.success(), "execute-only binary must run in throwaway copy: {:?}", out);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "REF_OK");
-    guard.cleanup_async().await;
-
-    // 2. Simulate cross-FS / Linux protected_hardlinks fallback (absolute symlink in snapshot -> origin 0o111 binary):
-    //    `create_from_baseline` must preserve the origin execute-only symlink, record `linked_origin_files`,
-    //    and `verify_probe_baseline` must run `./artifacts/ref-tool` cleanly both uncaged and under procage
-    //    while keeping sibling files in `hidden_repo_root` hidden from the Adapter.
     let snap_bin = snap.join("artifacts/ref-tool");
-    fs::remove_file(&snap_bin)?;
-    let canon_ref = ref_bin.canonicalize()?;
-    std::os::unix::fs::symlink(&canon_ref, &snap_bin)?;
-
-    let guard_sym = ExploitWorkspaceGuard::create_from_baseline(&ws, &scratch, None, Some(&snap))?;
-    assert!(guard_sym.linked_origin_files().contains(&canon_ref), "two-hop copy must preserve and record unreadable origin symlink: {:?}", guard_sym.linked_origin_files());
-    guard_sym.cleanup_async().await;
+    let out = Command::new(&snap_bin).output()?;
+    assert!(out.status.success(), "execute-only binary must run in snapshot copy: {:?}", out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "REF_OK");
 
     let mut cfg = MochiConfig::for_workspace(&ws);
     cfg.sandbox_enabled = false;
@@ -1442,9 +1455,21 @@ for line in sys.stdin:
     fs::write(probe_dir.join("public/c1.json"), r#"{"action":"run","payload":{},"expected":{}}"#)?;
 
     let spec = load_rust_probe_caged(&probe_dir, &cfg.cache_dir.join("probe_bins"), None, false)?;
+    // Two-hop baseline verification from hardlinked snapshot succeeds uncaged.
+    let base_snap = verify_probe_baseline(&cfg, &spec, &scratch, None, Some(&snap)).await?;
+    assert!(base_snap.protocol_ok, "two-hop baseline from snapshot must succeed on execute-only binary: {}", base_snap.summary);
+
+    // 2. Simulate cross-FS / Linux protected_hardlinks fallback (absolute symlink in snapshot -> origin 0o111 binary):
+    //    `verify_probe_baseline` must preserve the origin execute-only symlink, record `linked_origin_files`,
+    //    and run `./artifacts/ref-tool` cleanly both uncaged and under procage while keeping sibling files
+    //    in `hidden_repo_root` hidden from the Adapter.
+    fs::remove_file(&snap_bin)?;
+    let canon_ref = ref_bin.canonicalize()?;
+    std::os::unix::fs::symlink(&canon_ref, &snap_bin)?;
+
     // Uncaged check (simulating Harbor --no-sandbox): adapter runs `./artifacts/ref-tool` without PermissionDenied!
     let base_uncaged = verify_probe_baseline(&cfg, &spec, &scratch, None, Some(&snap)).await?;
-    assert!(base_uncaged.protocol_ok, "uncaged baseline must succeed on execute-only binary: {}", base_uncaged.summary);
+    assert!(base_uncaged.protocol_ok, "uncaged baseline must succeed on execute-only symlink: {}", base_uncaged.summary);
 
     // Procage check (real kernel sandbox): `./artifacts/ref-tool` runs AND hidden_repo_root hides sibling.txt!
     #[cfg(any(target_os = "macos", target_os = "linux"))]

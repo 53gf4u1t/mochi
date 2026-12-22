@@ -1,19 +1,17 @@
 //! Git-versioned Mochi Extensions store (`<data_dir>/extensions/`), read-only shared-folder sync
 //! with copy-on-edit semantics, and universal SQLite FTS5 + trigram + fuzzy discovery index.
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::Command};
-use walkdir::WalkDir;
-
 use crate::{
-    config::{ExtensionsSettings, UserSettings},
-    ext_router::{AgentRole, ExtensionKind, ExtensionsStore},
-    fs_util::atomic_write,
+    config::{ExtensionsSettings, UserSettings}, ext_router::{AgentRole, ExtensionKind, ExtensionsStore},
+    fs_util::{FileLock, atomic_write, load_json_or_default, lock_file, save_json_atomic},
     mcp_config::{McpServerSpec, load_mcp_file, save_mcp_file},
     skills::{SkillEntry, copy_dir_all, discover_skills_in, parse_skill_md, validate_skill_name},
 };
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::{Path, PathBuf}, process::Command};
+use walkdir::WalkDir;
 
 const MAX_INDEX_BODY_BYTES: usize = 32 * 1024;
 const FTS_STOPWORDS: &[&str] = &[
@@ -22,44 +20,23 @@ const FTS_STOPWORDS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncRecord {
-    pub kind: String,
-    pub name: String,
-    pub origin_dir: String,
-    pub origin_blake3: String,
-    #[serde(default)] pub customized: bool,
-}
-
+pub struct SyncRecord { pub kind: String, pub name: String, pub origin_dir: String, pub origin_blake3: String, #[serde(default)] pub customized: bool }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SyncManifest {
-    #[serde(default)] pub entries: BTreeMap<String, SyncRecord>,
-}
-
+pub struct SyncManifest { #[serde(default)] pub entries: BTreeMap<String, SyncRecord> }
 #[derive(Debug, Clone, Default)]
-pub struct SyncReport {
-    pub imported: Vec<String>,
-    pub updated: Vec<String>,
-    pub removed: Vec<String>,
-    pub detached: Vec<String>,
-}
-
+pub struct SyncReport { pub imported: Vec<String>, pub updated: Vec<String>, pub removed: Vec<String>, pub detached: Vec<String> }
 impl SyncReport {
-    pub fn has_changes(&self) -> bool {
-        !self.imported.is_empty() || !self.updated.is_empty() || !self.removed.is_empty() || !self.detached.is_empty()
-    }
+    pub fn has_changes(&self) -> bool { !self.imported.is_empty() || !self.updated.is_empty() || !self.removed.is_empty() || !self.detached.is_empty() }
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
-        if !self.imported.is_empty() { parts.push(format!("+{} imported", self.imported.len())); }
-        if !self.updated.is_empty() { parts.push(format!("~{} updated", self.updated.len())); }
-        if !self.removed.is_empty() { parts.push(format!("-{} removed", self.removed.len())); }
-        if !self.detached.is_empty() { parts.push(format!("{} detached (customized)", self.detached.len())); }
+        for (items, lbl) in [(&self.imported, "+{} imported"), (&self.updated, "~{} updated"), (&self.removed, "-{} removed"), (&self.detached, "{} detached (customized)")] {
+            if !items.is_empty() { parts.push(lbl.replace("{}", &items.len().to_string())); }
+        }
         if parts.is_empty() { "up to date".into() } else { parts.join(", ") }
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtSearchHit { pub kind: String, pub name: String, pub scope: String, pub description: String }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommitInfo { pub sha: String, pub date: String, pub subject: String }
 
@@ -68,38 +45,21 @@ pub fn extensions_skills_dir(data_dir: &Path) -> PathBuf { extensions_root(data_
 pub fn extensions_plugins_dir(data_dir: &Path) -> PathBuf { extensions_root(data_dir).join("plugins") }
 pub fn extensions_mcp_path(data_dir: &Path) -> PathBuf { extensions_root(data_dir).join("mcp.json") }
 fn sync_manifest_path(ext_dir: &Path) -> PathBuf { ext_dir.join(".mochi-sync.json") }
-
-pub fn load_sync_manifest(data_dir: &Path) -> SyncManifest {
-    crate::fs_util::load_json_or_default(&sync_manifest_path(&extensions_root(data_dir)))
-}
-
-fn save_sync_manifest(ext_dir: &Path, m: &SyncManifest) -> Result<()> {
-    crate::fs_util::save_json_atomic(&sync_manifest_path(ext_dir), m)
-}
-
-fn lock_extensions_repo(data_dir: &Path) -> Result<crate::fs_util::FileLock> {
-    crate::fs_util::lock_file(&data_dir.join(".extensions.lock"))
-}
-
-pub fn ensure_extensions_repo(data_dir: &Path) -> Result<PathBuf> {
-    let _guard = lock_extensions_repo(data_dir)?;
-    ensure_extensions_repo_unlocked(data_dir)
-}
+pub fn load_sync_manifest(data_dir: &Path) -> SyncManifest { load_json_or_default(&sync_manifest_path(&extensions_root(data_dir))) }
+fn save_sync_manifest(ext_dir: &Path, m: &SyncManifest) -> Result<()> { save_json_atomic(&sync_manifest_path(ext_dir), m) }
+fn lock_extensions_repo(data_dir: &Path) -> Result<FileLock> { lock_file(&data_dir.join(".extensions.lock")) }
+pub fn ensure_extensions_repo(data_dir: &Path) -> Result<PathBuf> { let _guard = lock_extensions_repo(data_dir)?; ensure_extensions_repo_unlocked(data_dir) }
 
 fn ensure_extensions_repo_unlocked(data_dir: &Path) -> Result<PathBuf> {
     let ext_dir = extensions_root(data_dir);
-    fs::create_dir_all(ext_dir.join("skills"))?;
-    fs::create_dir_all(ext_dir.join("plugins"))?;
-    let mcp_path = ext_dir.join("mcp.json");
+    fs::create_dir_all(ext_dir.join("skills"))?; fs::create_dir_all(ext_dir.join("plugins"))?;
+    let (mcp_path, gi) = (ext_dir.join("mcp.json"), ext_dir.join(".gitignore"));
     if !mcp_path.exists() { let _ = atomic_write(&mcp_path, "{\n  \"mcpServers\": {}\n}\n"); }
-    let gi = ext_dir.join(".gitignore");
     if !gi.exists() { let _ = atomic_write(&gi, "*.tmp\n.DS_Store\n"); }
     if !ext_dir.join(".git").exists() {
         let _ = Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&ext_dir).status()
             .or_else(|_| Command::new("git").args(["init", "-q"]).current_dir(&ext_dir).status());
-        for args in [["config", "user.name", "Mochi"], ["config", "user.email", "mochi@local"]] {
-            let _ = Command::new("git").args(args).current_dir(&ext_dir).status();
-        }
+        for args in [["config", "user.name", "Mochi"], ["config", "user.email", "mochi@local"]] { let _ = Command::new("git").args(args).current_dir(&ext_dir).status(); }
         let _ = git_commit_if_dirty_unlocked(&ext_dir, "chore(ext): initialize Mochi extensions repository");
     }
     Ok(ext_dir)
@@ -109,35 +69,29 @@ pub fn git_commit_if_dirty(ext_dir: &Path, message: &str) -> Result<bool> {
     let _guard = lock_extensions_repo(ext_dir.parent().unwrap_or(ext_dir))?;
     git_commit_if_dirty_unlocked(ext_dir, message)
 }
-
 fn git_commit_if_dirty_unlocked(ext_dir: &Path, message: &str) -> Result<bool> {
     if !ext_dir.join(".git").exists() { return Ok(false); }
     let st = Command::new("git").args(["status", "--porcelain"]).current_dir(ext_dir).output().context("git status extensions")?;
     if !st.status.success() || String::from_utf8_lossy(&st.stdout).trim().is_empty() { return Ok(false); }
     if !Command::new("git").args(["add", "-A"]).current_dir(ext_dir).status().context("git add extensions")?.success() { return Ok(false); }
-    Ok(Command::new("git").args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "commit", "-q", "-m", message])
-        .current_dir(ext_dir).status().context("git commit extensions")?.success())
+    Ok(Command::new("git").args(["-c", "user.name=Mochi", "-c", "user.email=mochi@local", "commit", "-q", "-m", message]).current_dir(ext_dir).status().context("git commit extensions")?.success())
 }
 
 pub fn git_history(data_dir: &Path, limit: usize) -> Vec<GitCommitInfo> {
     let ext_dir = extensions_root(data_dir);
     if !ext_dir.join(".git").exists() { return Vec::new(); }
-    let n = limit.clamp(1, 200).to_string();
-    let Ok(out) = Command::new("git").args(["log", "-n", &n, "--format=%h\t%cs\t%s"]).current_dir(&ext_dir).output() else { return Vec::new() };
+    let Ok(out) = Command::new("git").args(["log", "-n", &limit.clamp(1, 200).to_string(), "--format=%h\t%cs\t%s"]).current_dir(&ext_dir).output() else { return Vec::new() };
     if !out.status.success() { return Vec::new(); }
     String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| {
-        let mut p = line.splitn(3, '\t');
-        Some(GitCommitInfo { sha: p.next()?.into(), date: p.next()?.into(), subject: p.next()?.into() })
+        let mut p = line.splitn(3, '\t'); Some(GitCommitInfo { sha: p.next()?.into(), date: p.next()?.into(), subject: p.next()?.into() })
     }).collect()
 }
-
 pub fn git_commit_count(data_dir: &Path) -> usize {
     let ext_dir = extensions_root(data_dir);
     if !ext_dir.join(".git").exists() { return 0; }
     Command::new("git").args(["rev-list", "--count", "HEAD"]).current_dir(&ext_dir).output().ok()
         .filter(|o| o.status.success()).and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0)
 }
-
 pub fn hash_dir_blake3(dir: &Path) -> Result<String> {
     let mut files: Vec<PathBuf> = WalkDir::new(dir).follow_links(false).into_iter()
         .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git").flatten()
@@ -150,37 +104,25 @@ pub fn hash_dir_blake3(dir: &Path) -> Result<String> {
     }
     Ok(h.finalize().to_hex().to_string())
 }
-
-fn hash_mcp_spec(spec: &McpServerSpec) -> String {
-    blake3::hash(serde_json::to_string(spec).unwrap_or_default().as_bytes()).to_hex().to_string()
-}
+fn hash_mcp_spec(spec: &McpServerSpec) -> String { blake3::hash(serde_json::to_string(spec).unwrap_or_default().as_bytes()).to_hex().to_string() }
 
 pub fn enabled_shared_skill_dirs(workspace: &Path, settings: &ExtensionsSettings) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let (mut dirs, home) = (Vec::new(), directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()));
     if settings.sync_user_agents_skills && let Some(h) = &home { dirs.push(h.join(".agents/skills")); }
     if settings.sync_project_shared_skills { dirs.extend([workspace.join(".agents/skills"), workspace.join(".claude/skills")]); }
     if settings.sync_external_plugins && let Some(h) = &home { dirs.push(h.join(".codex/skills")); }
-    for custom in &settings.custom_discovery_dirs {
-        let t = custom.trim();
-        if !t.is_empty() { dirs.push(expand_tilde(t)); }
-    }
+    for custom in &settings.custom_discovery_dirs { let t = custom.trim(); if !t.is_empty() { dirs.push(expand_tilde(t)); } }
     dirs
 }
-
 pub fn enabled_shared_plugin_dirs(settings: &ExtensionsSettings) -> Vec<PathBuf> {
-    if settings.sync_external_plugins && let Some(b) = directories::BaseDirs::new() {
-        vec![b.home_dir().join(".claude/plugins")]
-    } else { Vec::new() }
+    if settings.sync_external_plugins && let Some(b) = directories::BaseDirs::new() { vec![b.home_dir().join(".claude/plugins")] } else { Vec::new() }
 }
-
 pub fn enabled_shared_readonly_paths(workspace: &Path, settings: &ExtensionsSettings) -> Vec<PathBuf> {
     let mut out = enabled_shared_skill_dirs(workspace, settings);
     out.extend(enabled_shared_plugin_dirs(settings));
     if settings.sync_project_mcp { out.push(workspace.join(".mcp.json")); }
     out.into_iter().filter(|p| p.exists()).collect()
 }
-
 fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") && let Some(b) = directories::BaseDirs::new() { return b.home_dir().join(rest); }
     PathBuf::from(raw)
@@ -196,31 +138,23 @@ fn sync_dir_entry(
     let Ok(up_hash) = hash_dir_blake3(src_dir) else { return Ok(()) };
     match manifest.entries.get_mut(&key) {
         Some(rec) if rec.customized => {}
-        Some(rec) => {
-            if rec.origin_blake3 != up_hash || !dst_dir.is_dir() {
-                if dst_dir.exists() { let _ = fs::remove_dir_all(dst_dir); }
-                copy_dir_all(src_dir, dst_dir)?;
-                rec.origin_dir = origin_str.to_string();
-                rec.origin_blake3 = up_hash;
-                report.updated.push(key);
-            }
-        }
-        None => {
-            if dst_dir.exists() { return Ok(()); }
+        Some(rec) => if rec.origin_blake3 != up_hash || !dst_dir.is_dir() {
+            if dst_dir.exists() { let _ = fs::remove_dir_all(dst_dir); }
+            copy_dir_all(src_dir, dst_dir)?;
+            rec.origin_dir = origin_str.to_string(); rec.origin_blake3 = up_hash; report.updated.push(key);
+        },
+        None => if !dst_dir.exists() {
             copy_dir_all(src_dir, dst_dir)?;
             manifest.entries.insert(key.clone(), SyncRecord { kind: kind.into(), name: name.into(), origin_dir: origin_str.into(), origin_blake3: up_hash, customized: false });
             report.imported.push(key);
-        }
+        },
     }
     Ok(())
 }
 
 pub fn sync_shared_extensions(workspace: &Path, data_dir: &Path, settings: &ExtensionsSettings) -> Result<SyncReport> {
     let _guard = lock_extensions_repo(data_dir)?;
-    let ext_dir = ensure_extensions_repo_unlocked(data_dir)?;
-    let mut manifest = load_sync_manifest(data_dir);
-    let mut report = SyncReport::default();
-
+    let (ext_dir, mut manifest, mut report) = (ensure_extensions_repo_unlocked(data_dir)?, load_sync_manifest(data_dir), SyncReport::default());
     let mut mcp_cfg = load_mcp_file(&ext_dir.join("mcp.json"));
     for rec in manifest.entries.values_mut().filter(|r| !r.customized) {
         match rec.kind.as_str() {
@@ -232,14 +166,11 @@ pub fn sync_shared_extensions(workspace: &Path, data_dir: &Path, settings: &Exte
             _ => {}
         }
     }
-
     let mut live_keys = BTreeSet::new();
     for root in enabled_shared_skill_dirs(workspace, settings) {
         let Ok(rd) = fs::read_dir(&root) else { continue };
         let origin = root.display().to_string();
-        for ent in rd.flatten() {
-            let src = ent.path();
-            if !src.is_dir() || !src.join("SKILL.md").is_file() { continue; }
+        for src in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.join("SKILL.md").is_file()) {
             let Ok(parsed) = parse_skill_md(&src, "shared") else { continue };
             sync_dir_entry("skill", &parsed.name, &src, &ext_dir.join("skills").join(&parsed.name), &origin, &mut live_keys, &mut manifest, &mut report)?;
         }
@@ -247,48 +178,33 @@ pub fn sync_shared_extensions(workspace: &Path, data_dir: &Path, settings: &Exte
     for root in enabled_shared_plugin_dirs(settings) {
         let Ok(rd) = fs::read_dir(&root) else { continue };
         let origin = root.display().to_string();
-        for ent in rd.flatten() {
-            let src = ent.path();
-            if !src.is_dir() { continue; }
+        for src in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
             let Some(name) = src.file_name().and_then(|s| s.to_str()) else { continue };
-            if validate_skill_name(name).is_err() { continue; }
-            if !(src.join("skills").is_dir() || src.join(".mcp.json").is_file() || src.join("plugin.json").is_file() || src.join(".claude-plugin").is_dir()) { continue; }
+            if validate_skill_name(name).is_err() || !(src.join("skills").is_dir() || src.join(".mcp.json").is_file() || src.join("plugin.json").is_file() || src.join(".claude-plugin").is_dir()) { continue; }
             sync_dir_entry("plugin", name, &src, &ext_dir.join("plugins").join(name), &origin, &mut live_keys, &mut manifest, &mut report)?;
         }
     }
-
     let mut mcp_dirty = false;
-    if settings.sync_project_mcp {
-        let proj_mcp = workspace.join(".mcp.json");
-        if proj_mcp.is_file() {
-            let origin = proj_mcp.display().to_string();
-            for (name, spec) in load_mcp_file(&proj_mcp).mcp_servers {
-                let key = format!("mcp:{name}");
-                live_keys.insert(key.clone());
-                let up_hash = hash_mcp_spec(&spec);
-                match manifest.entries.get_mut(&key) {
-                    Some(rec) if rec.customized => {}
-                    Some(rec) => {
-                        if rec.origin_blake3 != up_hash || !mcp_cfg.mcp_servers.contains_key(&name) {
-                            mcp_cfg.mcp_servers.insert(name, spec);
-                            mcp_dirty = true;
-                            rec.origin_dir = origin.clone();
-                            rec.origin_blake3 = up_hash;
-                            report.updated.push(key);
-                        }
-                    }
-                    None => {
-                        if mcp_cfg.mcp_servers.contains_key(&name) { continue; }
-                        mcp_cfg.mcp_servers.insert(name.clone(), spec);
-                        mcp_dirty = true;
-                        manifest.entries.insert(key.clone(), SyncRecord { kind: "mcp".into(), name, origin_dir: origin.clone(), origin_blake3: up_hash, customized: false });
-                        report.imported.push(key);
-                    }
-                }
+    let proj_mcp = workspace.join(".mcp.json");
+    if settings.sync_project_mcp && proj_mcp.is_file() {
+        let origin = proj_mcp.display().to_string();
+        for (name, spec) in load_mcp_file(&proj_mcp).mcp_servers {
+            let (key, up_hash) = (format!("mcp:{name}"), hash_mcp_spec(&spec));
+            live_keys.insert(key.clone());
+            match manifest.entries.get_mut(&key) {
+                Some(rec) if rec.customized => {}
+                Some(rec) => if rec.origin_blake3 != up_hash || !mcp_cfg.mcp_servers.contains_key(&name) {
+                    mcp_cfg.mcp_servers.insert(name, spec); mcp_dirty = true;
+                    rec.origin_dir = origin.clone(); rec.origin_blake3 = up_hash; report.updated.push(key);
+                },
+                None => if !mcp_cfg.mcp_servers.contains_key(&name) {
+                    mcp_cfg.mcp_servers.insert(name.clone(), spec); mcp_dirty = true;
+                    manifest.entries.insert(key.clone(), SyncRecord { kind: "mcp".into(), name, origin_dir: origin.clone(), origin_blake3: up_hash, customized: false });
+                    report.imported.push(key);
+                },
             }
         }
     }
-
     let stale_keys: Vec<String> = manifest.entries.keys().filter(|k| !live_keys.contains(*k)).cloned().collect();
     for key in stale_keys {
         let Some(rec) = manifest.entries.remove(&key) else { continue };
@@ -299,14 +215,10 @@ pub fn sync_shared_extensions(workspace: &Path, data_dir: &Path, settings: &Exte
                 if dst.exists() { let _ = fs::remove_dir_all(&dst); }
                 report.removed.push(key);
             }
-            "mcp" => {
-                if mcp_cfg.mcp_servers.remove(&rec.name).is_some() { mcp_dirty = true; }
-                report.removed.push(key);
-            }
+            "mcp" => { if mcp_cfg.mcp_servers.remove(&rec.name).is_some() { mcp_dirty = true; } report.removed.push(key); }
             _ => {}
         }
     }
-
     if mcp_dirty { save_mcp_file(&ext_dir.join("mcp.json"), &mcp_cfg)?; }
     save_sync_manifest(&ext_dir, &manifest)?;
     if report.has_changes() {
@@ -322,22 +234,15 @@ fn compute_ext_fingerprint(workspace: &Path, data_dir: &Path, conv_ephemeral: Op
     let mut roots = vec![extensions_root(data_dir), workspace.join(".mochi/skills")];
     if let Some(eph) = conv_ephemeral { roots.push(eph.to_path_buf()); }
     let mut h = blake3::Hasher::new();
-    h.update(b"ext_fts_trigram\0");
-    h.update(workspace.to_string_lossy().as_bytes());
-    h.update(b"\0");
+    h.update(b"ext_fts_trigram\0"); h.update(workspace.to_string_lossy().as_bytes()); h.update(b"\0");
     if let Some(eph) = conv_ephemeral { h.update(eph.to_string_lossy().as_bytes()); }
     h.update(b"\0");
     if let Ok(st_json) = serde_json::to_string(store) { h.update(st_json.as_bytes()); }
     for root in roots.into_iter().filter(|r| r.exists()) {
-        for entry in WalkDir::new(&root).max_depth(4).follow_links(false).into_iter()
-            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git").flatten()
-        {
+        for entry in WalkDir::new(&root).max_depth(4).follow_links(false).into_iter().filter_entry(|e| e.depth() == 0 || e.file_name() != ".git").flatten() {
             if let Ok(md) = entry.metadata() {
-                h.update(entry.path().to_string_lossy().as_bytes());
-                h.update(&md.len().to_le_bytes());
-                if let Ok(mt) = md.modified() && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
-                    h.update(&dur.as_nanos().to_le_bytes());
-                }
+                h.update(entry.path().to_string_lossy().as_bytes()); h.update(&md.len().to_le_bytes());
+                if let Ok(mt) = md.modified() && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) { h.update(&dur.as_nanos().to_le_bytes()); }
             }
         }
     }
@@ -358,17 +263,13 @@ fn open_ext_index_db(data_dir: &Path) -> Result<Connection> {
 }
 
 fn read_skill_index_body(skill: &SkillEntry) -> String {
-    use std::io::Read as _;
     let mut out = String::new();
     for p in std::iter::once(skill.dir.join("SKILL.md")).chain(skill.role_files.values().cloned()) {
         let rem = MAX_INDEX_BODY_BYTES.saturating_sub(out.len());
         if rem == 0 { break; }
         if let Ok(f) = fs::File::open(p) {
             let mut buf = Vec::with_capacity(rem.min(4096));
-            if f.take(rem as u64).read_to_end(&mut buf).is_ok() {
-                out.push_str(&String::from_utf8_lossy(&buf));
-                out.push('\n');
-            }
+            if f.take(rem as u64).read_to_end(&mut buf).is_ok() { out.push_str(&String::from_utf8_lossy(&buf)); out.push('\n'); }
         }
     }
     out
@@ -380,14 +281,10 @@ pub fn search_extensions_fts(workspace: &Path, data_dir: &Path, conv_ephemeral: 
 }
 
 type RawFtsRow = (String, String, String, String, String);
-
 fn push_filtered_rows(rows: Vec<RawFtsRow>, role_key: Option<&str>, limit: usize, seen: &mut BTreeSet<(String, String)>, hits: &mut Vec<ExtSearchHit>) {
     for (kind, name, scope, roles, description) in rows {
         if role_key.is_some_and(|rk| !roles.split_whitespace().any(|t| t == rk)) { continue; }
-        if seen.insert((kind.clone(), name.clone())) {
-            hits.push(ExtSearchHit { kind, name, scope, description });
-            if hits.len() >= limit { break; }
-        }
+        if seen.insert((kind.clone(), name.clone())) { hits.push(ExtSearchHit { kind, name, scope, description }); if hits.len() >= limit { break; } }
     }
 }
 
@@ -395,29 +292,20 @@ pub fn search_extensions_fts_batch(
     workspace: &Path, data_dir: &Path, conv_ephemeral: Option<&Path>, store: &ExtensionsStore,
     role_filter: Option<AgentRole>, queries: &[String], limit: usize,
 ) -> Result<(Vec<ExtSearchHit>, usize)> {
-    let conn = open_ext_index_db(data_dir)?;
-    let fp = compute_ext_fingerprint(workspace, data_dir, conv_ephemeral, store);
-    let prev_fp: Option<String> = conn.query_row("SELECT val FROM ext_meta WHERE key = 'fp'", [], |r| r.get(0)).ok();
-    if prev_fp.as_deref() != Some(fp.as_str()) {
-        let _lock = crate::fs_util::lock_file(&data_dir.join("cache").join(".ext_index.lock"))?;
-        let recheck: Option<String> = conn.query_row("SELECT val FROM ext_meta WHERE key = 'fp'", [], |r| r.get(0)).ok();
-        if recheck.as_deref() != Some(fp.as_str()) {
-            let skills = discover_skills_in(workspace, data_dir, conv_ephemeral, store);
-            let mcp_cfg = load_mcp_file(&extensions_mcp_path(data_dir));
-            let tx = conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM ext_fts", [])?;
-            tx.execute("DELETE FROM ext_trigram", [])?;
+    let (conn, fp) = (open_ext_index_db(data_dir)?, compute_ext_fingerprint(workspace, data_dir, conv_ephemeral, store));
+    let cur_fp = |c: &Connection| c.query_row("SELECT val FROM ext_meta WHERE key = 'fp'", [], |r| r.get::<_, String>(0)).ok();
+    if cur_fp(&conn).as_deref() != Some(fp.as_str()) {
+        let _lock = lock_file(&data_dir.join("cache").join(".ext_index.lock"))?;
+        if cur_fp(&conn).as_deref() != Some(fp.as_str()) {
+            let (skills, mcp_cfg, tx) = (discover_skills_in(workspace, data_dir, conv_ephemeral, store), load_mcp_file(&extensions_mcp_path(data_dir)), conn.unchecked_transaction()?);
+            tx.execute("DELETE FROM ext_fts", [])?; tx.execute("DELETE FROM ext_trigram", [])?;
             {
                 let mut ins = tx.prepare("INSERT INTO ext_fts (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
                 let mut ins_tri = tx.prepare("INSERT INTO ext_trigram (kind, name, scope, roles, description, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
                 let mut add = |kind: &str, name: &str, scope: &str, roles: &str, desc: &str, body: &str| -> Result<()> {
-                    ins.execute(params![kind, name, scope, roles, desc, body])?;
-                    ins_tri.execute(params![kind, name, scope, roles, desc, body])?;
-                    Ok(())
+                    ins.execute(params![kind, name, scope, roles, desc, body])?; ins_tri.execute(params![kind, name, scope, roles, desc, body])?; Ok(())
                 };
-                let roles_for = |kind: ExtensionKind, name: &str| {
-                    AgentRole::ALL.iter().filter(|&&r| store.is_enabled_for(kind, name, r)).map(|r| r.key()).collect::<Vec<_>>().join(" ")
-                };
+                let roles_for = |kind: ExtensionKind, name: &str| AgentRole::ALL.iter().filter(|&&r| store.is_enabled_for(kind, name, r)).map(|r| r.key()).collect::<Vec<_>>().join(" ");
                 for sk in &skills { add("skill", &sk.name, &sk.source, &roles_for(ExtensionKind::Skill, &sk.name), &sk.description, &read_skill_index_body(sk))?; }
                 for (name, spec) in &mcp_cfg.mcp_servers {
                     let desc = spec.url.clone().or_else(|| spec.command.clone()).unwrap_or_else(|| "MCP server".into());
@@ -432,17 +320,14 @@ pub fn search_extensions_fts_batch(
             tx.commit()?;
         }
     }
-
     let role_key = role_filter.map(|r| r.key());
     let total_available = {
         let mut stmt = conn.prepare("SELECT roles FROM ext_fts")?;
-        stmt.query_map([], |r| r.get::<_, String>(0))?.flatten()
-            .filter(|roles| role_key.is_none_or(|rk| roles.split_whitespace().any(|t| t == rk))).count()
+        stmt.query_map([], |r| r.get::<_, String>(0))?.flatten().filter(|roles| role_key.is_none_or(|rk| roles.split_whitespace().any(|t| t == rk))).count()
     };
     if total_available == 0 { return Ok((Vec::new(), 0)); }
 
-    let lim = limit.clamp(1, 50) as i64;
-    let effective: Vec<&str> = if queries.is_empty() { vec![""] } else { queries.iter().map(String::as_str).collect() };
+    let (lim, effective) = (limit.clamp(1, 50) as i64, if queries.is_empty() { vec![""] } else { queries.iter().map(String::as_str).collect() });
     let (mut seen, mut hits, mut cached_all) = (BTreeSet::new(), Vec::new(), None::<Vec<ExtSearchHit>>);
     let mut list_stmt = conn.prepare("SELECT kind, name, scope, roles, description FROM ext_fts LIMIT ?1")?;
     let mut match_stmt = conn.prepare("SELECT kind, name, scope, roles, description FROM ext_fts WHERE ext_fts MATCH ?1 ORDER BY bm25(ext_fts, 1.0, 4.0, 0.5, 0.5, 3.0, 1.0) LIMIT ?2")?;
@@ -452,38 +337,24 @@ pub fn search_extensions_fts_batch(
     for raw_q in effective {
         if hits.len() >= limit { break; }
         let fts_q = build_safe_query(raw_q, 2, 12, true);
-        let mapped: Vec<RawFtsRow> = if fts_q.is_empty() {
-            list_stmt.query_map(params![lim * 3], map_row)?.flatten().collect()
-        } else {
-            match_stmt.query_map(params![fts_q, lim * 3], map_row)?.flatten().collect()
-        };
+        let mapped: Vec<RawFtsRow> = if fts_q.is_empty() { list_stmt.query_map(params![lim * 3], map_row)?.flatten().collect() }
+            else { match_stmt.query_map(params![fts_q, lim * 3], map_row)?.flatten().collect() };
         push_filtered_rows(mapped, role_key, limit, &mut seen, &mut hits);
         if !raw_q.trim().is_empty() && hits.len() < limit {
             let tri_q = build_safe_query(raw_q, 3, 10, false);
-            if !tri_q.is_empty() {
-                let tri_rows: Vec<RawFtsRow> = trigram_stmt.query_map(params![tri_q, lim * 3], map_row)?.flatten().collect();
-                push_filtered_rows(tri_rows, role_key, limit, &mut seen, &mut hits);
-            }
+            if !tri_q.is_empty() { push_filtered_rows(trigram_stmt.query_map(params![tri_q, lim * 3], map_row)?.flatten().collect(), role_key, limit, &mut seen, &mut hits); }
         }
         if !raw_q.trim().is_empty() && hits.len() < limit {
             let rows = cached_all.get_or_insert_with(|| {
                 conn.prepare("SELECT kind, name, scope, roles, description FROM ext_fts").ok()
-                    .and_then(|mut st| st.query_map([], map_row).ok().map(|it| it.flatten().collect::<Vec<_>>()))
-                    .unwrap_or_default().into_iter()
+                    .and_then(|mut st| st.query_map([], map_row).ok().map(|it| it.flatten().collect::<Vec<_>>())).unwrap_or_default().into_iter()
                     .filter(|r| role_key.is_none_or(|rk| r.3.split_whitespace().any(|t| t == rk)))
                     .map(|r| ExtSearchHit { kind: r.0, name: r.1, scope: r.2, description: r.4 }).collect()
             });
-            let mut fuzzy: Vec<(f32, &ExtSearchHit)> = rows.iter()
-                .filter(|r| !seen.contains(&(r.kind.clone(), r.name.clone())))
-                .filter_map(|r| { let s = crate::fuzzy::score_fields_any(raw_q, &[(&r.name, 4.0), (&r.description, 3.0)]); (s >= 1.20).then_some((s, r)) })
-                .collect();
+            let mut fuzzy: Vec<(f32, &ExtSearchHit)> = rows.iter().filter(|r| !seen.contains(&(r.kind.clone(), r.name.clone())))
+                .filter_map(|r| { let s = crate::fuzzy::score_fields_any(raw_q, &[(&r.name, 4.0), (&r.description, 3.0)]); (s >= 1.20).then_some((s, r)) }).collect();
             fuzzy.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (_, r) in fuzzy {
-                if seen.insert((r.kind.clone(), r.name.clone())) {
-                    hits.push(r.clone());
-                    if hits.len() >= limit { break; }
-                }
-            }
+            for (_, r) in fuzzy { if seen.insert((r.kind.clone(), r.name.clone())) { hits.push(r.clone()); if hits.len() >= limit { break; } } }
         }
     }
     Ok((hits, total_available))

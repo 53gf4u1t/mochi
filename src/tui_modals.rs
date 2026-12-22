@@ -1,14 +1,7 @@
-use crate::companion::{
-    CLONE_TOOL_PREFIX, ClarifyingQuestion, PENDING_WIRE_NOTE, PLAN_TOOL_PREFIX,
-    SKIPPED_QUESTION_PREFIX, USER_ANSWER_PREFIX, find_pending_ask_call_id, load_history_records,
-    parse_clarifying_question,
-};
 use crate::config::{MochiConfig, UserSettings};
-use crate::llm::{MessageRole, ResponseItem};
 use crate::model_picker::ModelPickerWidget;
-use crate::prompts::extract_json_value;
-use crate::research::FACT_TOOL_PREFIX;
 use crate::setup_wizard_ui::WizardPanel;
+use crate::specifier::{ClarifyingQuestion, hydrate_specifier_chat};
 use crate::theme::Theme;
 use crate::tui_components::{ClickRow, RowClickCb, card_input, ensure_click_rows, left_card, mac_scroll, pill_text};
 use crate::tui_sessions::SessionsModal;
@@ -29,7 +22,7 @@ const fn pe(id: &'static str, label: &'static str, badge: &'static str, hint: &'
 }
 
 const ALL_PALETTE: &[PaletteEntry] = &[
-    pe("view_chat", "Chat — Companion Stream", "VIEW", "/chat"), pe("view_probes", "Probes — LivingLedger & Worktrees", "VIEW", "/probes"),
+    pe("view_chat", "Chat — Specifier Stream", "VIEW", "/chat"), pe("view_probes", "Probes — LivingLedger & Worktrees", "VIEW", "/probes"),
     pe("view_clone", "Clone — QLoRA Loss & Telemetry", "VIEW", "/clone"), pe("view_settings", "Settings — General, Providers & Profiles", "VIEW", "/settings"),
     pe("models", "Models — Assign active profile role models", "MODEL", "/models"), pe("profile", "Switch Profile — Fast preset switching", "PROFILE", "/profile"),
     pe("setup", "Setup Wizard — Full Guided Walkthrough", "SETUP", "/setup"), pe("persona", "Edit Persona — Standing Preferences", "EDIT", ""),
@@ -53,79 +46,17 @@ pub fn palette_entries(query: &str) -> Vec<PaletteEntry> {
     scored.into_iter().map(|(_, _, e)| e).collect()
 }
 
-const IGNORED_TOOLS: &[&str] = &[
-    "ask_project_fact", "commit_probe_plan", "dispatch_direct_executor", "review_direct_executor_failures",
-    "bash", "mark_prunable", "schedule", "web_research_spawn", "web_research_send", "web_research_kill",
-    "manage_extension", "search_extensions", "read_skill", "mcp_call", "mcp_read_resource",
-];
-
-fn push_user_line(entries: &mut Vec<crate::tui_state::ChatEntry>, raw: &str, ts: Option<String>) {
-    let display = raw.strip_prefix(USER_ANSWER_PREFIX).unwrap_or(raw);
-    let line = display.split_once("\n[User Reasoning (<think>)]: ").map_or_else(
-        || format!("User: {display}"), |(ans, note)| format!("User: {ans} [Note: {note}]"),
-    );
-    entries.push(crate::tui_state::ChatEntry::new(line, ts));
-}
-
-pub fn hydrate_companion_session_with_meta(
+pub fn hydrate_specifier_session_with_meta(
     config: &MochiConfig, settings: &UserSettings,
 ) -> (Vec<crate::tui_state::ChatEntry>, Option<ClarifyingQuestion>) {
     let mut entries = Vec::new();
     if !settings.has_any_credential() {
         entries.push(crate::tui_state::ChatEntry::new("No provider credentials — press Ctrl+T to open Settings or type /setup to sign in to OpenCode, OpenRouter, or FreeLLMApi.", None));
     }
-    let records = load_history_records(&config.companion_transcript_path());
-    let items: Vec<ResponseItem> = records.iter().map(|r| r.item.clone()).collect();
-    let pending_call_id = find_pending_ask_call_id(&items);
-    let (mut pending_question, mut last_clone_pred) = (None, None);
-    let ignored_out = |o: &str| o == PENDING_WIRE_NOTE || [
-        FACT_TOOL_PREFIX, PLAN_TOOL_PREFIX, crate::ext_maintainer::EXT_TOOL_PREFIX,
-        SKIPPED_QUESTION_PREFIX, "[c", "ok (", "rejected:",
-    ].iter().any(|p| o.starts_with(p));
-    for (i, rec) in records.iter().enumerate() {
-        match &rec.item {
-            ResponseItem::Reasoning { .. } | ResponseItem::Message { role: MessageRole::Developer, .. } => continue,
-            ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX) => {
-                if let Some((_, rest)) = output.split_once("]: ") {
-                    let pred = rest.lines().next().unwrap_or("").trim();
-                    if !pred.is_empty() { last_clone_pred = Some(pred.to_string()); }
-                }
-            }
-            ResponseItem::FunctionCallOutput { output, .. } if ignored_out(output) => continue,
-            ResponseItem::FunctionCall { name, .. } if IGNORED_TOOLS.contains(&name.as_str()) => continue,
-            ResponseItem::FunctionCall { .. }
-                if items.get(i + 1).is_some_and(|n| matches!(n, ResponseItem::FunctionCallOutput { output, .. } if output.starts_with(CLONE_TOOL_PREFIX))) => continue,
-            ResponseItem::Message { role: MessageRole::User, content } => {
-                let (cleaned, env) = match crate::envelope::parse_envelope(content) {
-                    Some(e) => {
-                        if crate::envelope::Entity::parse_label(&e.from) != Some(crate::envelope::Entity::User) { continue; }
-                        (e.body.trim().to_string(), Some(e))
-                    }
-                    None => (content.trim().to_string(), None),
-                };
-                if !cleaned.is_empty() {
-                    push_user_line(&mut entries, &cleaned, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
-                }
-            }
-            ResponseItem::Message { role: MessageRole::Assistant, content } => {
-                entries.push(crate::tui_state::ChatEntry::new(format!("Companion: {content}"), crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None)));
-            }
-            ResponseItem::FunctionCallOutput { output, .. } => {
-                last_clone_pred = None;
-                let env = crate::envelope::parse_envelope(output);
-                let body = env.as_ref().map(|e| e.body.as_str()).unwrap_or(output.as_str());
-                push_user_line(&mut entries, body, crate::llm::format_bubble_timestamp(rec.meta.as_ref(), env.as_ref()));
-            }
-            ResponseItem::FunctionCall { call_id, name, arguments }
-                if name == "ask_question" && pending_call_id.as_deref() == Some(call_id.as_str()) =>
-            {
-                if let Some(q) = parse_clarifying_question(arguments, last_clone_pred.take()) { pending_question = Some(q); }
-            }
-            ResponseItem::FunctionCall { arguments, .. } => {
-                let q = extract_json_value(arguments).ok().and_then(|v| v.get("question")?.as_str().map(str::to_string)).unwrap_or_else(|| arguments.clone());
-                entries.push(crate::tui_state::ChatEntry::new(format!("Companion: {q}"), crate::llm::format_bubble_timestamp(rec.meta.as_ref(), None)));
-            }
-        }
+    let (msgs, pending_question) = hydrate_specifier_chat(&config.specifier_transcript_path());
+    for (is_user, text, ts) in msgs {
+        let prefix = if is_user { "User: " } else { "Specifier: " };
+        entries.push(crate::tui_state::ChatEntry::new(format!("{prefix}{text}"), ts));
     }
     if entries.len() > crate::tui_state::MAX_CHAT_HISTORY {
         entries.drain(..(entries.len() - crate::tui_state::MAX_CHAT_HISTORY));
@@ -192,7 +123,7 @@ impl ModalsLayer {
         let quick_picker_hint = Text::new(app, "").fg(t.overlay1).margin_edge(Edge::Top, 1);
         quick_picker_card.add(&quick_picker.root).add(&quick_picker_hint);
 
-        let (profile_backdrop, profile_card, profile_title, profile_sub) = modal_shell(app, t, 136, 88, "Profiles", t.accent, "Switch all 6 role models at once.");
+        let (profile_backdrop, profile_card, profile_title, profile_sub) = modal_shell(app, t, 136, 88, "Profiles", t.accent, "Switch all 5 role models at once.");
         let profile_list = Select::new(app).show_description(true).show_scroll_indicator(true).colors(t.subtext1, t.base).selected_colors(t.text, t.surface0).height(10);
         let profile_hint = modal_hint(app, t, &[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")]);
         profile_card.add(&profile_list).add(&profile_hint);
@@ -275,12 +206,12 @@ impl ModalsLayer {
             self.profile_list.colors(t.subtext1, t.base).selected_colors(t.text, t.surface0);
             self.profile_hint.set_text(t.keycap_spans(&[("↑/↓", "move"), ("enter", "apply"), ("esc", "close")]));
             let (profiles, active_lbl, fb) = (s.settings.available_profiles(), s.settings.active_profile_name(), s.settings.active_provider());
-            self.profile_sub.set_text(format!("Active: {active_lbl}  ·  Pick a profile to switch all 6 role models at once.").fg(t.subtext0));
+            self.profile_sub.set_text(format!("Active: {active_lbl}  ·  Pick a profile to switch all 5 role models at once.").fg(t.subtext0));
             let opts: Vec<SelectOption> = profiles.iter().map(|(name, prof)| {
                 let dot = if active_lbl.eq_ignore_ascii_case(name) { "●" } else { "○" };
                 let provs = prof.providers_used(fb).into_iter().map(UserSettings::provider_label_for).collect::<Vec<_>>().join(" + ");
                 SelectOption::new(format!("{dot} {name}   ({provs})"), format!(
-                    "Comp: {}  ·  Exec: {}", s.wizard.display_name_for_model(&prof.companion_model), s.wizard.display_name_for_model(&prof.executor_model),
+                    "Spec: {}  ·  Exec: {}", s.wizard.display_name_for_model(&prof.specifier_model), s.wizard.display_name_for_model(&prof.executor_model),
                 ))
             }).collect();
             let (h, sel) = ((opts.len() * 2).clamp(4, 12) as u32, s.profile_cursor.min(opts.len().saturating_sub(1)));

@@ -4,7 +4,7 @@ use opentui::input::KeyCode;
 use mochi::config::{
     DEFAULT_DECIDER_MODEL, DEFAULT_EXECUTOR_MODEL, DEFAULT_OPENCODE_DECISIONS_URL,
     DEFAULT_OPENCODE_MODELS_URL, DEFAULT_OPENCODE_URL, OPENCODE_DECIDER_MODEL,
-    OPENCODE_EXECUTOR_MODEL, OPENCODE_COMPANION_MODEL, OPENCODE_RESEARCH_MODEL, UserSettings,
+    OPENCODE_EXECUTOR_MODEL, OPENCODE_RESEARCH_MODEL, OPENCODE_SPECIFIER_MODEL, UserSettings,
 };
 use mochi::llm::{DecisionChoice, LlmClient, MockLlmClient, ModelResponse, ProviderClient, ResponseItem, ResponseRequest};
 use mochi::models_cache::load_or_fetch_catalog;
@@ -54,10 +54,11 @@ fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
     assert_eq!(s.available_profiles()[0].0, "default");
     s.ensure_default_profile();
 
-    // Per-role `(provider, model)` routing can mix providers cleanly!
-    s.set_model_for_role(ModelRole::Companion, format_model_ref("opencode", OPENCODE_COMPANION_MODEL));
+    // Per-role `(provider, model)` routing can mix providers cleanly across all 5 roles!
+    assert_eq!(ModelRole::ALL.len(), 5);
+    s.set_model_for_role(ModelRole::Specifier, format_model_ref("opencode", OPENCODE_SPECIFIER_MODEL));
     s.set_model_for_role(ModelRole::Executor, format_model_ref("openrouter", DEFAULT_EXECUTOR_MODEL));
-    assert_eq!(parse_model_ref(&s.companion_model, s.active_provider()), ("opencode", OPENCODE_COMPANION_MODEL));
+    assert_eq!(parse_model_ref(&s.specifier_model, s.active_provider()), ("opencode", OPENCODE_SPECIFIER_MODEL));
     assert_eq!(parse_model_ref(&s.executor_model, s.active_provider()), ("openrouter", DEFAULT_EXECUTOR_MODEL));
 
     // Create/save named Profile, rename it, switch between "default" and user profile, and delete!
@@ -66,9 +67,9 @@ fn multi_auth_providers_and_profiles_switch_cleanly_without_auto_fallback() {
     assert_eq!(s.rename_profile("hybrid", "mix").unwrap(), "mix");
     assert_eq!(s.active_profile.as_deref(), Some("mix"));
     assert_eq!(s.apply_profile("default").unwrap(), "default");
-    assert_eq!(parse_model_ref(&s.companion_model, s.active_provider()).0, "openrouter");
+    assert_eq!(parse_model_ref(&s.specifier_model, s.active_provider()).0, "openrouter");
     assert_eq!(s.apply_profile("mix").unwrap(), "mix");
-    assert_eq!(parse_model_ref(&s.companion_model, s.active_provider()).0, "opencode");
+    assert_eq!(parse_model_ref(&s.specifier_model, s.active_provider()).0, "opencode");
     assert_eq!(parse_model_ref(&s.executor_model, s.active_provider()).0, "openrouter");
     assert_eq!(s.delete_profile("mix").unwrap(), "mix");
     assert_eq!(s.active_profile.as_deref(), Some("default"));
@@ -186,7 +187,8 @@ fn setup_wizard_supports_opencode_and_openrouter_simultaneous_keys_and_signout()
     handle_wizard_key(&mut w, &mut chat, KeyCode::Enter);
     let saved = UserSettings::load_from(&cfg_path)?;
     assert_eq!(saved.auth.api_key("opencode").as_deref(), Some("oc-live-key-987654321"));
-    assert_eq!(saved.companion_model, format!("opencode:{OPENCODE_COMPANION_MODEL}"));
+    assert_eq!(saved.specifier_model, format!("opencode:{OPENCODE_SPECIFIER_MODEL}"));
+    assert_eq!(saved.effective_hardener_model(), format!("opencode:{OPENCODE_SPECIFIER_MODEL}"));
     assert_eq!(saved.executor_model, format!("opencode:{OPENCODE_EXECUTOR_MODEL}"));
     assert_eq!(saved.decider_model, format!("opencode:{OPENCODE_DECIDER_MODEL}"));
     assert_eq!(saved.research_model, format!("opencode:{OPENCODE_RESEARCH_MODEL}"));
@@ -236,9 +238,9 @@ fn tui_provider_error_card_surfaces_exact_error_and_switches_profile_or_model_or
 
     // 1) Receive exact role+model error -> opens ProviderError dock with verbatim message
     app.apply_update(UiUpdate::ProviderError(PendingProviderError {
-        role: ModelRole::Companion,
+        role: ModelRole::Specifier,
         provider: "opencode".into(),
-        model: OPENCODE_COMPANION_MODEL.into(),
+        model: OPENCODE_SPECIFIER_MODEL.into(),
         error: "OpenCode HTTP 429: Free usage limit reached".into(),
         retry_action: Some(RetryableAction::SendUserMessage("build cronnext".into())),
     }));
@@ -271,7 +273,7 @@ fn tui_provider_error_card_surfaces_exact_error_and_switches_profile_or_model_or
 
     // 4) Pressing Esc on a model error stops cleanly without switching
     app.apply_update(UiUpdate::ProviderError(PendingProviderError {
-        role: ModelRole::Companion,
+        role: ModelRole::Specifier,
         provider: "openrouter".into(),
         model: DEFAULT_EXECUTOR_MODEL.into(),
         error: "OpenRouter HTTP 503: upstream unavailable".into(),

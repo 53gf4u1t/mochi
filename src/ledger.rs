@@ -9,8 +9,7 @@ pub const PROBE_META_FILE: &str = "meta.json";
 fn default_meta_stake() -> u8 { DEFAULT_STAKE }
 fn is_false(b: &bool) -> bool { !*b }
 
-/// Runtime-managed Probe folder metadata (`probes/<slug>/meta.json`), auto-populated from
-/// Companion's plan so Specifier never copy-pastes `@id`/`@stake`/`@constraints` comments.
+/// Runtime-managed Probe folder metadata (`probes/<slug>/meta.json`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeMeta {
     pub id: String,
@@ -44,9 +43,9 @@ pub fn save_probe_meta(probe_dir: &Path, meta: &ProbeMeta) -> Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RequirementStatus { Pending, Pass, Fail, Appeal, Escalated }
+pub enum RequirementStatus { Pending, Pass, Fail, Escalated }
 impl RequirementStatus {
-    pub fn badge(self) -> &'static str { match self { Self::Pending => "PENDING", Self::Pass => "PASS", Self::Fail => "FAIL", Self::Appeal => "APPEAL", Self::Escalated => "ESCALATED" } }
+    pub fn badge(self) -> &'static str { match self { Self::Pending => "PENDING", Self::Pass => "PASS", Self::Fail => "FAIL", Self::Escalated => "ESCALATED" } }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

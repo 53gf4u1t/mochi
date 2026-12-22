@@ -197,7 +197,7 @@ impl RustXngClient {
         let q = query.trim();
         if q.is_empty() { return Err(anyhow!("search query cannot be empty")); }
         let (limit, fresh) = (if opts.limit == 0 { 8 } else { opts.limit }.clamp(1, 10), opts.fresh);
-        fn clean(s: Option<&str>) -> Option<&str> { s.map(str::trim).filter(|v| !crate::protocol::is_placeholder_sentinel(v)) }
+        fn clean(s: Option<&str>) -> Option<&str> { s.map(str::trim).filter(|v| !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "none" | "null" | "nil" | "n/a" | "default" | "auto")) }
         let (category, location, language) = (clean(opts.category), clean(opts.location), clean(opts.language));
         let exa_cat = normalize_exa_category(category);
         let is_exa_only = exa_cat.is_some_and(|c| EXA_EXCLUSIVE_CATEGORIES.contains(&c));

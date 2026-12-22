@@ -156,11 +156,9 @@ def load_jsonl_messages(path: Path, allow_missing: bool = False, skip_corrupt: b
 
 
 def summarize_sources(records: list[dict]) -> dict[str, int]:
-    counts = {"companion_qa": 0, "escalation_verdict": 0, "contradiction_resolution": 0, "with_causal_think": 0}
+    counts = {"specifier_qa": 0, "escalation_verdict": 0, "with_causal_think": 0}
     for rec in records:
         src = rec.get("source", "")
-        if src == "orchestrator_qa":
-            src = "companion_qa"
         if src in counts:
             counts[src] += 1
         last = rec["messages"][-1].get("content", "")

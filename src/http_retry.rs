@@ -81,35 +81,17 @@ fn parse_json_object(snippet: &str) -> Option<Value> {
 }
 
 fn extract_json_error_text(v: &Value) -> Option<&str> {
-    [
-        v.pointer("/error/message").and_then(Value::as_str),
-        v.get("error").and_then(Value::as_str),
-        v.get("message").and_then(Value::as_str),
-        v.get("detail").and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .find(|s| !s.is_empty())
+    [v.pointer("/error/message"), v.get("error"), v.get("message"), v.get("detail")]
+        .into_iter().flatten().filter_map(Value::as_str).map(str::trim).find(|s| !s.is_empty())
 }
 
-fn is_deterministic_4xx(code: u16) -> bool {
-    matches!(code, 400 | 401 | 403 | 404 | 413 | 422)
-}
+fn is_deterministic_4xx(code: u16) -> bool { matches!(code, 400 | 401 | 403 | 404 | 413 | 422) }
 
 fn extract_structured_status_code(v: &Value) -> Option<u16> {
     for ptr in ["/error/code", "/error/status", "/code", "/status"] {
         match v.pointer(ptr) {
-            Some(Value::Number(n)) => {
-                if let Some(c) = n.as_u64().and_then(|c| u16::try_from(c).ok()) {
-                    return Some(c);
-                }
-            }
-            Some(Value::String(s)) => {
-                if let Ok(c) = s.trim().parse::<u16>() {
-                    return Some(c);
-                }
-            }
+            Some(Value::Number(n)) => if let Some(c) = n.as_u64().and_then(|c| u16::try_from(c).ok()) { return Some(c); }
+            Some(Value::String(s)) => if let Ok(c) = s.trim().parse::<u16>() { return Some(c); }
             _ => {}
         }
     }
@@ -118,64 +100,38 @@ fn extract_structured_status_code(v: &Value) -> Option<u16> {
 
 fn parse_3digit_status(s: &str) -> Option<u16> {
     let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
-    if digits.len() == 3 { digits.parse::<u16>().ok() } else { None }
+    (digits.len() == 3).then(|| digits.parse::<u16>().ok()).flatten()
 }
 
 fn extract_proxy_wrapped_4xx(msg: &str) -> Option<u16> {
-    let lo = msg.to_ascii_lowercase();
-    let bytes = lo.as_bytes();
-    // 1. Explicit status markers: `http 401`, `status 403`, `status=422`, `status: 400`, `code=401`, `code: 404`
+    let (lo, bytes) = (msg.to_ascii_lowercase(), msg.as_bytes());
     for pat in ["http ", "status ", "status=", "status:", "code=", "code:"] {
         let mut off = 0;
         while let Some(rel) = lo[off..].find(pat) {
             let start = off + rel + pat.len();
-            let tail = lo[start..].trim_start_matches([' ', '"']);
-            if let Some(code) = parse_3digit_status(tail) && is_deterministic_4xx(code) {
-                return Some(code);
-            }
+            if let Some(code) = parse_3digit_status(lo[start..].trim_start_matches([' ', '"'])) && is_deterministic_4xx(code) { return Some(code); }
             off = start;
         }
     }
-    // 2. Proxy `<upstream> <code>:` form (e.g. `aisense 413: {...}`, `openai 400: invalid`)
     for (i, _) in lo.match_indices(':') {
         if i >= 3 {
-            let num_start = i - 3;
-            let prev_ok = num_start == 0
-                || matches!(bytes[num_start - 1], b' ' | b'\t' | b'(' | b'[' | b',');
-            let next_ok = i + 1 == bytes.len()
-                || matches!(bytes[i + 1], b' ' | b'\t' | b'{' | b'"');
-            if prev_ok
-                && next_ok
-                && bytes[num_start..i].iter().all(u8::is_ascii_digit)
-                && let Ok(code) = lo[num_start..i].parse::<u16>()
-                && is_deterministic_4xx(code)
-            {
-                return Some(code);
-            }
+            let ns = i - 3;
+            let prev_ok = ns == 0 || matches!(bytes[ns - 1], b' ' | b'\t' | b'(' | b'[' | b',');
+            let next_ok = i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'{' | b'"');
+            if prev_ok && next_ok && bytes[ns..i].iter().all(u8::is_ascii_digit)
+                && let Ok(code) = lo[ns..i].parse::<u16>() && is_deterministic_4xx(code) { return Some(code); }
         }
     }
-    // 3. Embedded inner JSON error object (e.g. `... {"code":400,...}`)
-    if let Some(inner) = parse_json_object(msg)
-        && let Some(code) = extract_structured_status_code(&inner)
-        && is_deterministic_4xx(code)
-    {
-        return Some(code);
-    }
-    None
+    parse_json_object(msg).and_then(|inner| extract_structured_status_code(&inner)).filter(|&c| is_deterministic_4xx(c))
 }
 
-/// Detects structured JSON payload-too-large errors wrapped inside a proxy 502/500 body (never bare substring checks).
+/// Detects structured JSON payload-too-large errors wrapped inside a proxy 502/500 body.
 pub fn is_json_payload_too_large(snippet: &str) -> bool {
     let Some(v) = parse_json_object(snippet) else { return false };
-    if extract_structured_status_code(&v) == Some(413) {
-        return true;
-    }
+    if extract_structured_status_code(&v) == Some(413) { return true; }
     for ptr in ["/error/code", "/error/status", "/code"] {
         if let Some(s) = v.pointer(ptr).and_then(Value::as_str)
-            && matches!(s.trim().to_ascii_lowercase().as_str(), "payload_too_large" | "request_too_large")
-        {
-            return true;
-        }
+            && matches!(s.trim().to_ascii_lowercase().as_str(), "payload_too_large" | "request_too_large") { return true; }
     }
     extract_json_error_text(&v).is_some_and(|msg| extract_proxy_wrapped_4xx(msg) == Some(413))
 }
@@ -183,23 +139,15 @@ pub fn is_json_payload_too_large(snippet: &str) -> bool {
 /// Detects deterministic upstream 4xx errors (`400|401|403|404|413|422`) wrapped inside a proxy 502/500 body.
 pub fn is_non_retryable_proxy_error(snippet: &str) -> bool {
     let Some(v) = parse_json_object(snippet) else { return false };
-    if extract_structured_status_code(&v).is_some_and(is_deterministic_4xx) {
-        return true;
-    }
+    if extract_structured_status_code(&v).is_some_and(is_deterministic_4xx) { return true; }
     for ptr in ["/error/code", "/error/type", "/code", "/type"] {
         if let Some(s) = v.pointer(ptr).and_then(Value::as_str)
-            && matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "payload_too_large" | "request_too_large" | "invalid_request_error" | "authentication_error" | "permission_error"
-            )
-        {
-            return true;
-        }
+            && matches!(s.trim().to_ascii_lowercase().as_str(), "payload_too_large" | "request_too_large" | "invalid_request_error" | "authentication_error" | "permission_error") { return true; }
     }
     extract_json_error_text(&v).is_some_and(|msg| extract_proxy_wrapped_4xx(msg).is_some())
 }
 
-/// Sends an HTTP request with spaced retries on transport errors, 429 (dedicated budget + additive `Retry-After` stagger), 408, and 5xx; non-retryable 4xx, builder errors, and proxy-wrapped deterministic 4xx return immediately.
+/// Sends an HTTP request with spaced retries on transport errors, 429, 408, and 5xx; non-retryable 4xx / proxy-wrapped 4xx fail fast.
 pub async fn send_with_retries<F: FnMut() -> RequestBuilder>(mut make_req: F, label: &str, backoffs: &[u64]) -> Result<Response> {
     let use_default_rl = backoffs == RETRY_BACKOFFS_SECS;
     let (mut total_attempts, mut other_retries, mut rl_retries, mut total_waited_ms) = (0usize, 0usize, 0usize, 0u64);
@@ -209,45 +157,30 @@ pub async fn send_with_retries<F: FnMut() -> RequestBuilder>(mut make_req: F, la
             Ok(resp) if !is_retryable_status(resp.status().as_u16()) => return Ok(resp),
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                let fallback = if code == 429 && use_default_rl {
-                    RATE_LIMIT_BACKOFFS_SECS.get(rl_retries).copied().unwrap_or(20)
-                } else {
-                    backoffs.get(other_retries).copied().unwrap_or(1)
-                };
+                let fallback = if code == 429 && use_default_rl { RATE_LIMIT_BACKOFFS_SECS.get(rl_retries).copied().unwrap_or(20) } else { backoffs.get(other_retries).copied().unwrap_or(1) };
                 let (delay, is_explicit_ra) = retry_delay(&resp, fallback);
                 let snippet = read_bounded_error_text(resp).await;
                 let msg = format!("HTTP {code}: {}", extract_provider_message(&snippet));
-                let fatal = is_non_retryable_proxy_error(&snippet)
-                    .then(|| anyhow::Error::new(NonRetryableHttpError(format!("{label} failed ({msg})"))));
+                let fatal = is_non_retryable_proxy_error(&snippet).then(|| anyhow::Error::new(NonRetryableHttpError(format!("{label} failed ({msg})"))));
                 (Some(code), delay, is_explicit_ra, msg, fatal)
             }
             Err(e) => {
-                if e.is_builder() {
-                    return Err(anyhow::Error::new(NonRetryableHttpError(format!("{label} invalid request: {e}"))));
-                }
+                if e.is_builder() { return Err(anyhow::Error::new(NonRetryableHttpError(format!("{label} invalid request: {e}")))); }
                 let kind = if e.is_timeout() { "timed out" } else if e.is_connect() { "connection failed" } else { "network error" };
-                let msg = format!("{kind}: {e}");
                 let fallback = backoffs.get(other_retries).copied().unwrap_or(1);
                 let err = (other_retries >= backoffs.len()).then(|| anyhow!("{label} {kind} after {total_attempts} attempts: {e}"));
-                (None, Duration::from_secs(fallback), false, msg, err)
+                (None, Duration::from_secs(fallback), false, format!("{kind}: {e}"), err)
             }
         };
         if let Some(err) = fatal { return Err(err); }
         let sleep_dur = compute_retry_sleep(delay, is_explicit_ra);
         let next_wait = total_waited_ms.saturating_add(sleep_dur.as_millis() as u64);
-        if next_wait > MAX_TOTAL_RETRY_WAIT_MS {
-            return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})"));
-        }
-        let is_rl = status_opt == Some(429) && use_default_rl;
-        if is_rl {
-            if rl_retries >= RATE_LIMIT_BACKOFFS_SECS.len() {
-                return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})"));
-            }
+        if next_wait > MAX_TOTAL_RETRY_WAIT_MS { return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})")); }
+        if status_opt == Some(429) && use_default_rl {
+            if rl_retries >= RATE_LIMIT_BACKOFFS_SECS.len() { return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})")); }
             rl_retries += 1;
         } else {
-            if other_retries >= backoffs.len() {
-                return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})"));
-            }
+            if other_retries >= backoffs.len() { return Err(anyhow!("{label} failed after {total_attempts} attempts ({last_err})")); }
             other_retries += 1;
         }
         total_waited_ms = next_wait;
@@ -259,24 +192,16 @@ pub async fn send_with_retries<F: FnMut() -> RequestBuilder>(mut make_req: F, la
     }
 }
 
-/// Extracts a clean human-readable message from raw OpenRouter / provider JSON error bodies.
 pub fn extract_provider_message(raw: &str) -> String {
-    if let Some(v) = parse_json_object(raw)
-        && let Some(msg) = extract_json_error_text(&v)
-    {
-        return msg.chars().take(180).collect();
-    }
+    if let Some(v) = parse_json_object(raw) && let Some(msg) = extract_json_error_text(&v) { return msg.chars().take(180).collect(); }
     raw.trim().lines().next().unwrap_or("Unexpected error").trim().chars().take(180).collect()
 }
 
 fn extract_http_status_code(raw: &str) -> Option<u16> {
     let lo = raw.to_ascii_lowercase();
     for pat in ["http ", "status ", "\"code\":", "\"status\":"] {
-        if let Some(pos) = lo.find(pat) {
-            let tail = lo[pos + pat.len()..].trim_start_matches([' ', '"']);
-            if let Some(code) = parse_3digit_status(tail) && (400..600).contains(&code) {
-                return Some(code);
-            }
+        if let Some(pos) = lo.find(pat) && let Some(code) = parse_3digit_status(lo[pos + pat.len()..].trim_start_matches([' ', '"'])) && (400..600).contains(&code) {
+            return Some(code);
         }
     }
     None

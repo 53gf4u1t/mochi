@@ -240,12 +240,12 @@ fn tui_queues_permissions_fifo_renders_over_200_feed_events_and_scopes_conversat
     let before = st.chat_history.len();
     st.apply_update(UiUpdate::Scoped {
         conv_id: "conv-old".into(),
-        inner: Box::new(UiUpdate::ChatLine("Companion: stale leak".into())),
+        inner: Box::new(UiUpdate::ChatLine("Specifier: stale leak".into())),
     });
     assert_eq!(st.chat_history.len(), before);
     st.apply_update(UiUpdate::Scoped {
         conv_id: "conv-1".into(),
-        inner: Box::new(UiUpdate::ChatLine("Companion: fresh msg".into())),
+        inner: Box::new(UiUpdate::ChatLine("Specifier: fresh msg".into())),
     });
     assert_eq!(st.chat_history.len(), before + 1);
 
@@ -255,7 +255,7 @@ fn tui_queues_permissions_fifo_renders_over_200_feed_events_and_scopes_conversat
     cfg2.conversation_id = Some("conv-2".into());
     st.apply_update(UiUpdate::ConversationLoaded {
         config: Box::new(cfg2),
-        chat_entries: ["User: a", "Companion: b", "User: c", "Companion: d"]
+        chat_entries: ["User: a", "Specifier: b", "User: c", "Specifier: d"]
             .into_iter()
             .map(|l| mochi::tui_state::ChatEntry::new(l, None))
             .collect(),
@@ -273,11 +273,14 @@ fn tui_queues_permissions_fifo_renders_over_200_feed_events_and_scopes_conversat
     let ui = MochiUi::build(&app, &st.theme);
     st.view = mochi::tui_state::ActiveView::Probes;
     for i in 0..235 {
-        st.apply_update(UiUpdate::ExecEvent(ExecutorEvent::BashExecuted {
-            command: format!("echo step-{i}"),
-            exit_code: Some(0),
-            timed_out: false,
-        }));
+        st.apply_update(UiUpdate::ExecEvent {
+            probe_name: "demo".into(),
+            event: ExecutorEvent::BashExecuted {
+                command: format!("echo step-{i}"),
+                exit_code: Some(0),
+                timed_out: false,
+            },
+        });
         if i == 205 || i == 234 {
             ui.sync(&st);
         }
@@ -325,7 +328,7 @@ fn python_clone_trainer_survives_corrupt_jsonl_and_resumes_existing_mlx_adapter(
     let dir = tempdir()?;
     let jsonl = dir.path().join("clone_training.jsonl");
     let valid_row = json!({
-        "source": "companion_qa",
+        "source": "specifier_qa",
         "messages": [
             {"role": "user", "content": "q1"},
             {"role": "assistant", "content": "a1"}
@@ -555,12 +558,12 @@ async fn sse_streaming_delivers_live_deltas_falls_back_on_400_and_renders_in_tui
         mid.contains("Live stream!") && mid.contains("streaming"),
         "live streaming card missing:\n{mid}"
     );
-    st.apply_update(UiUpdate::ChatLine("Companion: Live stream!".into()));
+    st.apply_update(UiUpdate::ChatLine("Specifier: Live stream!".into()));
     assert!(st.streaming_reply.is_empty());
     ui.sync(&st);
     let done = app.render().text();
     assert!(
-        done.contains("Live stream!") && !done.contains("● streaming"),
+        done.contains("Live stream!") && !done.contains("streaming"),
         "streaming card should hide after finalization:\n{done}"
     );
     Ok(())
